@@ -9,8 +9,15 @@ import {
 import { apiFetch } from '../../lib/localBackend';
 import { sanitizeReplyText } from '../../lib/thinkCleaner';
 import { getLifeContextForPrompt } from '../../lib/lifeState/lifeStateStore';
-import { triggerLifeStateExtraction } from '../../lib/lifeState/lifeStateExtractor';
-import { cleanPseudoMemories, triggerSmartMemoryExtraction } from '../../lib/memoryExtractor';
+import {
+  analyzeMemoriesForConsolidation,
+  applyConsolidationPlan,
+  classifyMemoryCategoryAndTier,
+  cleanPseudoMemories,
+  clearCharacterMemoryBuffer,
+  getMemoryMeta,
+  pruneMemoryMetadata,
+} from '../../lib/memoryExtractor';
 import { aiReplyTaskManager } from '../../lib/aiReply/AiReplyTaskManager';
 import { AiReplyTaskStatus } from '../../lib/aiReply/AiReplyTaskStore';
 import {
@@ -68,6 +75,7 @@ import {
   CheckSquare,
   Forward,
   Layers,
+  Pencil,
 } from 'lucide-react';
 import {
   recognizeMessageImage,
@@ -100,6 +108,7 @@ import {
   AiRomanticState,
   ForwardBundlePayload,
   ReasoningSource,
+  MemoryConsolidationPlan,
 } from '../../types';
 import { ImagePickerModal } from '../ImagePickerModal';
 import { CustomAiCreatorModal } from './CustomAiCreatorModal';
@@ -418,12 +427,25 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
   // Memory management collapsible folder (Requirement 5)
   const [isMemoryFolderOpen, setIsMemoryFolderOpen] = useState(false);
   const [newMemoryInput, setNewMemoryInput] = useState('');
+  const [editingMemoryIndex, setEditingMemoryIndex] = useState<number | null>(null);
+  const [editingMemoryText, setEditingMemoryText] = useState('');
+  const [isSavingMemoryEdit, setIsSavingMemoryEdit] = useState(false);
 
   // Cleanup Pseudo Memories Modal State
   const [showCleanupModal, setShowCleanupModal] = useState(false);
   const [cleanupPseudoList, setCleanupPseudoList] = useState<string[]>([]);
   const [cleanupValidList, setCleanupValidList] = useState<string[]>([]);
   const [cleanupFeedback, setCleanupFeedback] = useState<string | null>(null);
+
+  // Consolidate Existing Memories Modal State (User-Confirmed Only)
+  const [showConsolidateModal, setShowConsolidateModal] = useState(false);
+  const [isAnalyzingConsolidation, setIsAnalyzingConsolidation] = useState(false);
+  const [isApplyingConsolidation, setIsApplyingConsolidation] = useState(false);
+  const [consolidateSnapshotMemories, setConsolidateSnapshotMemories] = useState<string[]>([]);
+  const [consolidatePlan, setConsolidatePlan] = useState<MemoryConsolidationPlan | null>(null);
+  const [consolidateSelectedIds, setConsolidateSelectedIds] = useState<Set<string>>(new Set());
+  const [consolidateError, setConsolidateError] = useState<string | null>(null);
+  const [consolidateFeedback, setConsolidateFeedback] = useState<string | null>(null);
 
   const handleOpenCleanupModal = () => {
     if (!activeCharacter) return;
@@ -440,6 +462,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
       const { characters: verified } = await updateCharacterById(activeCharacter.id, (c) => ({
         ...c,
         memories: cleanupValidList,
+        memoryMetadata: pruneMemoryMetadata(cleanupValidList, c.memoryMetadata),
       }));
       onUpdateCharacters(verified);
       setCleanupFeedback(`已成功清理 ${cleanupPseudoList.length} 条历史伪记忆！`);
@@ -449,6 +472,78 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
       }, 1200);
     } catch (e: any) {
       setCleanupFeedback(e?.message || '清理记忆保存失败');
+    }
+  };
+
+  const handleOpenConsolidateModal = async () => {
+    if (!activeCharacter) return;
+    setShowConsolidateModal(true);
+    setIsAnalyzingConsolidation(true);
+    setIsApplyingConsolidation(false);
+    setConsolidateError(null);
+    setConsolidateFeedback(null);
+    setConsolidatePlan(null);
+    setConsolidateSelectedIds(new Set());
+
+    try {
+      const { plan, snapshotMemories } = await analyzeMemoriesForConsolidation({
+        character: activeCharacter,
+        userProfile,
+        apiConfig,
+      });
+      setConsolidateSnapshotMemories(snapshotMemories);
+      setConsolidatePlan(plan);
+
+      const defaultSelected = new Set<string>();
+      plan.items.forEach((item) => {
+        if (item.action !== 'keep' && !item.hasManualProtected) {
+          defaultSelected.add(item.id);
+        }
+      });
+      setConsolidateSelectedIds(defaultSelected);
+    } catch (e: any) {
+      setConsolidateError(e?.message || '分析现有记忆失败，当前记忆未被修改');
+    } finally {
+      setIsAnalyzingConsolidation(false);
+    }
+  };
+
+  const handleToggleConsolidateItem = (itemId: string) => {
+    setConsolidateSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemId)) {
+        next.delete(itemId);
+      } else {
+        next.add(itemId);
+      }
+      return next;
+    });
+  };
+
+  const handleConfirmConsolidateMemories = async () => {
+    if (!activeCharacter || !consolidatePlan || isApplyingConsolidation) return;
+    setIsApplyingConsolidation(true);
+    setConsolidateError(null);
+    try {
+      const { characters: verified } = await applyConsolidationPlan({
+        characterId: activeCharacter.id,
+        snapshotMemories: consolidateSnapshotMemories,
+        plan: consolidatePlan,
+        confirmedItemIds: consolidateSelectedIds,
+      });
+      onUpdateCharacters(verified);
+      const changedCount = consolidatePlan.items.filter(
+        (item) => item.action !== 'keep' && consolidateSelectedIds.has(item.id)
+      ).length;
+      setConsolidateFeedback(`已完成 ${changedCount} 项记忆整理，其余记忆已完整保留！`);
+      setTimeout(() => {
+        setShowConsolidateModal(false);
+        setConsolidateFeedback(null);
+      }, 1300);
+    } catch (e: any) {
+      setConsolidateError(e?.message || '保存整理结果失败，已回滚并保留原有记忆');
+    } finally {
+      setIsApplyingConsolidation(false);
     }
   };
 
@@ -1349,15 +1444,43 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
     }, 3000);
   };
 
-  // Add/Delete Memory in Collapsible Folder
+  // Add/Edit/Delete Memory in Collapsible Folder
   const handleAddMemory = async () => {
     if (!newMemoryInput.trim() || !activeCharacter) return;
     const item = newMemoryInput.trim();
     try {
-      const { characters: verified } = await updateCharacterById(activeCharacter.id, (c) => ({
-        ...c,
-        memories: [...(c.memories || []), item],
-      }));
+      const { category } = classifyMemoryCategoryAndTier(item, undefined, 'manual');
+      const { characters: verified } = await updateCharacterById(activeCharacter.id, (c) => {
+        const currentMemories = c.memories || [];
+        if (currentMemories.includes(item)) {
+          return {
+            ...c,
+            memoryMetadata: {
+              ...(c.memoryMetadata || {}),
+              [item]: {
+                tier: 'core',
+                category,
+                source: 'manual',
+                updatedAt: Date.now(),
+              },
+            },
+          };
+        }
+        const nextMemories = [...currentMemories, item];
+        return {
+          ...c,
+          memories: nextMemories,
+          memoryMetadata: pruneMemoryMetadata(nextMemories, {
+            ...(c.memoryMetadata || {}),
+            [item]: {
+              tier: 'core',
+              category,
+              source: 'manual',
+              updatedAt: Date.now(),
+            },
+          }),
+        };
+      });
       onUpdateCharacters(verified);
       setNewMemoryInput('');
     } catch (e: any) {
@@ -1366,13 +1489,86 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
     }
   };
 
+  const handleStartEditMemory = (index: number, currentText: string) => {
+    setEditingMemoryIndex(index);
+    setEditingMemoryText(currentText);
+  };
+
+  const handleCancelEditMemory = () => {
+    setEditingMemoryIndex(null);
+    setEditingMemoryText('');
+  };
+
+  const handleSaveEditMemory = async (index: number) => {
+    if (!activeCharacter || isSavingMemoryEdit) return;
+    const trimmed = editingMemoryText.trim();
+    if (!trimmed) {
+      setMultiBubbleToast('记忆内容不能为空');
+      setTimeout(() => setMultiBubbleToast(null), 2200);
+      return;
+    }
+    setIsSavingMemoryEdit(true);
+    try {
+      const { characters: verified } = await updateCharacterById(activeCharacter.id, (c) => {
+        const list = [...(c.memories || [])];
+        if (index < 0 || index >= list.length) {
+          throw new Error('目标记忆条目已不存在');
+        }
+        const oldText = list[index];
+        if (oldText === trimmed) {
+          return c;
+        }
+        list[index] = trimmed;
+        const nextMeta = { ...(c.memoryMetadata || {}) };
+        const oldMeta = nextMeta[oldText];
+        if (oldText !== trimmed) {
+          delete nextMeta[oldText];
+        }
+        const { category } = classifyMemoryCategoryAndTier(
+          trimmed,
+          oldMeta?.category,
+          'manual'
+        );
+        nextMeta[trimmed] = {
+          tier: 'core',
+          category,
+          source: 'manual',
+          updatedAt: Date.now(),
+        };
+        return {
+          ...c,
+          memories: list,
+          memoryMetadata: pruneMemoryMetadata(list, nextMeta),
+        };
+      });
+      onUpdateCharacters(verified);
+      setEditingMemoryIndex(null);
+      setEditingMemoryText('');
+    } catch (e: any) {
+      setMultiBubbleToast(e?.message || '修改记忆保存失败');
+      setTimeout(() => setMultiBubbleToast(null), 2600);
+    } finally {
+      setIsSavingMemoryEdit(false);
+    }
+  };
+
   const handleDeleteMemory = async (index: number) => {
     if (!activeCharacter) return;
     try {
-      const { characters: verified } = await updateCharacterById(activeCharacter.id, (c) => ({
-        ...c,
-        memories: (c.memories || []).filter((_, i) => i !== index),
-      }));
+      const { characters: verified } = await updateCharacterById(activeCharacter.id, (c) => {
+        const nextMemories = (c.memories || []).filter((_, i) => i !== index);
+        return {
+          ...c,
+          memories: nextMemories,
+          memoryMetadata: pruneMemoryMetadata(nextMemories, c.memoryMetadata),
+        };
+      });
+      if (editingMemoryIndex === index) {
+        setEditingMemoryIndex(null);
+        setEditingMemoryText('');
+      } else if (editingMemoryIndex !== null && editingMemoryIndex > index) {
+        setEditingMemoryIndex(editingMemoryIndex - 1);
+      }
       onUpdateCharacters(verified);
     } catch (e: any) {
       setMultiBubbleToast(e?.message || '删除记忆失败');
@@ -4374,14 +4570,23 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
 
               {isMemoryFolderOpen && (
                 <div className="wx-sub-card mt-2 p-3 rounded-2xl bg-zinc-950 border border-zinc-800 space-y-2.5 animate-in fade-in duration-150">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="wx-secondary-text text-[11px] text-zinc-400 font-medium">记忆管理</span>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleOpenConsolidateModal}
+                        className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 border border-sky-500/25 text-[10px] cursor-pointer transition shrink-0"
+                        title="分析并整理现有长期记忆（需手动确认后才会修改）"
+                      >
+                        <Layers className="w-3 h-3" />
+                        <span>整理记忆</span>
+                      </button>
                       <button
                         type="button"
                         onClick={handleOpenCleanupModal}
                         className="wx-alert-warn flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/20 text-[10px] cursor-pointer transition shrink-0"
-                        title="一键清理历史自动抓取的无意义伪记忆"
+                        title="扫描历史自动抓取的无意义伪记忆"
                       >
                         <Sparkles className="w-3 h-3 text-amber-500" />
                         <span>清理伪记忆</span>
@@ -4425,22 +4630,93 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                     </button>
                   </div>
 
-                  <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                  <div className="space-y-2 max-h-80 overflow-y-auto pr-0.5">
                     {activeCharacter.memories && activeCharacter.memories.length > 0 ? (
-                      activeCharacter.memories.map((mem, i) => (
-                        <div
-                          key={i}
-                          className="wx-card flex items-center justify-between p-2 rounded-xl bg-zinc-850 text-[11px] border border-zinc-750"
-                        >
-                          <span className="wx-primary-text truncate max-w-[85%] text-zinc-200">{mem}</span>
-                          <button
-                            onClick={() => handleDeleteMemory(i)}
-                            className="text-rose-500 hover:text-rose-400 cursor-pointer"
+                      activeCharacter.memories.map((mem, i) => {
+                        const meta = getMemoryMeta(activeCharacter.memoryMetadata, mem);
+                        const isEditing = editingMemoryIndex === i;
+                        return (
+                          <div
+                            key={`${i}_${mem.slice(0, 16)}`}
+                            className="wx-card p-2.5 rounded-xl bg-zinc-850 text-[11px] border border-zinc-750"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ))
+                            {isEditing ? (
+                              <div className="space-y-2">
+                                <StableTextarea
+                                  value={editingMemoryText}
+                                  onValueChange={setEditingMemoryText}
+                                  autoResize
+                                  minHeightPx={56}
+                                  maxHeightPx={200}
+                                  className="wx-modal-input w-full px-2.5 py-2 rounded-lg bg-zinc-900 border border-emerald-500/50 text-white focus:outline-none text-xs leading-relaxed"
+                                  placeholder="输入完整记忆内容..."
+                                />
+                                <div className="flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={handleCancelEditMemory}
+                                    disabled={isSavingMemoryEdit}
+                                    className="wx-btn-secondary px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-[11px] cursor-pointer"
+                                  >
+                                    取消
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSaveEditMemory(i)}
+                                    disabled={isSavingMemoryEdit}
+                                    className="wx-btn-primary flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-[11px] font-medium cursor-pointer"
+                                  >
+                                    <Check className="w-3 h-3" />
+                                    <span>{isSavingMemoryEdit ? '保存中...' : '保存'}</span>
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex-1 min-w-0 space-y-1">
+                                  <div className="wx-primary-text whitespace-pre-wrap break-words leading-relaxed text-zinc-200">
+                                    {mem}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                                    <span
+                                      className={`px-1.5 py-0.2 rounded ${
+                                        meta.tier === 'core'
+                                          ? 'bg-emerald-500/15 text-emerald-400'
+                                          : 'bg-zinc-700/60 wx-secondary-text text-zinc-400'
+                                      }`}
+                                    >
+                                      {meta.tier === 'core' ? '核心记忆' : '普通记忆'}
+                                    </span>
+                                    {meta.source === 'manual' && (
+                                      <span className="px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-400">
+                                        手动保护
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0 pt-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartEditMemory(i, mem)}
+                                    className="wx-icon-btn p-1 rounded-lg text-zinc-400 hover:text-emerald-400 hover:bg-zinc-800 cursor-pointer shrink-0"
+                                    title="编辑这条记忆"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteMemory(i)}
+                                    className="p-1 rounded-lg text-rose-500 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                                    title="删除这条记忆"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
                     ) : (
                       <p className="wx-muted-text text-[10px] text-zinc-500 py-2 text-center">暂无长期记忆条目</p>
                     )}
@@ -5084,6 +5360,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                   setDeleteCharacterError(null);
                   try {
                     const verified = await deleteCharacterById(target.id);
+                    clearCharacterMemoryBuffer(target.id);
                     onUpdateCharacters(verified);
                     setUnreadAiCounts((prev) => {
                       if (!(target.id in prev)) return prev;
@@ -5185,9 +5462,9 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                     <Trash2 className="w-3 h-3" />
                     将被清理的伪记忆 ({cleanupPseudoList.length}):
                   </span>
-                  <div className="wx-alert-danger max-h-28 overflow-y-auto space-y-1 p-2 rounded-xl bg-rose-950/20 border border-rose-900/40 text-[11px]">
+                  <div className="wx-alert-danger max-h-44 overflow-y-auto space-y-1.5 p-2 rounded-xl bg-rose-950/20 border border-rose-900/40 text-[11px]">
                     {cleanupPseudoList.map((mem, idx) => (
-                      <div key={idx} className="p-1.5 rounded-lg bg-rose-500/10 wx-primary-text line-clamp-2">
+                      <div key={idx} className="p-2 rounded-lg bg-rose-500/10 wx-primary-text whitespace-pre-wrap break-words leading-relaxed">
                         • {mem}
                       </div>
                     ))}
@@ -5200,10 +5477,10 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                     <CheckCircle2 className="w-3 h-3" />
                     将保留的优质记忆 ({cleanupValidList.length}):
                   </span>
-                  <div className="wx-alert-success max-h-24 overflow-y-auto space-y-1 p-2 rounded-xl bg-emerald-950/20 border border-emerald-900/40 text-[11px]">
+                  <div className="wx-alert-success max-h-44 overflow-y-auto space-y-1.5 p-2 rounded-xl bg-emerald-950/20 border border-emerald-900/40 text-[11px]">
                     {cleanupValidList.length > 0 ? (
                       cleanupValidList.map((mem, idx) => (
-                        <div key={idx} className="p-1 rounded bg-emerald-500/10 wx-primary-text truncate">
+                        <div key={idx} className="p-2 rounded bg-emerald-500/10 wx-primary-text whitespace-pre-wrap break-words leading-relaxed">
                           • {mem}
                         </div>
                       ))
@@ -5228,6 +5505,209 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                   </button>
                 </div>
               </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Consolidate Existing Memories User-Confirmed Preview Modal */}
+      {showConsolidateModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-200">
+          <div className="wx-modal-card bg-zinc-900 border border-zinc-800 rounded-3xl p-5 max-w-lg w-full max-h-[88vh] flex flex-col space-y-3 shadow-2xl">
+            <div className="wx-divider flex items-center justify-between border-b border-zinc-800 pb-3 shrink-0">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-sky-500/20 text-sky-400 flex items-center justify-center">
+                  <Layers className="w-4.5 h-4.5" />
+                </div>
+                <div>
+                  <h3 className="wx-primary-text font-semibold text-zinc-100 text-sm">整理现有长期记忆</h3>
+                  <p className="wx-secondary-text text-[10px] text-zinc-400">
+                    仅在您手动确认后才会生效，取消不会改动任何现有记忆
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => !isApplyingConsolidation && setShowConsolidateModal(false)}
+                className="wx-icon-btn p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {consolidateFeedback ? (
+              <div className="py-8 text-center space-y-2">
+                <div className="wx-pill-badge w-10 h-10 rounded-full bg-emerald-500/10 text-emerald-400 flex items-center justify-center mx-auto">
+                  <CheckCircle2 className="w-6 h-6" />
+                </div>
+                <p className="wx-green-text text-xs font-medium text-emerald-400">{consolidateFeedback}</p>
+              </div>
+            ) : isAnalyzingConsolidation ? (
+              <div className="py-10 text-center space-y-3">
+                <Loader2 className="w-6 h-6 animate-spin text-sky-400 mx-auto" />
+                <p className="wx-primary-text text-xs text-zinc-200 font-medium">正在分析全部现有记忆，生成整理方案...</p>
+                <p className="wx-secondary-text text-[11px] text-zinc-400">分析过程不会自动修改或删除您的任何记忆</p>
+              </div>
+            ) : consolidateError ? (
+              <div className="py-6 text-center space-y-3">
+                <div className="w-10 h-10 rounded-full bg-rose-500/10 text-rose-400 flex items-center justify-center mx-auto">
+                  <AlertCircle className="w-5 h-5" />
+                </div>
+                <p className="wx-primary-text text-xs text-rose-400 whitespace-pre-wrap break-words px-2">
+                  {consolidateError}
+                </p>
+                <div className="flex justify-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowConsolidateModal(false)}
+                    className="wx-btn-secondary px-4 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs cursor-pointer"
+                  >
+                    关闭
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleOpenConsolidateModal}
+                    className="wx-btn-primary px-4 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-600 text-white text-xs cursor-pointer"
+                  >
+                    重新分析
+                  </button>
+                </div>
+              </div>
+            ) : !consolidatePlan || consolidatePlan.items.length === 0 ? (
+              <div className="py-6 text-center space-y-2">
+                <p className="wx-primary-text text-xs text-zinc-200">当前角色暂无需要整理的记忆。</p>
+                <button
+                  type="button"
+                  onClick={() => setShowConsolidateModal(false)}
+                  className="wx-btn-secondary mt-2 px-4 py-1.5 rounded-xl bg-zinc-800 text-xs cursor-pointer"
+                >
+                  关闭
+                </button>
+              </div>
+            ) : (
+              <>
+                {consolidatePlan.summary && (
+                  <div className="wx-sub-card p-2.5 rounded-xl bg-zinc-850 border border-zinc-750 text-[11px] wx-primary-text whitespace-pre-wrap break-words leading-relaxed shrink-0">
+                    {consolidatePlan.summary}
+                  </div>
+                )}
+
+                <div className="flex-1 overflow-y-auto space-y-3 pr-1 min-h-0">
+                  {(['merge', 'update', 'delete', 'keep'] as const).map((group) => {
+                    const groupItems = consolidatePlan.items.filter((it) => it.action === group);
+                    if (groupItems.length === 0) return null;
+
+                    const groupMeta = {
+                      merge: { label: '建议合并', color: 'text-sky-400', box: 'border-sky-500/30 bg-sky-950/15' },
+                      update: { label: '建议更新', color: 'text-emerald-400', box: 'border-emerald-500/30 bg-emerald-950/15' },
+                      delete: { label: '建议删除', color: 'text-rose-400', box: 'border-rose-500/30 bg-rose-950/15' },
+                      keep: { label: '建议保留', color: 'wx-secondary-text text-zinc-400', box: 'border-zinc-700/60 bg-zinc-850' },
+                    }[group];
+
+                    return (
+                      <div key={group} className="space-y-1.5">
+                        <div className={`text-[11px] font-semibold ${groupMeta.color}`}>
+                          {groupMeta.label} ({groupItems.length})
+                        </div>
+                        <div className="space-y-2">
+                          {groupItems.map((item) => {
+                            const checked = consolidateSelectedIds.has(item.id);
+                            const isMutable = item.action !== 'keep';
+                            return (
+                              <div
+                                key={item.id}
+                                className={`wx-card p-2.5 rounded-xl border text-[11px] space-y-1.5 ${groupMeta.box}`}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="flex-1 min-w-0 space-y-1.5">
+                                    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                                      <span className="px-1.5 py-0.2 rounded bg-zinc-800/80 wx-secondary-text">
+                                        {item.tier === 'core' ? '核心记忆' : '普通记忆'}
+                                      </span>
+                                      {item.hasManualProtected && (
+                                        <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-400">
+                                          手动保护（默认保留）
+                                        </span>
+                                      )}
+                                      <span className="wx-secondary-text">理由：{item.reason}</span>
+                                    </div>
+
+                                    {item.action !== 'keep' && (
+                                      <div className="space-y-1">
+                                        <div className="text-[10px] wx-secondary-text font-medium">整理前原文：</div>
+                                        {item.beforeTexts.map((bt, bi) => (
+                                          <div
+                                            key={bi}
+                                            className="p-1.5 rounded-lg bg-black/20 wx-secondary-text whitespace-pre-wrap break-words leading-relaxed"
+                                          >
+                                            • {bt}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+
+                                    {item.action === 'keep' ? (
+                                      <div className="wx-primary-text whitespace-pre-wrap break-words leading-relaxed">
+                                        {item.beforeTexts[0]}
+                                      </div>
+                                    ) : item.afterText ? (
+                                      <div className="space-y-1">
+                                        <div className="text-[10px] text-emerald-400 font-medium">整理后完整内容：</div>
+                                        <div className="p-2 rounded-lg bg-emerald-500/10 wx-primary-text whitespace-pre-wrap break-words leading-relaxed">
+                                          {item.afterText}
+                                        </div>
+                                      </div>
+                                    ) : null}
+                                  </div>
+
+                                  {isMutable && (
+                                    <label className="flex items-center gap-1 text-[10px] wx-secondary-text cursor-pointer shrink-0 pt-0.5">
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() => handleToggleConsolidateItem(item.id)}
+                                        className="rounded accent-sky-500"
+                                      />
+                                      <span>应用</span>
+                                    </label>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="wx-divider flex items-center justify-between gap-2 pt-3 border-t border-zinc-800 shrink-0">
+                  <span className="wx-secondary-text text-[11px]">
+                    已勾选 {consolidatePlan.items.filter((i) => i.action !== 'keep' && consolidateSelectedIds.has(i.id)).length} 项变更
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isApplyingConsolidation}
+                      onClick={() => setShowConsolidateModal(false)}
+                      className="wx-btn-secondary px-3 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs cursor-pointer"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        isApplyingConsolidation ||
+                        consolidatePlan.items.filter((i) => i.action !== 'keep' && consolidateSelectedIds.has(i.id)).length === 0
+                      }
+                      onClick={handleConfirmConsolidateMemories}
+                      className="wx-btn-primary px-3.5 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-600 disabled:opacity-50 text-white font-medium text-xs cursor-pointer"
+                    >
+                      {isApplyingConsolidation ? '正在保存...' : '确认应用整理'}
+                    </button>
+                  </div>
+                </div>
+              </>
             )}
           </div>
         </div>

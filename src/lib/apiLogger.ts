@@ -103,6 +103,9 @@ export interface ApiLogPayload {
   reasoningAvailable?: boolean;
   reasoningSource?: ReasoningSource;
   reasoningCharCount?: number;
+  hasMemoryOperations?: boolean;
+  memoryOperationsCount?: number;
+  hasLifeStatePatch?: boolean;
 }
 
 export function normalizeApiLogCategory(
@@ -201,6 +204,12 @@ export function recordApiLog(
       reasoningAvailable: typeof payload.reasoningAvailable === 'boolean' ? payload.reasoningAvailable : undefined,
       reasoningSource: payload.reasoningSource,
       reasoningCharCount: typeof payload.reasoningCharCount === 'number' ? payload.reasoningCharCount : undefined,
+      hasMemoryOperations:
+        typeof payload.hasMemoryOperations === 'boolean' ? payload.hasMemoryOperations : undefined,
+      memoryOperationsCount:
+        typeof payload.memoryOperationsCount === 'number' ? payload.memoryOperationsCount : undefined,
+      hasLifeStatePatch:
+        typeof payload.hasLifeStatePatch === 'boolean' ? payload.hasLifeStatePatch : undefined,
     };
 
     return persistApiLog(log);

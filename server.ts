@@ -21,6 +21,19 @@ import {
 import type { ThinkingOutputSettings } from './src/types';
 import { applyOverlengthContextProtection, STANDARD_CONTEXT_LIMIT } from './src/lib/contextWindow';
 import { serializeForwardBundleForAi } from './src/lib/forward/forwardBundleService';
+import {
+  classifyMemoryCategoryAndTier,
+  isDuplicateMemory,
+  isPseudoMemory,
+  sanitizeAndValidateMemoryOperations,
+  selectTieredMemoriesForPrompt,
+  stripMechanicalMemoryPrefix,
+  VALID_MEMORY_CATEGORIES,
+} from './src/lib/memoryUtils';
+import {
+  isEmptyLifeStatePatch,
+  sanitizeLifeStatePatch,
+} from './src/lib/lifeState/lifeStatePatch';
 
 dotenv.config();
 
@@ -150,6 +163,9 @@ function buildApiLogObject(params: {
   reasoningAvailable?: boolean;
   reasoningSource?: ReasoningSource;
   reasoningCharCount?: number;
+  hasMemoryOperations?: boolean;
+  memoryOperationsCount?: number;
+  hasLifeStatePatch?: boolean;
 }) {
   const isFailed = params.status === 'failed' || Boolean(params.error);
   const isOfficial =
@@ -215,6 +231,15 @@ function buildApiLogObject(params: {
     ...(typeof params.reasoningAvailable === 'boolean' ? { reasoningAvailable: params.reasoningAvailable } : {}),
     ...(params.reasoningSource ? { reasoningSource: params.reasoningSource } : {}),
     ...(typeof params.reasoningCharCount === 'number' ? { reasoningCharCount: params.reasoningCharCount } : {}),
+    ...(typeof params.hasMemoryOperations === 'boolean'
+      ? { hasMemoryOperations: params.hasMemoryOperations }
+      : {}),
+    ...(typeof params.memoryOperationsCount === 'number'
+      ? { memoryOperationsCount: params.memoryOperationsCount }
+      : {}),
+    ...(typeof params.hasLifeStatePatch === 'boolean'
+      ? { hasLifeStatePatch: params.hasLifeStatePatch }
+      : {}),
   };
 }
 
@@ -4680,6 +4705,97 @@ function formatFullDateTime(timestamp?: number | string | Date): string {
   return `${YYYY}-${MM}-${DD} ${hh}:${mm}:${ss}`;
 }
 
+function parseUnifiedChatResponse(rawText: string): {
+  parsedObj: Record<string, any> | null;
+  messages: string[];
+  usedPlainTextFallback: boolean;
+} {
+  const source = String(rawText || '').trim();
+  if (!source) {
+    return { parsedObj: null, messages: [], usedPlainTextFallback: true };
+  }
+
+  const tryJson = (candidate: string): Record<string, any> | null => {
+    try {
+      const obj = JSON.parse(candidate);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        return obj as Record<string, any>;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+
+  // 1. Direct JSON or fenced JSON
+  const strippedFence = source
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+  let parsedObj = tryJson(strippedFence);
+
+  // 2. Substring between first { and last }
+  if (!parsedObj) {
+    const firstBrace = source.indexOf('{');
+    const lastBrace = source.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      parsedObj = tryJson(source.slice(firstBrace, lastBrace + 1));
+    }
+  }
+
+  // 3. Extract messages from parsed JSON object
+  if (parsedObj) {
+    let msgs: string[] = [];
+    if (Array.isArray(parsedObj.reply?.messages)) {
+      msgs = parsedObj.reply.messages.filter((m: unknown) => typeof m === 'string' && m.trim().length > 0);
+    } else if (Array.isArray(parsedObj.messages)) {
+      msgs = parsedObj.messages.filter((m: unknown) => typeof m === 'string' && m.trim().length > 0);
+    } else if (typeof parsedObj.reply === 'string' && parsedObj.reply.trim()) {
+      msgs = [parsedObj.reply.trim()];
+    } else if (typeof parsedObj.reply?.text === 'string' && parsedObj.reply.text.trim()) {
+      msgs = [parsedObj.reply.text.trim()];
+    } else if (typeof parsedObj.text === 'string' && parsedObj.text.trim()) {
+      msgs = [parsedObj.text.trim()];
+    }
+    return { parsedObj, messages: msgs, usedPlainTextFallback: false };
+  }
+
+  // 4. Salvage partial JSON-like reply if model truncated near the end without closing braces
+  if (strippedFence.startsWith('{') && (strippedFence.includes('"messages"') || strippedFence.includes('"reply"'))) {
+    const arrMatch = strippedFence.match(/"messages"\s*:\s*\[([\s\S]*?)\]/);
+    if (arrMatch) {
+      const salvagedMsgs: string[] = [];
+      const strRe = /"((?:\\.|[^"\\])*)"/g;
+      let m: RegExpExecArray | null;
+      while ((m = strRe.exec(arrMatch[1])) !== null) {
+        try {
+          const decoded = JSON.parse(`"${m[1]}"`);
+          if (typeof decoded === 'string' && decoded.trim()) {
+            salvagedMsgs.push(decoded.trim());
+          }
+        } catch {
+          if (m[1].trim()) salvagedMsgs.push(m[1].trim());
+        }
+      }
+      if (salvagedMsgs.length > 0) {
+        return { parsedObj: null, messages: salvagedMsgs, usedPlainTextFallback: false };
+      }
+    }
+    const strReplyMatch = strippedFence.match(/"(?:reply|text)"\s*:\s*"((?:\\.|[^"\\])*)"/);
+    if (strReplyMatch && strReplyMatch[1].trim()) {
+      try {
+        const decoded = JSON.parse(`"${strReplyMatch[1]}"`);
+        return { parsedObj: null, messages: [decoded], usedPlainTextFallback: false };
+      } catch {
+        return { parsedObj: null, messages: [strReplyMatch[1]], usedPlainTextFallback: false };
+      }
+    }
+  }
+
+  // 5. Graceful plain-text fallback (no second API call)
+  return { parsedObj: null, messages: [source], usedPlainTextFallback: true };
+}
+
 app.post('/api/gemini/chat', async (req, res) => {
   const {
     character,
@@ -4703,7 +4819,15 @@ app.post('/api/gemini/chat', async (req, res) => {
     devicesSummary,
     permissions,
     apiConfig,
+    structuredUnifiedReply,
+    includeMemoryExtraction,
+    includeLifeStateExtraction,
+    activeLifeEvents,
   } = req.body;
+
+  const isUnifiedMode = structuredUnifiedReply === true;
+  const allowMemoryInReply = includeMemoryExtraction !== false;
+  const allowLifeStateInReply = includeLifeStateExtraction !== false;
 
   const startTime = Date.now();
   const requestId =
@@ -4721,8 +4845,15 @@ ${character.relationship ? `与用户的关系：${character.relationship}\n` : 
 身份背景与经历设定：${character.persona}
 ${character.personality ? `性格特征与口吻习惯：${character.personality}\n` : ''}
 ${character.modelConfig?.systemPromptPrefix ? `【前置核心原则】：${character.modelConfig.systemPromptPrefix}\n` : ''}
-长期记忆库：
-${character.memories && character.memories.length > 0 ? character.memories.map((m: string) => `- ${m}`).join('\n') : '(暂无记忆)'}
+${(() => {
+  const tiered = selectTieredMemoriesForPrompt({
+    memories: Array.isArray(character?.memories) ? character.memories : [],
+    memoryMetadata: character?.memoryMetadata,
+    userMessage: typeof userMessage === 'string' ? userMessage : '',
+    recentMessages: Array.isArray(conversationHistory) ? conversationHistory.slice(-4) : [],
+  });
+  return `长期记忆库：\n${isUnifiedMode ? tiered.formattedIndexedBlock : tiered.formattedBlock}`;
+})()}
 ${recalledMemoriesSummary ? `\n${recalledMemoriesSummary}\n` : ''}
 对话人（用户）身份信息：
 - 姓名/昵称：${userProfile?.name || '用户'}
@@ -4793,10 +4924,10 @@ ${isProactiveCare ? '4. 【本次为主动经期问候触发】：请主动向�
 `;
     }
 
-    // Inject Memos if permissions allow
-    if (permissions?.appAccess?.memosData && memosSummary) {
-      contextPrompt += `\n[已获授权] 读取到的用户近期备忘录摘要：
-${memosSummary}\n`;
+    // Inject Memos if permissions allow (capped to keep input prompt compact)
+    if (permissions?.appAccess?.memosData && typeof memosSummary === 'string' && memosSummary.trim()) {
+      const compactMemos = memosSummary.trim().slice(0, 800);
+      contextPrompt += `\n[已获授权] 用户近期备忘录摘要：\n${compactMemos}\n`;
     }
 
     // Inject Real Device context if granted
@@ -4842,8 +4973,21 @@ ${devicesSummary}
 `;
     }
 
-    // Inject Current Life State Context if provided
-    if (req.body.lifeStateContext) {
+    // Inject Current Life State Context (compact events preferred in unified mode)
+    if (isUnifiedMode && Array.isArray(activeLifeEvents)) {
+      if (activeLifeEvents.length > 0) {
+        const eventLines = activeLifeEvents.slice(0, 6).map((evt: any) => {
+          const idPart = evt.id ? `id="${evt.id}"` : '';
+          const typePart = evt.type || 'custom';
+          const statusPart = evt.status || 'ongoing';
+          const progressPart = evt.latestProgress ? ` | 最新进展: ${evt.latestProgress}` : '';
+          return `• [${idPart}, ${typePart}, ${statusPart}] ${evt.title}: ${evt.summary || ''}${progressPart}`;
+        });
+        contextPrompt += `\n【📌 角色当前活跃生活状态与待续事件】:\n${eventLines.join('\n')}\n请保持连续性，不要编造冲突近况。\n`;
+      } else if (allowLifeStateInReply) {
+        contextPrompt += `\n【📌 角色当前活跃生活状态与待续事件】: 暂无进行中事件。\n`;
+      }
+    } else if (req.body.lifeStateContext) {
       contextPrompt += `\n${req.body.lifeStateContext}\n`;
     }
 
@@ -4851,7 +4995,50 @@ ${devicesSummary}
       contextPrompt += `\n${crossChannelTransitionContext.trim()}\n`;
     }
 
-    contextPrompt += `\n【🎨 真实图像生成工具调用能力 (generate_image)】:
+    if (isUnifiedMode) {
+      contextPrompt += `\n【🎨 真实图像生成工具调用能力 (generate_image)】:
+仅当用户**明确要求你画图、生成图片、制作图片、做头像、画场景、拍一张发过来、画一只/画一幅……**时，才在 JSON 的 "actions" 数组中返回：
+{ "type": "generate_image", "prompt": "详细英文/中文视觉提示词", "imageDescription": "简明中文画面描述", "aspectRatio": "1:1", "negativePrompt": "" }
+如果用户只是闲聊或讨论图片，严禁触发画图，"actions" 必须为 []。
+
+【📱 微信真人打字与分句连发习惯】:
+在真实微信聊天中，真人通常把回复拆成 1~4 条简短自然的口语气泡（每条简明随性，不要书面化大段独白）。
+
+【🧩 单次统一结构化输出协议（必须严格遵守）】:
+你必须一次性完成「微信聊天回复」与可选的「长期记忆更新判断」「生活状态更新判断」，只输出一个合法的 JSON 对象（不要用 Markdown 代码块包裹，不要输出任何 JSON 之外的多余文字或思考前缀）：
+{
+  "reply": {
+    "messages": ["第1条自然微信气泡", "可选第2条气泡"]
+  },
+  "memoryOperations": [],
+  "lifeStatePatch": {},
+  "actions": []
+}
+
+各字段严格规范：
+1. "reply.messages"：必填，1~4 条符合你人设口吻的微信回复文本数组。
+2. "memoryOperations"：${
+        allowMemoryInReply
+          ? `【默认必须为 []】！每轮最多只能输出 1 条高价值操作；普通闲聊、寒暄、情绪碎片（如“我困了”“今天吃啥”）、AI自己的台词、或没有长期价值的话必须输出 []。
+   - 仅当本轮用户明确表达了值得长期记住的事实（如“记住我不能吃青霉素”、过敏史、核心偏好、边界底线、重要约定、长期项目/目标）时才输出：
+     [{ "action": "add" | "merge" | "replace", "targetIndex": null | 记忆编号数字, "content": "精炼第三人称陈述句", "category": "core|preference|boundary|health|project|relationship|experience", "importance": 85~100整数, "confidence": 0.85~1.0小数, "reason": "简短原因" }]
+   - 严禁“对话提及:”“用户说了:”等机械前缀，严禁“...”截断句，严禁直接照抄无上下文原话。
+   - 必须满足 importance >= 85 且 confidence >= 0.85；达不到门槛一律输出 []。
+   - 若上方记忆库某条编号后标有 [手动保护]，绝对禁止 merge/replace 它；若记忆库已包含相同信息，不要重复添加，输出 []。
+   - 当对已有非保护记忆进行合并或更新时，action 设为 "merge" 或 "replace" 并准确填写记忆库方括号中的数字编号 targetIndex。`
+          : `当前角色已关闭自动长期记忆提取，本字段必须始终输出 []。`
+      }
+3. "lifeStatePatch"：${
+        allowLifeStateInReply
+          ? `【默认必须为 {}】！仅当本轮聊天明确产生或推进了角色自身近况/情绪/健康/计划/待跟进事件时才填写变更字段；没有变化必须输出 {}。
+   - 允许的字段白名单：action("create"|"update"|"resolve"|"none")、id(更新或完结上方已有活跃事件时填对应id)、type("future_plan"|"waiting_result"|"ongoing_issue"|"recent_emotion"|"health_status"|"temporary_goal"|"custom")、title、summary、status("pending"|"ongoing"|"waiting"|"completed"|"cancelled")、importance(1~5)、latestProgress、resolutionSummary、dueHours(1~72)、mood、health、plan、activity。
+   - 严禁填写“无”“正常”“暂无”等占位值；玩笑/角色扮演夸张台词不要写入。`
+          : `当前已关闭自动生活状态提取，本字段必须始终输出 {}。`
+      }
+4. "actions"：无画图指令时必须为 []。
+`;
+    } else {
+      contextPrompt += `\n【🎨 真实图像生成工具调用能力 (generate_image)】:
 你连接了独立的图像生成系统。请严格遵守以下语义触发规范：
 1. 仅当用户**明确要求你画图、生成图片、制作图片、做头像、画场景、拍一张发过来、画一只/画一幅……**时，才触发画图工具。
 2. 如果用户只是在讨论图片、夸奖“这画得真好看”、或者闲聊询问图片功能，**绝对不要**触发画图工具。
@@ -4868,6 +5055,7 @@ ${devicesSummary}
 【核心输出格式要求】：
 请直接输出你给用户的微信回复文本（保持微信口语化、亲切自如，适合微信聊天，多句话之间换行隔开，不要输出多余的推理说明或格式化前缀）；若需要触发画图，请在回复末尾紧跟 <image_action>{...}</image_action>。
 `;
+    }
 
     // Defensive ID-based filtering: Ensure conversationHistory contains ONLY prior history messages and excludes current turn pending messages strictly by ID
     const turnMsgIdSet = new Set(Array.isArray(currentTurnMessageIds) ? currentTurnMessageIds : []);
@@ -5068,6 +5256,7 @@ ${devicesSummary}
         customHeaders: textGenConfig.customHeaders,
         thinkingConfig: textGenConfig.thinkingConfig,
         stream: Boolean(textGenConfig.thinkingConfig?.useStreaming),
+        responseMimeType: isUnifiedMode ? 'application/json' : undefined,
         timeoutMs: textGenConfig.timeoutMs,
       });
       if (!aiDetailedResult.text || !aiDetailedResult.text.trim()) {
@@ -5165,19 +5354,11 @@ ${devicesSummary}
     }
     replyContent = extracted.cleanText;
 
-    // Extract <device_action> tags if present
-    const deviceActionRegex = /<device_action>([\s\S]*?)<\/device_action>/gi;
-    let match: RegExpExecArray | null;
-    while ((match = deviceActionRegex.exec(replyContent)) !== null) {
-      try {
-        const actionData = JSON.parse(match[1].trim());
-        extractedDeviceActions.push(actionData);
-      } catch (err) {
-        console.warn('Failed to parse device_action JSON from AI reply:', match[1]);
-      }
-    }
+    let validatedMemoryOps: ReturnType<typeof sanitizeAndValidateMemoryOperations> = [];
+    let validatedLifeStatePatch = sanitizeLifeStatePatch({});
+    let contextSummaryPatch: string | undefined;
+    let finalBubbles: string[] = [];
 
-    // Extract structured <image_action> tags (or JSON { text, actions: [...] }) without exposing raw JSON to user
     const extractedActions: Array<{
       type: 'generate_image';
       prompt: string;
@@ -5186,85 +5367,147 @@ ${devicesSummary}
       negativePrompt?: string;
     }> = [];
 
-    const imageActionRegex = /<image_action>([\s\S]*?)<\/image_action>/gi;
-    let imgMatch: RegExpExecArray | null;
-    while ((imgMatch = imageActionRegex.exec(replyContent)) !== null) {
-      try {
-        const parsedAction = JSON.parse(imgMatch[1].trim());
-        const isGenImg =
-          parsedAction &&
-          (parsedAction.type === 'generate_image' || parsedAction.action === 'generate_image') &&
-          typeof parsedAction.prompt === 'string' &&
-          parsedAction.prompt.trim();
-        if (isGenImg) {
+    const extractInlineToolTags = (rawSegment: string): string => {
+      let segment = rawSegment;
+
+      const deviceActionRegex = /<device_action>([\s\S]*?)<\/device_action>/gi;
+      let match: RegExpExecArray | null;
+      while ((match = deviceActionRegex.exec(segment)) !== null) {
+        try {
+          const actionData = JSON.parse(match[1].trim());
+          extractedDeviceActions.push(actionData);
+        } catch {
+          console.warn('Failed to parse device_action JSON from AI reply:', match[1]);
+        }
+      }
+
+      const imageActionRegex = /<image_action>([\s\S]*?)<\/image_action>/gi;
+      let imgMatch: RegExpExecArray | null;
+      while ((imgMatch = imageActionRegex.exec(segment)) !== null) {
+        try {
+          const parsedAction = JSON.parse(imgMatch[1].trim());
+          const isGenImg =
+            parsedAction &&
+            (parsedAction.type === 'generate_image' || parsedAction.action === 'generate_image') &&
+            typeof parsedAction.prompt === 'string' &&
+            parsedAction.prompt.trim();
+          if (isGenImg) {
+            extractedActions.push({
+              type: 'generate_image',
+              prompt: parsedAction.prompt.trim(),
+              imageDescription:
+                typeof parsedAction.imageDescription === 'string' && parsedAction.imageDescription.trim()
+                  ? parsedAction.imageDescription.trim()
+                  : parsedAction.prompt.trim().slice(0, 100),
+              aspectRatio: typeof parsedAction.aspectRatio === 'string' ? parsedAction.aspectRatio.trim() : '1:1',
+              negativePrompt: typeof parsedAction.negativePrompt === 'string' ? parsedAction.negativePrompt.trim() : '',
+            });
+          }
+        } catch {
+          console.warn('[Chat] Failed to parse <image_action> JSON');
+        }
+      }
+
+      segment = segment
+        .replace(/<device_action>[\s\S]*?<\/device_action>/gi, '')
+        .replace(/<image_action>[\s\S]*?<\/image_action>/gi, '')
+        .replace(/<\/?(?:image_action|device_action)[^>]*>/gi, '')
+        .trim();
+
+      return sanitizeReplyText(segment);
+    };
+
+    const collectImageActionsFromArray = (actionsArr: unknown) => {
+      if (!Array.isArray(actionsArr)) return;
+      for (const act of actionsArr as any[]) {
+        if (
+          act &&
+          (act.type === 'generate_image' || act.action === 'generate_image') &&
+          typeof act.prompt === 'string' &&
+          act.prompt.trim()
+        ) {
           extractedActions.push({
             type: 'generate_image',
-            prompt: parsedAction.prompt.trim(),
+            prompt: act.prompt.trim(),
             imageDescription:
-              typeof parsedAction.imageDescription === 'string' && parsedAction.imageDescription.trim()
-                ? parsedAction.imageDescription.trim()
-                : parsedAction.prompt.trim().slice(0, 100),
-            aspectRatio: typeof parsedAction.aspectRatio === 'string' ? parsedAction.aspectRatio.trim() : '1:1',
-            negativePrompt: typeof parsedAction.negativePrompt === 'string' ? parsedAction.negativePrompt.trim() : '',
+              typeof act.imageDescription === 'string' && act.imageDescription.trim()
+                ? act.imageDescription.trim()
+                : act.prompt.trim().slice(0, 100),
+            aspectRatio: typeof act.aspectRatio === 'string' ? act.aspectRatio.trim() : '1:1',
+            negativePrompt: typeof act.negativePrompt === 'string' ? act.negativePrompt.trim() : '',
           });
         }
-      } catch {
-        console.warn('[Chat] Failed to parse <image_action> JSON');
       }
-    }
+    };
 
-    // Also handle case where model outputs raw JSON {"text":"...", "actions":[{type:"generate_image",...}]}
-    const strippedTags = replyContent
-      .replace(/<device_action>[\s\S]*?<\/device_action>/gi, '')
-      .replace(/<image_action>[\s\S]*?<\/image_action>/gi, '')
-      .trim();
+    if (isUnifiedMode) {
+      const unifiedParsed = parseUnifiedChatResponse(replyContent);
+      const parsedObj = unifiedParsed.parsedObj;
 
-    let finalReplyText = strippedTags;
-    if (strippedTags.startsWith('{') && strippedTags.endsWith('}') && strippedTags.includes('"actions"')) {
-      try {
-        const parsedObj = JSON.parse(strippedTags);
-        if (parsedObj && typeof parsedObj === 'object' && Array.isArray(parsedObj.actions)) {
-          for (const act of parsedObj.actions) {
-            if (
-              (act?.type === 'generate_image' || act?.action === 'generate_image') &&
-              typeof act.prompt === 'string' &&
-              act.prompt.trim()
-            ) {
-              extractedActions.push({
-                type: 'generate_image',
-                prompt: act.prompt.trim(),
-                imageDescription:
-                  typeof act.imageDescription === 'string' && act.imageDescription.trim()
-                    ? act.imageDescription.trim()
-                    : act.prompt.trim().slice(0, 100),
-                aspectRatio: typeof act.aspectRatio === 'string' ? act.aspectRatio.trim() : '1:1',
-                negativePrompt: typeof act.negativePrompt === 'string' ? act.negativePrompt.trim() : '',
-              });
+      if (parsedObj) {
+        collectImageActionsFromArray(parsedObj.actions);
+        if (Array.isArray(parsedObj.deviceActions)) {
+          for (const da of parsedObj.deviceActions) {
+            if (da && typeof da === 'object' && da.deviceId && da.actionId) {
+              extractedDeviceActions.push(da);
             }
           }
-          if (typeof parsedObj.text === 'string') {
-            finalReplyText = parsedObj.text;
-          }
         }
-      } catch {
-        // Keep strippedTags as plain text
+        if (typeof parsedObj.contextSummaryPatch === 'string' && parsedObj.contextSummaryPatch.trim()) {
+          contextSummaryPatch = parsedObj.contextSummaryPatch.trim().slice(0, 400);
+        }
+        if (allowMemoryInReply) {
+          validatedMemoryOps = sanitizeAndValidateMemoryOperations(
+            parsedObj.memoryOperations,
+            Array.isArray(character?.memories) ? character.memories : [],
+            character?.memoryMetadata,
+            1
+          );
+        }
+        if (allowLifeStateInReply) {
+          validatedLifeStatePatch = sanitizeLifeStatePatch(parsedObj.lifeStatePatch);
+        }
       }
+
+      finalBubbles = unifiedParsed.messages
+        .map((m) => extractInlineToolTags(m))
+        .filter((m) => m.trim().length > 0);
+      replyContent = finalBubbles.join('\n');
+    } else {
+      const strippedTags = extractInlineToolTags(replyContent);
+      let finalReplyText = strippedTags;
+      if (strippedTags.startsWith('{') && strippedTags.endsWith('}') && strippedTags.includes('"actions"')) {
+        try {
+          const parsedObj = JSON.parse(strippedTags);
+          if (parsedObj && typeof parsedObj === 'object' && Array.isArray(parsedObj.actions)) {
+            collectImageActionsFromArray(parsedObj.actions);
+            if (typeof parsedObj.text === 'string') {
+              finalReplyText = sanitizeReplyText(parsedObj.text);
+            }
+          }
+        } catch {
+          // Keep strippedTags as plain text
+        }
+      }
+      replyContent = finalReplyText;
+      finalBubbles = replyContent ? [replyContent] : [];
     }
 
-    // Clean any lingering tool tags & sanitize thinking headers
-    replyContent = sanitizeReplyText(
-      finalReplyText
-        .replace(/<\/?(?:image_action|device_action)[^>]*>/gi, '')
-        .trim()
-    );
-
     const duration = Date.now() - startTime;
-
     const endpointType = textGenConfig.apiProtocol === 'openai_compatible' ? 'chat_completions' : 'generate_content';
+    const hasMemoryOps = validatedMemoryOps.length > 0;
+    const hasLifePatch = !isEmptyLifeStatePatch(validatedLifeStatePatch);
+    const logPurpose = isUnifiedMode
+      ? `微信私聊主回复（包含记忆与状态判断） - 与 ${character?.name || 'AI'} 对话 (耗时 ${duration}ms)`
+      : `与 ${character?.name || 'AI'} 对话交互 (耗时 ${duration}ms)`;
 
     res.json({
       success: true,
       text: replyContent,
+      messages: finalBubbles,
+      memoryOperations: validatedMemoryOps,
+      lifeStatePatch: validatedLifeStatePatch,
+      ...(contextSummaryPatch ? { contextSummaryPatch } : {}),
       thinkingProcess,
       reasoningAvailable,
       reasoningSource,
@@ -5287,7 +5530,7 @@ ${devicesSummary}
         durationMs: duration,
         usage: aiDetailedResult?.usage,
         isRealTokens: aiDetailedResult?.isRealTokens,
-        purpose: `与 ${character.name} 对话交互 (耗时 ${duration}ms)`,
+        purpose: logPurpose,
         protocol: textGenConfig.apiProtocol,
         endpointType,
         headersReceived: true,
@@ -5299,6 +5542,9 @@ ${devicesSummary}
         reasoningAvailable,
         reasoningSource,
         reasoningCharCount: thinkingProcess.length,
+        hasMemoryOperations: hasMemoryOps,
+        memoryOperationsCount: validatedMemoryOps.length,
+        hasLifeStatePatch: hasLifePatch,
       }),
     });
   } catch (error: any) {
@@ -8389,64 +8635,113 @@ ${conversationSnippet}
   }
 });
 
-// 11.1.6 Smart Long-term Memory Extraction Endpoint
+// 11.1.6 Smart Long-term Memory Extraction Endpoint (Structured Decisions + Quality Gate)
 app.post('/api/gemini/extract-memories', async (req, res) => {
   try {
-    const { character, userMessage, recentMessages = [], existingMemories = [], userProfile, apiConfig } = req.body;
-    if (!userMessage || !userMessage.trim()) {
-      return res.json({ success: true, extractedMemories: [] });
+    const {
+      character,
+      triggerReason = 'batch_buffer',
+      bufferedUserMessages = [],
+      userMessage = '',
+      recentMessages = [],
+      existingMemories = [],
+      protectedIndices = [],
+      userProfile,
+      apiConfig,
+    } = req.body || {};
+
+    const safeUserMessage = typeof userMessage === 'string' ? userMessage.trim() : '';
+    const safeBuffered = Array.isArray(bufferedUserMessages)
+      ? bufferedUserMessages
+          .filter((item: any) => item && typeof item.text === 'string' && item.text.trim().length > 0)
+          .slice(-20)
+      : [];
+
+    if (!safeUserMessage && safeBuffered.length === 0) {
+      return res.json({ success: true, decisions: [], skippedReason: 'empty_input' });
     }
 
+    const startTime = Date.now();
+    const isExplicit = triggerReason === 'explicit_remember';
+    const purpose = isExplicit ? '用户明确要求记住' : '长期记忆批量整理';
+
     const memCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
-    const characterName = character?.name || 'AI';
-    const userName = userProfile?.name || '用户';
+    const characterName = typeof character?.name === 'string' && character.name.trim() ? character.name.trim() : 'AI';
+    const userName = typeof userProfile?.name === 'string' && userProfile.name.trim() ? userProfile.name.trim() : '用户';
 
-    const conversationSnippet = (recentMessages || [])
-      .slice(-6)
-      .map((m: any) => `${m.sender === 'user' ? userName : characterName}: ${m.text || ''}`)
+    const safeExistingMemories: string[] = Array.isArray(existingMemories)
+      ? existingMemories.filter((m: unknown): m is string => typeof m === 'string')
+      : [];
+    const protectedSet = new Set<number>(
+      Array.isArray(protectedIndices)
+        ? protectedIndices.filter((n: unknown): n is number => typeof n === 'number' && Number.isInteger(n))
+        : []
+    );
+
+    const conversationSnippet = (Array.isArray(recentMessages) ? recentMessages : [])
+      .slice(-24)
+      .map((m: any) => `${m?.sender === 'user' ? userName : characterName}: ${typeof m?.text === 'string' ? m.text : ''}`)
       .join('\n');
 
-    const memoriesSnippet = (existingMemories || [])
-      .map((m: string, i: number) => `${i + 1}. ${m}`)
+    const bufferedSnippet = safeBuffered
+      .map((b: any, idx: number) => `${idx + 1}. ${String(b.text).trim()}`)
       .join('\n');
 
-    const prompt = `你是一个高度智能的“AI 角色长期记忆提炼器 (Long-term Memory Extractor)”。
-你的任务是分析【${userName}】发给【${characterName}】的最新消息及上下文对话，判断其中是否包含【确实值得长期保存】的关键个人信息、偏好、约定或重大事项。
+    const memoriesSnippet = safeExistingMemories.length > 0
+      ? safeExistingMemories
+          .map((m, i) => `[${i}] ${m}${protectedSet.has(i) ? ' [手动添加/保护：严禁merge或replace]' : ''}`)
+          .join('\n')
+      : '(暂无已有长期记忆)';
 
-【AI 角色已有长期记忆】：
-${memoriesSnippet || '(暂无已有长期记忆)'}
+    const prompt = `你是一个严格克制的“AI 角色长期记忆判断与提炼器”。
+当前触发模式：${isExplicit ? '【用户明确要求记住】' : '【累积对话批量整理】'}。
+你的任务是综合分析【${userName}】与【${characterName}】最近一轮（不少于20条窗口）对话与本批待整理消息，决定是否需要新增、合并或更新长期记忆。
 
-【最新对话上下文】：
-${conversationSnippet}
+【AI 角色已有长期记忆（带编号）】：
+${memoriesSnippet}
 
-【当前最新输入消息】：
-${userMessage}
+【最近完整对话上下文（最多24条）】：
+${conversationSnippet || '(暂无上下文)'}
 
-【记忆提取与判断准则】：
-一、允许提炼的【高价值长期记忆】类别：
-1. 用户稳定的个人偏好与禁忌（如：“用户喜欢吃辣，受不了羊肉膻味”、“用户喜欢看悬疑电影”）
-2. 用户明确的沟通习惯与要求（如：“用户希望AI说话温柔自然，不要使用冰冷的官方语气”）
-3. 用户的重要经历（如：“用户曾在海外留学三年”、“用户曾担任过讲师”）
-4. 用户与当前AI的重要共同经历/专属约定（如：“双方约定每周六晚上聊天”、“约定以后一起去旅行”）
-5. 用户持续进行的长期项目/人生目标（如：“用户正在开发AI小手机App”、“用户正在准备考研”）
-6. 重要且具有持续价值的个人事实（如：“用户的生日是10月15日”、“用户养了一只叫布丁的猫”）
-7. 用户明确要求AI记住的事情（如：“记住我最喜欢的歌手是周杰伦”）
+【本批待整理的用户消息】：
+${bufferedSnippet || safeUserMessage}
 
-二、【绝对不要提取】的内容（如符合则必须返回空数组）：
-- 普通日常闲聊、语气词、问候（如：“哈哈哈哈”、“早安”、“在干嘛”、“亲亲”、“我困了”）
-- 一次性的临时状态或随口问答（如：“今天中午吃了包子”、“天气真不错”、“我去洗澡了”）
-- 调侃、吐槽、情绪化宣泄或角色扮演戏谑（如：“你个笨蛋AI”、“少来这套”）
-- 与已有长期记忆重复、高度相似或已被涵盖的信息（即使表述略有不同）
+${isExplicit ? `【当前用户明确请求输入】：\n${safeUserMessage}\n` : ''}
+【严格筛选与禁止规则】：
+1. 只记录真正具有长期价值的个人稳定事实、健康禁忌、边界要求、重要关系承诺、长期项目目标或用户明确要求记住的事项。
+2. 【绝对禁止提取】以下内容（即使出现也必须忽略或输出 ignore）：
+   - 普通日常闲聊、问候、语气词（如“早安”“在干嘛”“哈哈”“好困”“晚安”）
+   - 一次性状态（如今天吃了什么、天气怎样、去洗澡了、刚下班）
+   - 临时情绪、玩笑、吐槽、反话、调侃
+   - 剧情扮演、游戏对话、小剧场或虚构设定中的台词
+   - AI 自己说的承诺、自述或表态（只能基于用户的真实事实/要求，不能把 AI 的台词当成用户记忆）
+   - 没有上下文把握的猜测、与已有记忆同义改写的重复句
+   - 情绪化冲动发言（例如一时气话“分手吧”“再也不理你了”），除非用户明确要求记住或在不同轮次反复认真确认。
+3. 【质量门槛】：
+   - importance (0-100)：只有 >= 85 分的长期重要事实才能保留。
+   - confidence (0-1)：只有 >= 0.85 的高确定性判断才能保留。
+   - 常规批量整理单次最多新增 1~2 条；宁缺毋滥，没有高价值新事实则返回空数组 "decisions": []。
+4. 【操作类型说明】：
+   - "add": 全新、无重复的高价值长期记忆（targetIndex 填 null）。
+   - "merge": 与已有某条自动记忆 [targetIndex] 高度相关，需要把旧记忆和新补充整合成一条更完整的陈述（targetIndex 填对应编号，禁止指向[手动添加/保护]条目）。
+   - "replace": 用户的长期事实明确发生了变更（如换城市/换工作/偏好更新），替代已有条目 [targetIndex]（禁止指向[手动添加/保护]条目）。
+   - "ignore": 不值得记录（无需输出或仅作说明）。
+5. 【格式要求】：
+   - content 必须是以“用户”或“双方”开头的第三人称完整陈述句，严禁出现“对话提及:”“用户说了:”“第1句:”等机械前缀，严禁省略号截断。
+   - category 只能是以下之一：core | preference | boundary | health | project | relationship | experience。
 
-三、提炼格式要求：
-1. 记忆必须是以“用户”开头的干净、独立、概括性陈述句，如：“用户正在开发AI小手机App。”或“用户偏好温柔自然的交流方式。”
-2. 严禁带有“对话提及:”、“用户说了:”、“第1句:”等机械或元文本前缀。
-3. 如果没有任何符合要求的【高价值新信息】，必须返回空数组 []。
-
-请严格仅返回 JSON 格式，Schema 如下：
+请严格仅返回 JSON 格式：
 {
-  "extractedMemories": [
-    "提炼出的记忆条目1"
+  "decisions": [
+    {
+      "action": "add | merge | replace | ignore",
+      "targetIndex": null,
+      "content": "完整第三人称记忆陈述句",
+      "category": "core | preference | boundary | health | project | relationship | experience",
+      "importance": 90,
+      "confidence": 0.92,
+      "reason": "简要判断依据"
+    }
   ]
 }`;
 
@@ -8464,24 +8759,306 @@ ${userMessage}
     });
 
     const rawResponse = extractThinkingAndContent(detailed.text).cleanText || detailed.text;
-    let jsonRes: any = { extractedMemories: [] };
+    let jsonRes: any = null;
     try {
       const cleanJson = rawResponse.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
       jsonRes = JSON.parse(cleanJson);
-    } catch (e) {
+    } catch {
       const m = rawResponse.match(/\{[\s\S]*\}/);
       if (m) {
         try {
           jsonRes = JSON.parse(m[0]);
         } catch {
-          console.warn('Failed to parse extract-memories JSON:', e);
+          jsonRes = null;
         }
       }
     }
 
-    res.json({ success: true, extractedMemories: jsonRes.extractedMemories || [] });
+    const validatedDecisions: any[] = [];
+    const maxAdds = isExplicit ? 3 : 2;
+    let addCount = 0;
+
+    if (jsonRes && Array.isArray(jsonRes.decisions)) {
+      for (const rawDec of jsonRes.decisions) {
+        if (!rawDec || typeof rawDec !== 'object') continue;
+        const action = rawDec.action;
+        if (action !== 'add' && action !== 'merge' && action !== 'replace') continue;
+
+        const importance = Number(rawDec.importance);
+        const confidence = Number(rawDec.confidence);
+        if (!Number.isFinite(importance) || importance < 85) continue;
+        if (!Number.isFinite(confidence) || confidence < 0.85) continue;
+
+        const content = stripMechanicalMemoryPrefix(typeof rawDec.content === 'string' ? rawDec.content : '');
+        if (!content || isPseudoMemory(content)) continue;
+
+        let targetIndex: number | null = null;
+        if (action === 'merge' || action === 'replace') {
+          if (
+            typeof rawDec.targetIndex !== 'number' ||
+            !Number.isInteger(rawDec.targetIndex) ||
+            rawDec.targetIndex < 0 ||
+            rawDec.targetIndex >= safeExistingMemories.length ||
+            protectedSet.has(rawDec.targetIndex)
+          ) {
+            continue;
+          }
+          targetIndex = rawDec.targetIndex;
+          if (isDuplicateMemory(safeExistingMemories, content, targetIndex)) continue;
+        } else {
+          if (addCount >= maxAdds) continue;
+          if (isDuplicateMemory(safeExistingMemories, content)) continue;
+          addCount++;
+        }
+
+        const classified = classifyMemoryCategoryAndTier(
+          content,
+          VALID_MEMORY_CATEGORIES.has(rawDec.category) ? rawDec.category : undefined,
+          'auto',
+          isExplicit
+        );
+
+        validatedDecisions.push({
+          action,
+          targetIndex,
+          content,
+          category: classified.category,
+          importance,
+          confidence,
+          reason: typeof rawDec.reason === 'string' ? rawDec.reason.trim().slice(0, 120) : '',
+        });
+      }
+    }
+
+    res.json({
+      success: true,
+      decisions: validatedDecisions,
+      skippedReason: !jsonRes ? 'invalid_model_json' : undefined,
+      apiLog: buildApiLogObject({
+        appName: '微信-长期记忆',
+        provider: memCfg.providerType,
+        modelName: memCfg.model,
+        interfaceType: 'MemoryExtract',
+        category: 'text_generation',
+        status: 'success',
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        purpose,
+        protocol: memCfg.apiProtocol,
+      }),
+    });
   } catch (err: any) {
     return handleAiEndpointError(res, err, 'extract-memories');
+  }
+});
+
+// 11.1.7 User-Confirmed Existing Memory Consolidation Analysis Endpoint
+app.post('/api/gemini/consolidate-memories', async (req, res) => {
+  try {
+    const {
+      character,
+      existingMemories = [],
+      protectedIndices = [],
+      userProfile,
+      apiConfig,
+    } = req.body || {};
+
+    const safeMemories: string[] = Array.isArray(existingMemories)
+      ? existingMemories.filter((m: unknown): m is string => typeof m === 'string' && m.trim().length > 0).slice(0, 400)
+      : [];
+
+    if (safeMemories.length === 0) {
+      return res.json({
+        success: true,
+        plan: { summary: '当前角色暂无可整理的记忆。', items: [] },
+      });
+    }
+
+    const startTime = Date.now();
+    const memCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
+    const characterName = typeof character?.name === 'string' && character.name.trim() ? character.name.trim() : 'AI';
+    const userName = typeof userProfile?.name === 'string' && userProfile.name.trim() ? userProfile.name.trim() : '用户';
+
+    const protectedSet = new Set<number>(
+      Array.isArray(protectedIndices)
+        ? protectedIndices.filter((n: unknown): n is number => typeof n === 'number' && Number.isInteger(n))
+        : []
+    );
+
+    const indexedList = safeMemories
+      .map((m, i) => `[${i}] ${m}${protectedSet.has(i) ? ' [手动添加/保护]' : ''}`)
+      .join('\n');
+
+    const prompt = `你是一个谨慎且严谨的“AI 角色长期记忆整理分析器”。
+当前正在为【${userName}】整理 AI 角色【${characterName}】的已有长期记忆库。
+本次只生成【整理建议方案】，最终需由用户亲自确认后才会执行。
+
+【现有全部记忆（共 ${safeMemories.length} 条，编号 0~${safeMemories.length - 1}）】：
+${indexedList}
+
+【整理原则】：
+1. 严禁凭空编造原记忆中不存在的新事实！
+2. 凡标有 [手动添加/保护] 的条目优先级最高：原则上保持 "keep"（或仅在存在明显冗余重复且合并后不丢失信息时才建议合并，严禁建议删除有效手动记忆）。
+3. 分类操作：
+   - "keep": 清晰、完整、无重复的高价值记忆，原样保留（targetIndices 填 [i]）。
+   - "merge": 语义高度重复、碎片化或同一主题可合并的多条记忆，整合为一条通顺完整的陈述（targetIndices 填 2 个及以上索引，afterText 填合并后完整句子）。
+   - "update": 表述残缺、有机械前缀（如“对话提及:”但核心信息完整）或语病，进行清洗润色（targetIndices 填 [i]，afterText 填完整干净句子）。
+   - "delete": 确实无意义的历史伪记忆、纯情绪碎片、截断残句或无信息量水句（targetIndices 填 [i]）。
+4. 每个编号 0~${safeMemories.length - 1} 至多出现在一个建议项中，不得跨项重复引用同一个编号。
+5. afterText 必须是完整句子，严禁省略号截断。
+6. category 只能是：core | preference | boundary | health | project | relationship | experience；tier 只能是 core | normal。
+
+请严格仅返回 JSON 格式：
+{
+  "summary": "一句话总结本次整理发现（如重复条目数量、碎片清理建议等）",
+  "items": [
+    {
+      "action": "keep | merge | update | delete",
+      "targetIndices": [0],
+      "afterText": "整理后的完整记忆正文（delete 可省略）",
+      "category": "core | preference | boundary | health | project | relationship | experience",
+      "tier": "core | normal",
+      "reason": "具体原因说明",
+      "confidence": 0.92
+    }
+  ]
+}`;
+
+    const detailed = await callAiServiceDetailed({
+      prompt,
+      model: memCfg.model,
+      apiKey: memCfg.apiKey,
+      baseUrl: memCfg.baseUrl,
+      providerType: memCfg.providerType,
+      apiProtocol: memCfg.apiProtocol,
+      customHeaders: memCfg.customHeaders,
+      thinkingConfig: memCfg.thinkingConfig,
+      responseMimeType: 'application/json',
+      timeoutMs: memCfg.timeoutMs,
+    });
+
+    const rawResponse = extractThinkingAndContent(detailed.text).cleanText || detailed.text;
+    let jsonRes: any = null;
+    try {
+      const cleanJson = rawResponse.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
+      jsonRes = JSON.parse(cleanJson);
+    } catch {
+      const m = rawResponse.match(/\{[\s\S]*\}/);
+      if (m) {
+        try {
+          jsonRes = JSON.parse(m[0]);
+        } catch {
+          jsonRes = null;
+        }
+      }
+    }
+
+    if (!jsonRes || !Array.isArray(jsonRes.items)) {
+      return res.status(502).json({
+        success: false,
+        error: '记忆整理分析结果格式异常，未修改任何现有记忆，请稍后重试',
+        apiLog: buildApiLogObject({
+          appName: '微信-长期记忆',
+          provider: memCfg.providerType,
+          modelName: memCfg.model,
+          interfaceType: 'MemoryConsolidate',
+          category: 'text_generation',
+          status: 'failed',
+          httpStatus: 502,
+          durationMs: Date.now() - startTime,
+          usage: detailed.usage,
+          isRealTokens: detailed.isRealTokens,
+          purpose: `整理现有长期记忆 (${characterName})`,
+          error: '整理分析返回格式异常',
+          protocol: memCfg.apiProtocol,
+        }),
+      });
+    }
+
+    const usedIndices = new Set<number>();
+    const validatedItems: any[] = [];
+
+    jsonRes.items.forEach((rawItem: any, idx: number) => {
+      if (!rawItem || typeof rawItem !== 'object') return;
+      const rawIndices = Array.isArray(rawItem.targetIndices)
+        ? rawItem.targetIndices.filter(
+            (n: unknown): n is number =>
+              typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < safeMemories.length
+          )
+        : [];
+      const uniqueIndices = Array.from(new Set<number>(rawIndices)).filter((n) => !usedIndices.has(n));
+      if (uniqueIndices.length === 0) return;
+
+      let action = rawItem.action;
+      if (action !== 'keep' && action !== 'merge' && action !== 'update' && action !== 'delete') {
+        action = 'keep';
+      }
+      if (action === 'merge' && uniqueIndices.length < 2) {
+        action = 'update';
+      }
+
+      const beforeTexts = uniqueIndices.map((i) => safeMemories[i]);
+      const hasManual = uniqueIndices.some((i) => protectedSet.has(i));
+
+      let afterText: string | undefined;
+      if (action !== 'delete') {
+        const candidateAfter = stripMechanicalMemoryPrefix(
+          typeof rawItem.afterText === 'string' && rawItem.afterText.trim()
+            ? rawItem.afterText
+            : beforeTexts[0]
+        );
+        if (!candidateAfter || isPseudoMemory(candidateAfter)) {
+          afterText = beforeTexts[0];
+          if (action === 'update') action = 'keep';
+        } else {
+          afterText = candidateAfter;
+        }
+      }
+
+      uniqueIndices.forEach((n) => usedIndices.add(n));
+      const classified = classifyMemoryCategoryAndTier(
+        afterText || beforeTexts[0],
+        VALID_MEMORY_CATEGORIES.has(rawItem.category) ? rawItem.category : undefined,
+        hasManual ? 'manual' : 'auto'
+      );
+
+      validatedItems.push({
+        id: `plan_${idx}_${uniqueIndices.join('_')}`,
+        action,
+        targetIndices: uniqueIndices,
+        beforeTexts,
+        afterText,
+        category: classified.category,
+        tier: rawItem.tier === 'core' || rawItem.tier === 'normal' ? rawItem.tier : classified.tier,
+        reason: typeof rawItem.reason === 'string' && rawItem.reason.trim() ? rawItem.reason.trim().slice(0, 180) : '建议处理',
+        confidence: typeof rawItem.confidence === 'number' ? rawItem.confidence : 0.9,
+        hasManualProtected: hasManual,
+      });
+    });
+
+    res.json({
+      success: true,
+      plan: {
+        summary: typeof jsonRes.summary === 'string' ? jsonRes.summary.trim() : undefined,
+        items: validatedItems,
+      },
+      apiLog: buildApiLogObject({
+        appName: '微信-长期记忆',
+        provider: memCfg.providerType,
+        modelName: memCfg.model,
+        interfaceType: 'MemoryConsolidate',
+        category: 'text_generation',
+        status: 'success',
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        purpose: `整理现有长期记忆 (${characterName})`,
+        protocol: memCfg.apiProtocol,
+      }),
+    });
+  } catch (err: any) {
+    return handleAiEndpointError(res, err, 'consolidate-memories');
   }
 });
 

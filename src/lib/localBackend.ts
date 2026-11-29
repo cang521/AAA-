@@ -802,6 +802,7 @@ export function createBackendUnavailableResponse(
 }
 
 function deriveAppName(path: string): string {
+  if (path.includes('extract-memories') || path.includes('consolidate-memories')) return '微信-长期记忆';
   if (path.includes('theater')) return '小剧场';
   if (path.includes('group-chat')) return '微信群聊-AI';
   if (path.includes('offline-chat') || path.includes('offline-summary')) return '线下模式-AI';
@@ -822,6 +823,8 @@ function deriveAppName(path: string): string {
 }
 
 function deriveInterfaceType(path: string): string {
+  if (path.includes('extract-memories')) return 'MemoryExtract';
+  if (path.includes('consolidate-memories')) return 'MemoryConsolidate';
   if (path.includes('theater-scenario')) return 'TheaterScenario';
   if (path.includes('theater-chat')) return 'TheaterChat';
   if (path.includes('analyze-image')) return 'ImageRecognition';
@@ -858,7 +861,10 @@ function deriveRequestMeta(init?: RequestInit): {
     try {
       const parsed = JSON.parse(init.body);
       let purposeHint = '';
-      if (parsed.theaterType) purposeHint = `小剧场 - ${parsed.theaterType}`;
+      if (parsed.triggerReason === 'explicit_remember') purposeHint = '用户明确要求记住';
+      else if (parsed.triggerReason === 'batch_buffer') purposeHint = '长期记忆批量整理';
+      else if (Array.isArray(parsed.memoryDetails) && parsed.character?.name) purposeHint = `整理现有长期记忆 (${parsed.character.name})`;
+      else if (parsed.theaterType) purposeHint = `小剧场 - ${parsed.theaterType}`;
       else if (parsed.purpose) purposeHint = parsed.purpose;
       else if (parsed.group?.name) purposeHint = `群聊 [${parsed.group.name}] AI 互动`;
       else if (parsed.character?.name) purposeHint = `与 ${parsed.character.name} 对话交互`;
@@ -924,12 +930,39 @@ async function logModelApiResponse(
               ? data.thinkingProcess.trim().length
               : undefined,
         };
+        const unifiedMeta = {
+          hasMemoryOperations:
+            typeof data.apiLog?.hasMemoryOperations === 'boolean'
+              ? data.apiLog.hasMemoryOperations
+              : typeof data.log?.hasMemoryOperations === 'boolean'
+              ? data.log.hasMemoryOperations
+              : Array.isArray(data.memoryOperations)
+              ? data.memoryOperations.length > 0
+              : undefined,
+          memoryOperationsCount:
+            typeof data.apiLog?.memoryOperationsCount === 'number'
+              ? data.apiLog.memoryOperationsCount
+              : typeof data.log?.memoryOperationsCount === 'number'
+              ? data.log.memoryOperationsCount
+              : Array.isArray(data.memoryOperations)
+              ? data.memoryOperations.length
+              : undefined,
+          hasLifeStatePatch:
+            typeof data.apiLog?.hasLifeStatePatch === 'boolean'
+              ? data.apiLog.hasLifeStatePatch
+              : typeof data.log?.hasLifeStatePatch === 'boolean'
+              ? data.log.hasLifeStatePatch
+              : data.lifeStatePatch && typeof data.lifeStatePatch === 'object'
+              ? Object.keys(data.lifeStatePatch).length > 0
+              : undefined,
+        };
         const contextExtras = {
           contextRawCount: data.apiLog?.contextRawCount ?? data.log?.contextRawCount ?? respCm?.rawCount ?? meta.contextRawCount,
           contextSummarizedCount: data.apiLog?.contextSummarizedCount ?? data.log?.contextSummarizedCount ?? respCm?.summarizedCount ?? meta.contextSummarizedCount,
           contextEstimatedTokens: data.apiLog?.contextEstimatedTokens ?? data.log?.contextEstimatedTokens ?? respCm?.estimatedTokens ?? meta.contextEstimatedTokens,
           contextCompressed: data.apiLog?.contextCompressed ?? data.log?.contextCompressed ?? respCm?.didCompress ?? meta.contextCompressed,
           ...reasoningMeta,
+          ...unifiedMeta,
         };
         if (data.apiLog) {
           recordApiLog({

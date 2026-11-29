@@ -1,4 +1,5 @@
-import { LifeEvent, LifeEventStatus, LifeEventType } from '../../types';
+import { LifeEvent, LifeEventStatus, LifeEventType, LifeStatePatch } from '../../types';
+import { isEmptyLifeStatePatch, sanitizeLifeStatePatch } from './lifeStatePatch';
 
 export const LIFE_EVENTS_STORAGE_KEY = 'phone_life_events_v1';
 
@@ -228,4 +229,172 @@ export function getLifeContextForPrompt(characterId?: string): string {
   });
 
   return `\n【用户当前生活状态 (Current Life State)】\n${lines.join('\n')}\n(提示: 以上是用户最近正在经历的事情或未完结的动态。在交流或问候中请自然保留这份生活连续性，不需要突兀搬出来，但在合适的时候可以适度关心或跟进。)\n`;
+}
+
+/**
+ * Return compact active life events for token-efficient single-call prompt context.
+ */
+export function getCompactActiveLifeEventsForPrompt(
+  characterId?: string,
+  limit = 5
+): Array<{
+  id: string;
+  type: LifeEventType;
+  title: string;
+  summary: string;
+  status: LifeEventStatus;
+  latestProgress?: string;
+}> {
+  const active = getLifeEventsSync({
+    status: ['pending', 'ongoing', 'waiting'],
+    characterId,
+  });
+  return active.slice(0, limit).map((evt) => ({
+    id: evt.id,
+    type: evt.type,
+    title: evt.title,
+    summary: evt.summary,
+    status: evt.status,
+    ...(evt.latestProgress ? { latestProgress: evt.latestProgress } : {}),
+  }));
+}
+
+/**
+ * Whitelist-validate and merge lifeStatePatch returned from the single main chat API response.
+ * Never makes any API calls, never overwrites the whole state, isolates created events per character,
+ * and never throws so chat reply display cannot be disrupted.
+ */
+export async function applyLifeStatePatchFromReply(
+  rawPatch: unknown,
+  options: {
+    characterId: string;
+    sourceMessageIds?: string[];
+    autoExtractEnabled?: boolean;
+    isReroll?: boolean;
+  }
+): Promise<{ applied: boolean }> {
+  try {
+    if (!options?.characterId || options.autoExtractEnabled === false || options.isReroll) {
+      return { applied: false };
+    }
+    if (isEmptyLifeStatePatch(rawPatch)) {
+      return { applied: false };
+    }
+
+    const patch: LifeStatePatch = sanitizeLifeStatePatch(rawPatch);
+    const { characterId, sourceMessageIds } = options;
+
+    const allEvents = loadLifeEventsSync();
+    const canTouchEvent = (evt: LifeEvent) =>
+      !evt.allowedCharacterIds ||
+      evt.allowedCharacterIds.length === 0 ||
+      evt.allowedCharacterIds.includes(characterId);
+
+    if (patch.action === 'resolve' && patch.id) {
+      const target = allEvents.find((e) => e.id === patch.id && canTouchEvent(e));
+      if (target) {
+        await resolveLifeEvent(target.id, patch.resolutionSummary || patch.latestProgress);
+        return { applied: true };
+      }
+    }
+
+    if (patch.action === 'update' && patch.id) {
+      const target = allEvents.find((e) => e.id === patch.id && canTouchEvent(e));
+      if (target) {
+        const updates: Partial<LifeEvent> = {};
+        if (patch.latestProgress) updates.latestProgress = patch.latestProgress;
+        if (patch.resolutionSummary) updates.resolutionSummary = patch.resolutionSummary;
+        if (patch.status) updates.status = patch.status;
+        if (patch.summary) updates.summary = patch.summary;
+        if (patch.title) updates.title = patch.title;
+        if (typeof patch.importance === 'number') updates.importance = patch.importance;
+
+        if (Object.keys(updates).length > 0) {
+          await updateLifeEvent(target.id, updates);
+          return { applied: true };
+        }
+      }
+      return { applied: false };
+    }
+
+    // Normalize either explicit create OR compact patch fields (mood / health / plan / activity)
+    let resolvedType: LifeEventType | undefined = patch.type;
+    let resolvedTitle = patch.title;
+    let resolvedSummary = patch.summary;
+
+    if (!resolvedTitle) {
+      if (patch.health) {
+        resolvedType = resolvedType || 'health_status';
+        resolvedTitle = patch.health.slice(0, 30);
+        resolvedSummary = resolvedSummary || patch.health;
+      } else if (patch.plan) {
+        resolvedType = resolvedType || 'future_plan';
+        resolvedTitle = patch.plan.slice(0, 30);
+        resolvedSummary = resolvedSummary || patch.plan;
+      } else if (patch.mood) {
+        resolvedType = resolvedType || 'recent_emotion';
+        resolvedTitle = patch.mood.slice(0, 30);
+        resolvedSummary = resolvedSummary || patch.mood;
+      } else if (patch.activity) {
+        resolvedType = resolvedType || 'ongoing_issue';
+        resolvedTitle = patch.activity.slice(0, 30);
+        resolvedSummary = resolvedSummary || patch.activity;
+      }
+    }
+
+    if (!resolvedTitle) {
+      return { applied: false };
+    }
+
+    const finalType: LifeEventType = resolvedType || 'custom';
+    const normalizedTitleKey = resolvedTitle.replace(/\s+/g, '').toLowerCase();
+
+    // Avoid creating duplicate active events for the same character
+    const existingSameTitle = allEvents.find(
+      (evt) =>
+        evt.status !== 'completed' &&
+        evt.status !== 'cancelled' &&
+        evt.allowedCharacterIds?.includes(characterId) &&
+        evt.title.replace(/\s+/g, '').toLowerCase() === normalizedTitleKey
+    );
+
+    if (existingSameTitle) {
+      await updateLifeEvent(existingSameTitle.id, {
+        summary: resolvedSummary || existingSameTitle.summary,
+        latestProgress: patch.latestProgress || resolvedSummary || existingSameTitle.latestProgress,
+        status: patch.status || existingSameTitle.status,
+      });
+      return { applied: true };
+    }
+
+    const nowMs = Date.now();
+    let followUpDelayMs = 3600000 * 12;
+    if (typeof patch.dueHours === 'number' && patch.dueHours > 0) {
+      followUpDelayMs = 3600000 * Math.min(patch.dueHours, 72);
+    } else if (finalType === 'recent_emotion') {
+      followUpDelayMs = 3600000 * 4;
+    } else if (finalType === 'future_plan') {
+      followUpDelayMs = 3600000 * 5;
+    } else if (finalType === 'health_status') {
+      followUpDelayMs = 3600000 * 6;
+    }
+
+    await saveLifeEvent({
+      title: resolvedTitle,
+      type: finalType,
+      summary: resolvedSummary || resolvedTitle,
+      status: patch.status || 'ongoing',
+      importance: patch.importance || 3,
+      latestProgress: patch.latestProgress,
+      nextFollowUpAt: nowMs + followUpDelayMs,
+      sourceType: 'chat_extraction',
+      allowedCharacterIds: [characterId],
+      sourceMessageIds: Array.isArray(sourceMessageIds) ? sourceMessageIds : [],
+    });
+
+    return { applied: true };
+  } catch (err) {
+    console.warn('[LifeStateStore] applyLifeStatePatchFromReply ignored malformed patch:', err);
+    return { applied: false };
+  }
 }

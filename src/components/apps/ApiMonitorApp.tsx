@@ -464,6 +464,31 @@ export const ApiMonitorApp: React.FC<ApiMonitorAppProps> = ({
                       </span>
                     </div>
                   )}
+
+                  {cat === 'text_generation' &&
+                    log.status !== 'failed' &&
+                    (typeof log.hasMemoryOperations === 'boolean' || typeof log.hasLifeStatePatch === 'boolean') && (
+                      <div className="col-span-2 flex items-center justify-between gap-2 text-[10px] bg-zinc-950/40 px-2 py-1 rounded-lg border border-zinc-850/80 text-zinc-400 flex-wrap">
+                        <span>
+                          长期记忆判断:{' '}
+                          {log.hasMemoryOperations ? (
+                            <strong className="text-emerald-300 font-mono">
+                              已写入 ({log.memoryOperationsCount ?? 1} 条)
+                            </strong>
+                          ) : (
+                            <span className="text-zinc-500">无变更 ([])</span>
+                          )}
+                        </span>
+                        <span>
+                          生活状态判断:{' '}
+                          {log.hasLifeStatePatch ? (
+                            <strong className="text-sky-300 font-mono">已更新</strong>
+                          ) : (
+                            <span className="text-zinc-500">无变更 ({'{}'})</span>
+                          )}
+                        </span>
+                      </div>
+                    )}
                 </div>
               </div>
             );

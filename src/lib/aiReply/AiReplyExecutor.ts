@@ -1,19 +1,17 @@
 import { AiCharacter, ChatMessage, UserProfile, AiPermissions, WorldBook, Memo } from '../../types';
 import { getRecentChatMessages, getMessagesByIds, saveChatMessage, recallCharacterMemories, replaceChatMessagesTurn } from '../chatDb';
-import { getRecentEpisodeForNormalReply } from '../proactive/proactiveStore';
+import { getRecentEpisodeForNormalReply, loadProactiveSettings } from '../proactive/proactiveStore';
 import { getAiArchiveConfig, recallArchivedHistory } from '../chatArchiveDb';
 import { searchAiMemoryChunks } from '../aiMemoryVaultDb';
 import { systemNativeService } from '../systemNativeService';
 import { deviceService } from '../deviceService';
 import { apiFetch } from '../localBackend';
-import { getLifeContextForPrompt } from '../lifeState/lifeStateStore';
-import { triggerLifeStateExtraction } from '../lifeState/lifeStateExtractor';
-import { triggerSmartMemoryExtraction } from '../memoryExtractor';
+import { getCompactActiveLifeEventsForPrompt, applyLifeStatePatchFromReply } from '../lifeState/lifeStateStore';
+import { applyMemoryOperationsFromReply } from '../memoryExtractor';
 import { NativeNotificationService } from '../NativeNotificationService';
 import { sanitizeReplyText } from '../thinkCleaner';
 import { splitMessageIntoSentenceBubbles, calculateTypingDelay, getMultiBubbleConfig } from '../wechatMultiBubble';
 import { loadFromStorage, loadCharacters, loadApiConfig } from '../storage';
-import { updateCharacterByIdIfExists } from '../characterPersistence';
 import { evaluateWeatherContext, evaluateMenstrualContext, evaluateWorldBookContext } from './contextEvaluator';
 import { AiReplyTask, AiReplyTaskStatus } from './AiReplyTaskStore';
 import {
@@ -269,7 +267,25 @@ export async function executeAiReplyTask(
   }
   const crossChannelTransitionContext = buildGroupToPrivateTransitionPromptBlock(activeCharacter.id);
 
-  // Send request to Gemini API
+  const sentSnapshotMemories = Array.isArray(activeCharacter.memories)
+    ? [...activeCharacter.memories]
+    : [];
+  const includeMemoryExtraction = activeCharacter.autoExtractMemoryEnabled !== false;
+  const proactiveSettings = loadProactiveSettings();
+  const includeLifeStateExtraction =
+    proactiveSettings.lifeState?.enabled !== false &&
+    proactiveSettings.lifeState?.autoExtractFromChat !== false;
+  const compactActiveLifeEvents = getCompactActiveLifeEventsForPrompt(activeCharacter.id, 5);
+  const memosAllowed = Boolean(permissions?.appAccess?.memosData);
+  const compactMemosSummary =
+    memosAllowed && memos.length > 0
+      ? memos
+          .slice(0, 12)
+          .map((m) => `- ${m.title}: ${String(m.content || '').slice(0, 120)}`)
+          .join('\n')
+      : undefined;
+
+  // Send single unified request to chat API (reply + memoryOperations + lifeStatePatch)
   if (onStatusChange) await onStatusChange('generating');
   const res = await apiFetch('/api/gemini/chat', {
     method: 'POST',
@@ -290,13 +306,14 @@ export async function executeAiReplyTask(
       menstrualInfo,
       weatherInfo,
       devicesSummary,
-      memosSummary: memos.map((m) => `- ${m.title}: ${m.content}`).join('\n'),
-      lifeStateContext: getLifeContextForPrompt(activeCharacter.id),
+      memosSummary: compactMemosSummary,
+      activeLifeEvents: compactActiveLifeEvents,
       worldBookContext: worldBookEval ? worldBookEval.promptText : undefined,
-      associatedWorldBooks: worldBookEval ? worldBookEval.activeBooks : undefined,
-      associatedWorldBook: worldBookEval && worldBookEval.activeBooks[0] ? worldBookEval.activeBooks[0] : null,
       permissions,
       apiConfig,
+      structuredUnifiedReply: true,
+      includeMemoryExtraction,
+      includeLifeStateExtraction,
     }),
   });
 
@@ -352,16 +369,28 @@ export async function executeAiReplyTask(
       )
     : [];
 
-  const cleanRawText = sanitizeReplyText(data.text || '');
-  if (!cleanRawText.trim() && generateImageActions.length === 0) {
+  const serverMessages: string[] = Array.isArray(data.messages)
+    ? data.messages
+        .map((m: unknown) => (typeof m === 'string' ? sanitizeReplyText(m) : ''))
+        .filter((s: string) => s.trim().length > 0)
+    : [];
+
+  const cleanRawText = sanitizeReplyText(data.text || serverMessages.join('\n') || '');
+  if (!cleanRawText.trim() && serverMessages.length === 0 && generateImageActions.length === 0) {
     throw new Error('模型返回空内容，无法生成有效回复');
   }
 
   const shouldSplit = multiBubbleConfig.enabled;
-  const rawBubbles = cleanRawText.trim()
-    ? shouldSplit
+  const rawBubbles = shouldSplit
+    ? serverMessages.length > 1
+      ? serverMessages.slice(0, multiBubbleConfig.maxBubbles)
+      : serverMessages.length === 1
+      ? splitMessageIntoSentenceBubbles(serverMessages[0], { maxBubbles: multiBubbleConfig.maxBubbles })
+      : cleanRawText.trim()
       ? splitMessageIntoSentenceBubbles(cleanRawText, { maxBubbles: multiBubbleConfig.maxBubbles })
-      : [cleanRawText]
+      : []
+    : cleanRawText.trim()
+    ? [cleanRawText]
     : [];
 
   const bubbles = rawBubbles.map((b) => sanitizeReplyText(b)).filter((s) => s.trim().length > 0);
@@ -516,31 +545,29 @@ export async function executeAiReplyTask(
   // Mark any pending group->private transition as cleanly answered now that AI responded
   markCrossChannelAiRepliedInPrivate(activeCharacter.id, cleanRawText);
 
-  // Background Life State Extraction
-  triggerLifeStateExtraction(
-    [
-      { id: 'user_' + Date.now(), characterId: activeCharacter.id, sender: 'user', text: task.combinedUserText, timestamp: Date.now() },
-      { id: 'ai_' + Date.now(), characterId: activeCharacter.id, sender: 'ai', text: data.text || '', timestamp: Date.now() },
-    ],
-    activeCharacter.id
-  ).catch(() => {});
+  // Apply memoryOperations & lifeStatePatch returned inside the single main chat response locally (0 extra API calls)
+  const sourceMessageIds = [...(task.currentTurnMessageIds || []), assignedTurnId];
 
-  // Smart Memory Extraction if enabled
-  if (activeCharacter.autoExtractMemoryEnabled !== false) {
-    triggerSmartMemoryExtraction({
-      character: activeCharacter,
-      combinedUserText: task.combinedUserText,
-      recentMessages: conversationHistory.slice(-6),
-      userProfile,
-      apiConfig,
-      onUpdateCharacterMemories: (newMemories: string[]) => {
-        void updateCharacterByIdIfExists(activeCharacter.id, (c) => ({
-          ...c,
-          memories: newMemories,
-        })).catch((err) => {
-          console.warn('[SmartMemoryExtract] Persist memories failed:', err);
-        });
-      },
-    }).catch((err) => console.warn('[SmartMemoryExtract] error', err));
+  try {
+    await applyMemoryOperationsFromReply({
+      characterId: activeCharacter.id,
+      autoExtractMemoryEnabled: includeMemoryExtraction,
+      isReroll: Boolean(task.isReroll),
+      sentSnapshotMemories,
+      operations: Array.isArray(data.memoryOperations) ? data.memoryOperations : [],
+    });
+  } catch (memErr) {
+    console.warn('[AiReplyExecutor] Local memoryOperations persistence skipped:', memErr);
+  }
+
+  try {
+    await applyLifeStatePatchFromReply(data.lifeStatePatch, {
+      characterId: activeCharacter.id,
+      sourceMessageIds,
+      autoExtractEnabled: includeLifeStateExtraction,
+      isReroll: Boolean(task.isReroll),
+    });
+  } catch (lifeErr) {
+    console.warn('[AiReplyExecutor] Local lifeStatePatch persistence skipped:', lifeErr);
   }
 }

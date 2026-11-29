@@ -314,6 +314,7 @@ export class AiReplyTaskManager {
         const causeCode = String(err?.causeCode || err?.cause?.code || '').toUpperCase();
         const preventAutoRetry =
           Boolean(err?.mayHaveBeenCharged) ||
+          Boolean(err?.upstreamRequestSent) ||
           err?.statusCode === 401 ||
           err?.statusCode === 403 ||
           err?.statusCode === 404 ||

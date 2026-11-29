@@ -71,6 +71,58 @@ export interface AiCharacterModelConfig {
   systemPromptPrefix?: string;
 }
 
+export type MemoryCategory =
+  | 'core'
+  | 'preference'
+  | 'boundary'
+  | 'health'
+  | 'project'
+  | 'relationship'
+  | 'experience';
+
+export type MemoryTier = 'core' | 'normal';
+export type MemorySource = 'manual' | 'auto';
+
+export interface CharacterMemoryMeta {
+  tier: MemoryTier;
+  category: MemoryCategory;
+  source: MemorySource;
+  updatedAt: number;
+  importance?: number;
+}
+
+export type MemoryExtractAction = 'ignore' | 'add' | 'merge' | 'replace';
+
+export interface MemoryExtractDecision {
+  action: MemoryExtractAction;
+  targetIndex?: number | null;
+  content: string;
+  category: MemoryCategory;
+  importance: number;
+  confidence: number;
+  reason?: string;
+}
+
+export type MemoryConsolidationGroup = 'keep' | 'merge' | 'update' | 'delete';
+
+export interface MemoryConsolidationItem {
+  id: string;
+  action: MemoryConsolidationGroup;
+  targetIndices: number[];
+  beforeTexts: string[];
+  afterText?: string;
+  category: MemoryCategory;
+  tier: MemoryTier;
+  reason: string;
+  confidence: number;
+  hasManualProtected?: boolean;
+}
+
+export interface MemoryConsolidationPlan {
+  summary?: string;
+  items: MemoryConsolidationItem[];
+}
+
 export interface AiCharacter {
   id: string;
   name: string;
@@ -82,6 +134,7 @@ export interface AiCharacter {
   personality?: string;
   greeting: string;
   memories: string[];
+  memoryMetadata?: Record<string, CharacterMemoryMeta>;
   isLocked: boolean;
   tags: string[];
   relationship?: string;
@@ -600,6 +653,9 @@ export interface ApiLog {
   reasoningAvailable?: boolean;
   reasoningSource?: ReasoningSource;
   reasoningCharCount?: number;
+  hasMemoryOperations?: boolean;
+  memoryOperationsCount?: number;
+  hasLifeStatePatch?: boolean;
 }
 
 export interface AppUsageDetail {
@@ -900,6 +956,23 @@ export interface LifeEvent {
   sourceType: LifeEventSourceType;
   allowedCharacterIds?: string[];
   metadata?: Record<string, any>;
+}
+
+export interface LifeStatePatch {
+  action?: 'none' | 'create' | 'update' | 'resolve';
+  id?: string;
+  type?: LifeEventType;
+  title?: string;
+  summary?: string;
+  status?: LifeEventStatus;
+  importance?: number;
+  latestProgress?: string;
+  resolutionSummary?: string;
+  dueHours?: number;
+  mood?: string;
+  health?: string;
+  plan?: string;
+  activity?: string;
 }
 
 export interface ProactiveSettings {

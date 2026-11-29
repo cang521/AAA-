@@ -73700,48 +73700,573 @@ var import_express = __toESM(require_express2(), 1);
 var import_path = __toESM(require("path"), 1);
 var import_dotenv = __toESM(require_main(), 1);
 
-// src/lib/thinkCleaner.ts
-function extractThinkingAndContent(rawText, extraReasoning) {
-  const thinkingParts = [];
-  if (extraReasoning && extraReasoning.trim()) {
-    thinkingParts.push(extraReasoning.trim());
+// src/lib/reasoningExtractor.ts
+function coerceReasoningValueToString(val) {
+  if (typeof val === "string") return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => {
+      if (typeof item === "string") return item;
+      if (item && typeof item === "object") {
+        const obj = item;
+        if (typeof obj.thinking === "string") return obj.thinking;
+        if (typeof obj.reasoning === "string") return obj.reasoning;
+        if (typeof obj.reasoning_content === "string") return obj.reasoning_content;
+        if (typeof obj.text === "string") return obj.text;
+      }
+      return "";
+    }).filter((s2) => s2.trim().length > 0).join("\n\n");
   }
-  let text = rawText || "";
-  const completeThinkRegex = /<think>([\s\S]*?)<\/think>/gi;
-  let match2;
-  while ((match2 = completeThinkRegex.exec(text)) !== null) {
-    const thinkContent = match2[1].trim();
-    if (thinkContent) {
-      thinkingParts.push(thinkContent);
+  if (val && typeof val === "object") {
+    const obj = val;
+    if (typeof obj.thinking === "string") return obj.thinking;
+    if (typeof obj.reasoning === "string") return obj.reasoning;
+    if (typeof obj.reasoning_content === "string") return obj.reasoning_content;
+    if (typeof obj.text === "string") return obj.text;
+  }
+  return "";
+}
+function deduplicateExactSegments(parts) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if (seen.has(trimmed)) continue;
+    let isSubstringDup = false;
+    for (const existing of seen) {
+      if (existing === trimmed) {
+        isSubstringDup = true;
+        break;
+      }
+    }
+    if (!isSubstringDup) {
+      seen.add(trimmed);
+      out.push(trimmed);
     }
   }
-  text = text.replace(/<think>[\s\S]*?<\/think>/gi, "");
-  if (text.toLowerCase().includes("<think>")) {
-    const thinkIndex = text.toLowerCase().indexOf("<think>");
-    const unclosedContent = text.slice(thinkIndex + 7).trim();
+  return out;
+}
+function extractTextThinkTags(rawText) {
+  let text = typeof rawText === "string" ? rawText : "";
+  const thinkingParts = [];
+  let hasExplicitThinkTag = false;
+  const completeRegex = /<(think|thinking)>([\s\S]*?)<\/\1>/gi;
+  let match2;
+  while ((match2 = completeRegex.exec(text)) !== null) {
+    hasExplicitThinkTag = true;
+    const inner = match2[2].trim();
+    if (inner) {
+      thinkingParts.push(inner);
+    }
+  }
+  text = text.replace(/<(think|thinking)>[\s\S]*?<\/\1>/gi, "");
+  const lower2 = text.toLowerCase();
+  const unclosedThinkIdx = lower2.indexOf("<think>");
+  const unclosedThinkingIdx = lower2.indexOf("<thinking>");
+  let unclosedIdx = -1;
+  let openTagLen = 0;
+  if (unclosedThinkIdx >= 0 && (unclosedThinkingIdx < 0 || unclosedThinkIdx < unclosedThinkingIdx)) {
+    unclosedIdx = unclosedThinkIdx;
+    openTagLen = 7;
+  } else if (unclosedThinkingIdx >= 0) {
+    unclosedIdx = unclosedThinkingIdx;
+    openTagLen = 10;
+  }
+  if (unclosedIdx >= 0) {
+    hasExplicitThinkTag = true;
+    const unclosedContent = text.slice(unclosedIdx + openTagLen).trim();
     if (unclosedContent) {
       thinkingParts.push(unclosedContent);
     }
-    text = text.slice(0, thinkIndex);
+    text = text.slice(0, unclosedIdx);
   }
-  text = text.replace(/<\/think>/gi, "");
-  const prefixMatch = text.match(/^(?:思考过程|Thinking Process|Reasoning)[:：]?\s*([\s\S]*?)(?:\n\n|\r\n\r\n|$)/i);
+  text = text.replace(/<\/(?:think|thinking)>/gi, "");
+  const prefixRegex = /^(?:思考过程|Thinking Process|Reasoning)\s*[:：]\s*([\s\S]*?)(?:\r?\n\r?\n|$)/i;
+  const prefixMatch = text.match(prefixRegex);
   if (prefixMatch) {
-    if (prefixMatch[1].trim()) {
-      thinkingParts.push(prefixMatch[1].trim());
+    hasExplicitThinkTag = true;
+    const body = (prefixMatch[1] || "").trim();
+    if (body) {
+      thinkingParts.push(body);
     }
-    text = text.replace(/^(?:思考过程|Thinking Process|Reasoning)[:：]?\s*[\s\S]*?(?:\n\n|\r\n\r\n|$)/i, "");
+    text = text.replace(prefixRegex, "");
   }
-  let cleanText = text.replace(/<think>/gi, "").replace(/<\/think>/gi, "").replace(/^(?:思考过程|Thinking Process|Reasoning)[:：]?\s*/gi, "").replace(/reasoning_content[:：]?/gi, "").trim();
-  const thinkingProcess = thinkingParts.filter(Boolean).join("\n\n") || "\u7ED3\u5408\u89D2\u8272\u4EBA\u8BBE\u3001\u4E2A\u4EBA\u56DE\u5FC6\u4E0E\u5386\u53F2\u5BF9\u8BDD\uFF0C\u5F62\u6210\u5FAE\u4FE1\u804A\u5929\u7684\u5373\u65F6\u601D\u8003\u8FC7\u7A0B\u3002";
-  return { thinkingProcess, cleanText };
+  const cleanText = text.replace(/<\/?(?:think|thinking)>/gi, "").replace(/^(?:思考过程|Thinking Process|Reasoning)\s*[:：]\s*/gi, "").replace(/reasoning_content\s*[:：]?/gi, "").trim();
+  return {
+    thinkingParts,
+    cleanText,
+    hasExplicitThinkTag
+  };
+}
+function extractApiReasoning(rawResponse, protocol) {
+  const detectedFields = [];
+  const apiThinkingParts = [];
+  let primaryApiSource = null;
+  let rawAnswerText = "";
+  let hasThoughtSignatureOnly = false;
+  if (typeof rawResponse === "string") {
+    const tagRes = extractTextThinkTags(rawResponse);
+    const deduped = deduplicateExactSegments(tagRes.thinkingParts);
+    const thinkingProcess2 = deduped.join("\n\n");
+    return {
+      text: tagRes.cleanText,
+      thinkingProcess: thinkingProcess2,
+      reasoningAvailable: thinkingProcess2.length > 0,
+      reasoningSource: thinkingProcess2.length > 0 ? "think_tag" : "none",
+      detectedFields: thinkingProcess2.length > 0 ? ["text:<think>"] : []
+    };
+  }
+  if (!rawResponse || typeof rawResponse !== "object") {
+    return {
+      text: "",
+      thinkingProcess: "",
+      reasoningAvailable: false,
+      reasoningSource: "none",
+      detectedFields: []
+    };
+  }
+  if (Array.isArray(rawResponse.choices) && rawResponse.choices.length > 0) {
+    const choice = rawResponse.choices[0] || {};
+    const msg = choice.message && typeof choice.message === "object" ? choice.message : null;
+    const delta = choice.delta && typeof choice.delta === "object" ? choice.delta : null;
+    const targets = [];
+    if (msg) targets.push({ label: "choices[0].message", obj: msg });
+    if (delta) targets.push({ label: "choices[0].delta", obj: delta });
+    for (const target of targets) {
+      const { label, obj } = target;
+      if (obj.reasoning_content !== void 0 && obj.reasoning_content !== null) {
+        const str = coerceReasoningValueToString(obj.reasoning_content);
+        if (str.trim()) {
+          detectedFields.push(`${label}.reasoning_content`);
+          apiThinkingParts.push(str);
+          if (!primaryApiSource) primaryApiSource = "reasoning_content";
+        }
+      }
+      if (obj.reasoning !== void 0 && obj.reasoning !== null) {
+        const str = coerceReasoningValueToString(obj.reasoning);
+        if (str.trim()) {
+          detectedFields.push(`${label}.reasoning`);
+          apiThinkingParts.push(str);
+          if (!primaryApiSource) primaryApiSource = "reasoning";
+        }
+      }
+      if (obj.thinking !== void 0 && obj.thinking !== null) {
+        const str = coerceReasoningValueToString(obj.thinking);
+        if (str.trim()) {
+          detectedFields.push(`${label}.thinking`);
+          apiThinkingParts.push(str);
+          if (!primaryApiSource) primaryApiSource = "thinking";
+        }
+      }
+      if (Array.isArray(obj.reasoning_details)) {
+        const detailStr = coerceReasoningValueToString(obj.reasoning_details);
+        if (detailStr.trim()) {
+          detectedFields.push(`${label}.reasoning_details`);
+          apiThinkingParts.push(detailStr);
+          if (!primaryApiSource) primaryApiSource = "reasoning";
+        }
+      }
+      if (typeof obj.content === "string") {
+        rawAnswerText += obj.content;
+      } else if (Array.isArray(obj.content)) {
+        for (let pIdx = 0; pIdx < obj.content.length; pIdx++) {
+          const part = obj.content[pIdx];
+          if (!part || typeof part !== "object") continue;
+          const pType = String(part.type || "").toLowerCase();
+          if (pType === "thinking" || pType === "reasoning" || pType === "thought") {
+            const thoughtStr = coerceReasoningValueToString(part.thinking || part.reasoning || part.text);
+            if (thoughtStr.trim()) {
+              detectedFields.push(`${label}.content[${pIdx}].${pType}`);
+              apiThinkingParts.push(thoughtStr);
+              if (!primaryApiSource) primaryApiSource = "thinking";
+            }
+          } else if (typeof part.text === "string") {
+            rawAnswerText += part.text;
+          }
+        }
+      }
+    }
+    if (!rawAnswerText && typeof choice.text === "string") {
+      rawAnswerText = choice.text;
+    }
+  }
+  if (Array.isArray(rawResponse.candidates) && rawResponse.candidates.length > 0) {
+    const geminiAnswerParts = [];
+    for (let cIdx = 0; cIdx < rawResponse.candidates.length; cIdx++) {
+      const cand = rawResponse.candidates[cIdx];
+      const parts = cand?.content?.parts;
+      if (!Array.isArray(parts)) continue;
+      for (let pIdx = 0; pIdx < parts.length; pIdx++) {
+        const part = parts[pIdx];
+        if (!part || typeof part !== "object") continue;
+        const hasThoughtSig = typeof part.thoughtSignature === "string" && part.thoughtSignature.trim().length > 0;
+        if (hasThoughtSig) {
+          detectedFields.push(`candidates[${cIdx}].content.parts[${pIdx}].thoughtSignature`);
+        }
+        if (part.thought === true && typeof part.text === "string" && part.text.trim()) {
+          detectedFields.push(`candidates[${cIdx}].content.parts[${pIdx}].thought`);
+          apiThinkingParts.push(part.text);
+          if (!primaryApiSource) primaryApiSource = "gemini_thought_part";
+          continue;
+        }
+        if (typeof part.thought === "string" && part.thought.trim()) {
+          detectedFields.push(`candidates[${cIdx}].content.parts[${pIdx}].thought`);
+          apiThinkingParts.push(part.thought);
+          if (!primaryApiSource) primaryApiSource = "gemini_thought_part";
+          if (typeof part.text === "string" && part.text && cIdx === 0) {
+            geminiAnswerParts.push(part.text);
+          }
+          continue;
+        }
+        const partType = String(part.type || "").toLowerCase();
+        if (partType === "thought" || partType === "thinking" || partType === "reasoning") {
+          const thoughtStr = coerceReasoningValueToString(part.text || part.thinking || part.reasoning);
+          if (thoughtStr.trim()) {
+            detectedFields.push(`candidates[${cIdx}].content.parts[${pIdx}].${partType}`);
+            apiThinkingParts.push(thoughtStr);
+            if (!primaryApiSource) primaryApiSource = "gemini_thought_part";
+          }
+          continue;
+        }
+        if (part.thought === true) {
+          if (hasThoughtSig) {
+            hasThoughtSignatureOnly = true;
+          }
+          continue;
+        }
+        if (hasThoughtSig) {
+          hasThoughtSignatureOnly = true;
+        }
+        if (cIdx === 0 && typeof part.text === "string") {
+          geminiAnswerParts.push(part.text);
+        }
+      }
+    }
+    if (geminiAnswerParts.length > 0 && !rawAnswerText) {
+      rawAnswerText = geminiAnswerParts.join("");
+    }
+    if (apiThinkingParts.length > 0) {
+      hasThoughtSignatureOnly = false;
+    }
+  }
+  if (!rawAnswerText && Array.isArray(rawResponse.content) && (protocol === "anthropic" || rawResponse.type === "message")) {
+    const anthropicAnswer = [];
+    for (let idx = 0; idx < rawResponse.content.length; idx++) {
+      const block = rawResponse.content[idx];
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "thinking") {
+        const t2 = coerceReasoningValueToString(block.thinking || block.text);
+        if (t2.trim()) {
+          detectedFields.push(`content[${idx}].thinking`);
+          apiThinkingParts.push(t2);
+          if (!primaryApiSource) primaryApiSource = "thinking";
+        }
+      } else if (block.type === "text" && typeof block.text === "string") {
+        anthropicAnswer.push(block.text);
+      }
+    }
+    rawAnswerText = anthropicAnswer.join("");
+  }
+  if (!rawAnswerText && typeof rawResponse.text === "string") {
+    rawAnswerText = rawResponse.text;
+  }
+  const tagExtracted = extractTextThinkTags(rawAnswerText);
+  if (tagExtracted.thinkingParts.length > 0) {
+    detectedFields.push("text:<think>");
+  }
+  const combinedParts = deduplicateExactSegments([
+    ...apiThinkingParts,
+    ...tagExtracted.thinkingParts
+  ]);
+  const thinkingProcess = combinedParts.join("\n\n");
+  let reasoningSource = "none";
+  if (thinkingProcess.length > 0) {
+    if (primaryApiSource) {
+      reasoningSource = primaryApiSource;
+    } else if (tagExtracted.thinkingParts.length > 0) {
+      reasoningSource = "think_tag";
+    }
+  }
+  return {
+    text: tagExtracted.cleanText,
+    thinkingProcess,
+    reasoningAvailable: thinkingProcess.length > 0,
+    reasoningSource,
+    detectedFields: Array.from(new Set(detectedFields)),
+    ...hasThoughtSignatureOnly && thinkingProcess.length === 0 ? { hasThoughtSignatureOnly: true } : {}
+  };
+}
+var StreamingReasoningAccumulator = class {
+  constructor() {
+    this.reasoningChunks = [];
+    this.contentChunks = [];
+    this.reasoningFull = "";
+    this.contentFull = "";
+    this.primarySource = null;
+    this.detectedFields = /* @__PURE__ */ new Set();
+    this.hasThoughtSignatureOnly = false;
+    this.chunkCount = 0;
+    this.isRealTokens = false;
+  }
+  appendReasoning(piece, source, fieldPath) {
+    if (!piece) return;
+    if (this.reasoningFull.length > 20 && piece.length >= this.reasoningFull.length && piece === this.reasoningFull) {
+      return;
+    }
+    this.reasoningChunks.push(piece);
+    this.reasoningFull += piece;
+    this.detectedFields.add(fieldPath);
+    if (!this.primarySource) {
+      this.primarySource = source;
+    }
+  }
+  appendContent(piece) {
+    if (!piece) return;
+    if (this.contentFull.length > 20 && piece.length >= this.contentFull.length && piece === this.contentFull) {
+      return;
+    }
+    this.contentChunks.push(piece);
+    this.contentFull += piece;
+  }
+  pushOpenAiChunk(chunk) {
+    if (!chunk || typeof chunk !== "object") return;
+    this.chunkCount++;
+    if (chunk.usage && typeof chunk.usage === "object") {
+      this.isRealTokens = true;
+      this.usage = {
+        promptTokens: typeof chunk.usage.prompt_tokens === "number" ? chunk.usage.prompt_tokens : this.usage?.promptTokens,
+        completionTokens: typeof chunk.usage.completion_tokens === "number" ? chunk.usage.completion_tokens : this.usage?.completionTokens,
+        totalTokens: typeof chunk.usage.total_tokens === "number" ? chunk.usage.total_tokens : this.usage?.totalTokens
+      };
+    }
+    const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : null;
+    if (!choice || typeof choice !== "object") return;
+    const delta = choice.delta && typeof choice.delta === "object" ? choice.delta : null;
+    const msg = choice.message && typeof choice.message === "object" ? choice.message : null;
+    if (delta) {
+      if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) {
+        this.appendReasoning(delta.reasoning_content, "reasoning_content", "choices[0].delta.reasoning_content");
+      } else if (delta.reasoning_content) {
+        this.appendReasoning(coerceReasoningValueToString(delta.reasoning_content), "reasoning_content", "choices[0].delta.reasoning_content");
+      }
+      if (typeof delta.reasoning === "string" && delta.reasoning.length > 0) {
+        this.appendReasoning(delta.reasoning, "reasoning", "choices[0].delta.reasoning");
+      } else if (delta.reasoning) {
+        this.appendReasoning(coerceReasoningValueToString(delta.reasoning), "reasoning", "choices[0].delta.reasoning");
+      }
+      if (typeof delta.thinking === "string" && delta.thinking.length > 0) {
+        this.appendReasoning(delta.thinking, "thinking", "choices[0].delta.thinking");
+      } else if (delta.thinking) {
+        this.appendReasoning(coerceReasoningValueToString(delta.thinking), "thinking", "choices[0].delta.thinking");
+      }
+      if (Array.isArray(delta.reasoning_details)) {
+        const s2 = coerceReasoningValueToString(delta.reasoning_details);
+        if (s2) this.appendReasoning(s2, "reasoning", "choices[0].delta.reasoning_details");
+      }
+      if (typeof delta.content === "string" && delta.content.length > 0) {
+        this.appendContent(delta.content);
+      }
+    }
+    if (msg) {
+      if (typeof msg.reasoning_content === "string" && msg.reasoning_content.length > 0) {
+        this.appendReasoning(msg.reasoning_content, "reasoning_content", "choices[0].message.reasoning_content");
+      }
+      if (typeof msg.reasoning === "string" && msg.reasoning.length > 0) {
+        this.appendReasoning(msg.reasoning, "reasoning", "choices[0].message.reasoning");
+      }
+      if (typeof msg.thinking === "string" && msg.thinking.length > 0) {
+        this.appendReasoning(msg.thinking, "thinking", "choices[0].message.thinking");
+      }
+      if (typeof msg.content === "string" && msg.content.length > 0) {
+        this.appendContent(msg.content);
+      }
+    }
+  }
+  pushGeminiChunk(chunk) {
+    if (!chunk || typeof chunk !== "object") return;
+    this.chunkCount++;
+    if (chunk.usageMetadata && typeof chunk.usageMetadata === "object") {
+      this.isRealTokens = true;
+      this.usage = {
+        promptTokens: typeof chunk.usageMetadata.promptTokenCount === "number" ? chunk.usageMetadata.promptTokenCount : this.usage?.promptTokens,
+        completionTokens: typeof chunk.usageMetadata.candidatesTokenCount === "number" ? chunk.usageMetadata.candidatesTokenCount : this.usage?.completionTokens,
+        totalTokens: typeof chunk.usageMetadata.totalTokenCount === "number" ? chunk.usageMetadata.totalTokenCount : this.usage?.totalTokens
+      };
+    }
+    const candidates = Array.isArray(chunk.candidates) ? chunk.candidates : [];
+    let foundParts = false;
+    for (let cIdx = 0; cIdx < candidates.length; cIdx++) {
+      const parts = candidates[cIdx]?.content?.parts;
+      if (!Array.isArray(parts)) continue;
+      foundParts = true;
+      for (let pIdx = 0; pIdx < parts.length; pIdx++) {
+        const part = parts[pIdx];
+        if (!part || typeof part !== "object") continue;
+        if (typeof part.thoughtSignature === "string" && part.thoughtSignature.trim()) {
+          this.detectedFields.add(`candidates[${cIdx}].content.parts[${pIdx}].thoughtSignature`);
+        }
+        if (part.thought === true && typeof part.text === "string" && part.text.length > 0) {
+          this.appendReasoning(part.text, "gemini_thought_part", `candidates[${cIdx}].content.parts[${pIdx}].thought`);
+          continue;
+        }
+        if (typeof part.thought === "string" && part.thought.length > 0) {
+          this.appendReasoning(part.thought, "gemini_thought_part", `candidates[${cIdx}].content.parts[${pIdx}].thought`);
+          if (cIdx === 0 && typeof part.text === "string" && part.text.length > 0) {
+            this.appendContent(part.text);
+          }
+          continue;
+        }
+        const pType = String(part.type || "").toLowerCase();
+        if (pType === "thought" || pType === "thinking" || pType === "reasoning") {
+          const str = coerceReasoningValueToString(part.text || part.thinking || part.reasoning);
+          if (str) {
+            this.appendReasoning(str, "gemini_thought_part", `candidates[${cIdx}].content.parts[${pIdx}].${pType}`);
+          }
+          continue;
+        }
+        if (part.thought === true) {
+          if (part.thoughtSignature) this.hasThoughtSignatureOnly = true;
+          continue;
+        }
+        if (typeof part.thoughtSignature === "string" && part.thoughtSignature.trim()) {
+          this.hasThoughtSignatureOnly = true;
+        }
+        if (cIdx === 0 && typeof part.text === "string" && part.text.length > 0) {
+          this.appendContent(part.text);
+        }
+      }
+    }
+    if (!foundParts && typeof chunk.text === "string" && chunk.text.length > 0) {
+      this.appendContent(chunk.text);
+    }
+  }
+  pushAnthropicEvent(event) {
+    if (!event || typeof event !== "object") return;
+    this.chunkCount++;
+    if (event.type === "content_block_start" && event.content_block?.type === "thinking") {
+      const t2 = event.content_block.thinking || event.content_block.text || "";
+      if (t2) this.appendReasoning(t2, "thinking", "content_block.thinking");
+    } else if (event.type === "content_block_delta" && event.delta) {
+      if (event.delta.type === "thinking_delta" && typeof event.delta.thinking === "string") {
+        this.appendReasoning(event.delta.thinking, "thinking", "delta.thinking");
+      } else if (event.delta.type === "text_delta" && typeof event.delta.text === "string") {
+        this.appendContent(event.delta.text);
+      }
+    } else if (event.usage && typeof event.usage === "object") {
+      this.isRealTokens = true;
+      this.usage = {
+        promptTokens: event.usage.input_tokens ?? this.usage?.promptTokens,
+        completionTokens: event.usage.output_tokens ?? this.usage?.completionTokens
+      };
+    }
+  }
+  finalize() {
+    const tagExtracted = extractTextThinkTags(this.contentFull);
+    if (tagExtracted.thinkingParts.length > 0) {
+      this.detectedFields.add("text:<think>");
+    }
+    const parts = [];
+    if (this.reasoningFull.trim()) {
+      parts.push(this.reasoningFull.trim());
+    }
+    for (const tp of tagExtracted.thinkingParts) {
+      parts.push(tp);
+    }
+    const deduped = deduplicateExactSegments(parts);
+    const thinkingProcess = deduped.join("\n\n");
+    let reasoningSource = "none";
+    if (thinkingProcess.length > 0) {
+      if (this.primarySource) {
+        reasoningSource = this.primarySource;
+      } else if (tagExtracted.thinkingParts.length > 0) {
+        reasoningSource = "think_tag";
+      }
+    }
+    return {
+      text: tagExtracted.cleanText,
+      thinkingProcess,
+      reasoningAvailable: thinkingProcess.length > 0,
+      reasoningSource,
+      detectedFields: Array.from(this.detectedFields),
+      ...this.hasThoughtSignatureOnly && thinkingProcess.length === 0 ? { hasThoughtSignatureOnly: true } : {}
+    };
+  }
+};
+function sanitizeResponseStructure(node, depth = 0) {
+  if (depth > 6) return "[MaxDepth]";
+  if (node === null || node === void 0) return node;
+  if (typeof node === "boolean" || typeof node === "number") return node;
+  if (typeof node === "string") {
+    const masked = node.replace(/Bearer\s+[A-Za-z0-9._\-+=/]{6,}/gi, "Bearer ***").replace(/\bAIza[0-9A-Za-z\-_]{10,}\b/g, "AIza***").replace(/\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9\-_]{8,}\b/g, "sk-***");
+    if (masked.length > 80) {
+      return `[string len=${masked.length}]`;
+    }
+    return masked;
+  }
+  if (Array.isArray(node)) {
+    return node.slice(0, 5).map((item) => sanitizeResponseStructure(item, depth + 1));
+  }
+  if (typeof node === "object") {
+    const out = {};
+    const sensitiveKeyRegex = /^(api_?key|authorization|x-api-key|x-goog-api-key|token|secret|cookie|password|prompt|messages|systemInstruction|thoughtSignature)$/i;
+    for (const [k, v] of Object.entries(node)) {
+      if (sensitiveKeyRegex.test(k)) {
+        if (typeof v === "string") {
+          out[k] = `[redacted len=${v.length}]`;
+        } else {
+          out[k] = "[redacted]";
+        }
+        continue;
+      }
+      if (k === "reasoning_content" || k === "reasoning" || k === "thinking") {
+        if (typeof v === "string") {
+          out[k] = v.trim() ? `[present: string len=${v.length}]` : `[empty string len=${v.length}]`;
+        } else if (v === null) {
+          out[k] = null;
+        } else {
+          out[k] = sanitizeResponseStructure(v, depth + 1);
+        }
+        continue;
+      }
+      if (k === "content" && typeof v === "string") {
+        out[k] = `[string len=${v.length}]`;
+        continue;
+      }
+      if (k === "text" && typeof v === "string") {
+        out[k] = `[string len=${v.length}]`;
+        continue;
+      }
+      out[k] = sanitizeResponseStructure(v, depth + 1);
+    }
+    return out;
+  }
+  return String(node);
+}
+
+// src/lib/thinkCleaner.ts
+function extractThinkingAndContent(rawText, extraReasoning) {
+  const fromText = extractApiReasoning(rawText || "");
+  const parts = [];
+  if (extraReasoning && extraReasoning.trim()) {
+    parts.push(extraReasoning.trim());
+  }
+  if (fromText.thinkingProcess && fromText.thinkingProcess.trim()) {
+    const trimmedFromText = fromText.thinkingProcess.trim();
+    if (!parts.includes(trimmedFromText)) {
+      parts.push(trimmedFromText);
+    }
+  }
+  return {
+    thinkingProcess: parts.filter(Boolean).join("\n\n"),
+    cleanText: fromText.text
+  };
 }
 function sanitizeReplyText(text) {
   if (!text) return "";
   let clean = text;
-  clean = clean.replace(/<think>[\s\S]*?<\/think>/gi, "");
-  clean = clean.replace(/<think>[\s\S]*/gi, "");
-  clean = clean.replace(/<\/think>/gi, "").replace(/^(?:思考过程|Thinking Process|Reasoning)[:：]?\s*/gi, "").replace(/reasoning_content[:：]?/gi, "").trim();
+  clean = clean.replace(/<(think|thinking)>[\s\S]*?<\/\1>/gi, "");
+  clean = clean.replace(/<(think|thinking)>[\s\S]*/gi, "");
+  clean = clean.replace(/<\/(?:think|thinking)>/gi, "").replace(/^(?:思考过程|Thinking Process|Reasoning)\s*[:：]\s*/gi, "").replace(/reasoning_content\s*[:：]?/gi, "").trim();
   return clean;
 }
 
@@ -73847,6 +74372,59 @@ function resolveEffectiveProtocol(config) {
   }
   return "openai_compatible";
 }
+function parseCustomThinkingParamsJson(raw) {
+  if (!raw || !raw.trim()) {
+    return { ok: true, params: {} };
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {
+        ok: false,
+        error: '\u81EA\u5B9A\u4E49\u601D\u8003\u53C2\u6570\u5FC5\u987B\u662F JSON \u5BF9\u8C61\u683C\u5F0F\uFF08\u4F8B\u5982 {"reasoning_effort": "high"}\uFF09'
+      };
+    }
+    return { ok: true, params: parsed };
+  } catch (e2) {
+    return {
+      ok: false,
+      error: `\u81EA\u5B9A\u4E49\u601D\u8003\u53C2\u6570 JSON \u8BED\u6CD5\u65E0\u6548: ${e2?.message || "\u89E3\u6790\u5931\u8D25"}`
+    };
+  }
+}
+var DEFAULT_TEXT_TIMEOUT_MS = 12e4;
+var MIN_TEXT_TIMEOUT_MS = 1e4;
+var MAX_TEXT_TIMEOUT_MS = 3e5;
+function normalizeTimeoutMs(raw, fallback = DEFAULT_TEXT_TIMEOUT_MS) {
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0) {
+    return Math.min(MAX_TEXT_TIMEOUT_MS, Math.max(MIN_TEXT_TIMEOUT_MS, Math.round(n)));
+  }
+  return fallback;
+}
+var HOP_BY_HOP_HEADERS = /* @__PURE__ */ new Set([
+  "connection",
+  "keep-alive",
+  "transfer-encoding",
+  "te",
+  "trailer",
+  "upgrade",
+  "host",
+  "content-length"
+]);
+function sanitizeOutboundHeaders(headers) {
+  if (!headers || typeof headers !== "object" || Array.isArray(headers)) return void 0;
+  const cleaned = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const key = String(k || "").trim();
+    if (!key || HOP_BY_HOP_HEADERS.has(key.toLowerCase())) continue;
+    if (v === void 0 || v === null) continue;
+    const val = String(v).trim();
+    if (!val) continue;
+    cleaned[key] = val;
+  }
+  return Object.keys(cleaned).length > 0 ? cleaned : void 0;
+}
 function resolveTextGenerationConfig(apiConfig, characterModelConfig) {
   const nestedText = apiConfig?.textApiConfig || apiConfig?.textGeneration || apiConfig?.apiSettings?.textGeneration;
   const pickField = (...candidates) => {
@@ -73899,8 +74477,9 @@ function resolveTextGenerationConfig(apiConfig, characterModelConfig) {
     provider: providerType,
     baseUrl
   });
-  const customHeaders = (nestedText?.customHeaders && typeof nestedText.customHeaders === "object" ? nestedText.customHeaders : void 0) || (apiConfig?.customHeaders && typeof apiConfig.customHeaders === "object" ? apiConfig.customHeaders : void 0);
-  const timeoutMs = Number(apiConfig?.timeoutMs) > 0 ? Number(apiConfig.timeoutMs) : Number(nestedText?.timeoutMs) > 0 ? Number(nestedText.timeoutMs) : 45e3;
+  const customHeaders = sanitizeOutboundHeaders(nestedText?.customHeaders) || sanitizeOutboundHeaders(apiConfig?.customHeaders);
+  const timeoutMs = Number(nestedText?.timeoutMs) > 0 ? normalizeTimeoutMs(nestedText.timeoutMs) : Number(apiConfig?.timeoutMs) > 0 ? normalizeTimeoutMs(apiConfig.timeoutMs) : DEFAULT_TEXT_TIMEOUT_MS;
+  const thinkingConfig = nestedText?.thinkingConfig && typeof nestedText.thinkingConfig === "object" ? nestedText.thinkingConfig : apiConfig?.thinkingConfig && typeof apiConfig.thinkingConfig === "object" ? apiConfig.thinkingConfig : void 0;
   return {
     apiKey,
     baseUrl,
@@ -73908,7 +74487,8 @@ function resolveTextGenerationConfig(apiConfig, characterModelConfig) {
     providerType,
     apiProtocol,
     customHeaders,
-    timeoutMs
+    timeoutMs,
+    thinkingConfig
   };
 }
 
@@ -74109,6 +74689,442 @@ function serializeForwardBundleForAi(bundle) {
 ${lines.join("\n")}${extraNote}`;
 }
 
+// src/lib/memoryUtils.ts
+var VALID_MEMORY_CATEGORIES = /* @__PURE__ */ new Set([
+  "core",
+  "preference",
+  "boundary",
+  "health",
+  "project",
+  "relationship",
+  "experience"
+]);
+var CORE_MEMORY_CATEGORIES = /* @__PURE__ */ new Set([
+  "core",
+  "health",
+  "boundary",
+  "project",
+  "relationship"
+]);
+var MECHANICAL_PREFIX_RE = /^(对话提及|用户说了|第\d+句|聊天提及|对话记录|系统捕获|小手机记录|系统记录|自动捕获)[:：]\s*/i;
+var GENERIC_CHITCHAT_RE = /^(哈哈+|嘿嘿+|呵呵+|嗯+|哦+|噢+|好的+|行吧|收到|早安|晚安|午安|在干嘛|在吗|亲亲|抱抱|爱你|去洗澡了|我困了|天气真好|今天吃了.+)$/i;
+function stripMechanicalMemoryPrefix(text) {
+  if (!text || typeof text !== "string") return "";
+  let result = text.trim();
+  result = result.replace(/^[\d一二三四五六七八九十]+[.、)\]]\s*/, "");
+  result = result.replace(/^[-•*]\s+/, "");
+  return result.trim();
+}
+function isPseudoMemory(mem) {
+  if (!mem || typeof mem !== "string") return true;
+  const trimmed = mem.trim();
+  if (trimmed.length < 4) return true;
+  if (MECHANICAL_PREFIX_RE.test(trimmed)) {
+    return true;
+  }
+  if (/^"?\s*(对话提及|用户说了|第\d+句|聊天提及|对话记录|系统捕获)/i.test(trimmed)) {
+    return true;
+  }
+  if (/^对话提及\s*[:：]?\s*".*?\.\.\."$/i.test(trimmed) || /^对话提及\s*[:：]?\s*".*?…"$/i.test(trimmed)) {
+    return true;
+  }
+  if (/^["“][^"”]{1,36}(\.\.\.|…)["”]?$/.test(trimmed)) {
+    return true;
+  }
+  if (trimmed.length < 18 && /(\.\.\.|…)$/.test(trimmed)) {
+    return true;
+  }
+  const withoutUserPrefix = trimmed.replace(/^用户(说|表示|提到)?[:：]?\s*/, "").replace(/[。！!？?~～]+$/, "");
+  if (GENERIC_CHITCHAT_RE.test(withoutUserPrefix)) {
+    return true;
+  }
+  return false;
+}
+function normalizeMemoryText(text) {
+  if (!text || typeof text !== "string") return "";
+  return stripMechanicalMemoryPrefix(text).replace(/^(用户(其实|平时|通常|比较|目前|现在|曾经|希望|约定)?|双方约定)/, "").replace(/[^\w\u4e00-\u9fa5]/g, "").toLowerCase();
+}
+function buildBigrams(str) {
+  const grams = /* @__PURE__ */ new Set();
+  if (str.length < 2) {
+    if (str.length === 1) grams.add(str);
+    return grams;
+  }
+  for (let i2 = 0; i2 < str.length - 1; i2++) {
+    grams.add(str.slice(i2, i2 + 2));
+  }
+  return grams;
+}
+function computeMemorySimilarity(a, b) {
+  const na = normalizeMemoryText(a);
+  const nb = normalizeMemoryText(b);
+  if (!na || !nb) return 0;
+  if (na === nb) return 1;
+  const setA = buildBigrams(na);
+  const setB = buildBigrams(nb);
+  let intersection = 0;
+  for (const g of setA) {
+    if (setB.has(g)) intersection++;
+  }
+  const union = setA.size + setB.size - intersection;
+  return union === 0 ? 0 : intersection / union;
+}
+function isDuplicateMemory(existingMemories = [], candidate, excludeIndex) {
+  if (!candidate || isPseudoMemory(candidate)) return true;
+  const candFullClean = stripMechanicalMemoryPrefix(candidate).replace(/[^\w\u4e00-\u9fa5]/g, "").toLowerCase();
+  const candCore = normalizeMemoryText(candidate);
+  if (!candFullClean || !candCore) return true;
+  for (let i2 = 0; i2 < existingMemories.length; i2++) {
+    if (excludeIndex !== void 0 && i2 === excludeIndex) continue;
+    const existing = existingMemories[i2];
+    if (isPseudoMemory(existing)) continue;
+    const existFullClean = stripMechanicalMemoryPrefix(existing).replace(/[^\w\u4e00-\u9fa5]/g, "").toLowerCase();
+    const existCore = normalizeMemoryText(existing);
+    if (!existFullClean || !existCore) continue;
+    if (existFullClean === candFullClean || existCore === candCore) {
+      return true;
+    }
+    if (existCore.length >= 5 && candCore.length >= 5) {
+      if (existCore.includes(candCore) || candCore.includes(existCore)) {
+        return true;
+      }
+    }
+    if (existCore.length >= 6 && candCore.length >= 6) {
+      if (computeMemorySimilarity(existing, candidate) >= 0.72) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+function classifyMemoryCategoryAndTier(text, categoryHint, source = "auto", explicitCore = false) {
+  const validHint = typeof categoryHint === "string" && VALID_MEMORY_CATEGORIES.has(categoryHint) ? categoryHint : void 0;
+  let category = validHint || "experience";
+  if (!validHint) {
+    const t2 = (text || "").trim();
+    if (/(过敏|生病|胃|生理期|经期|姨妈|痛经|失眠|抑郁|焦虑|吃药|手术|医院|体检|血压|血糖|近视|身体)/.test(t2)) {
+      category = "health";
+    } else if (/(讨厌|禁忌|底线|雷区|不能接受|反感|别提|不要叫|禁止|界限|敏感点)/.test(t2)) {
+      category = "boundary";
+    } else if (/(考研|备考|项目|开发|工作|职业|岗位|专业|论文|留学|创业|实习|目标|长期计划|考试)/.test(t2)) {
+      category = "project";
+    } else if (/(生日|纪念日|约定|结婚|恋爱|分手|家人|父母|妈妈|爸爸|宠物|猫|狗|称呼|闺蜜|死党)/.test(t2)) {
+      category = "relationship";
+    } else if (/(住在|老家|家乡|城市|名字|昵称|年龄|几岁|星座|mbti|专业是|大学|学校|毕业于)/i.test(t2)) {
+      category = "core";
+    } else if (/(喜欢|偏好|爱吃|爱喝|习惯|爱看|常去|音乐|电影|颜色|口味|穿搭|风格)/.test(t2)) {
+      category = "preference";
+    } else {
+      category = "experience";
+    }
+  }
+  const tier = explicitCore || source === "manual" || CORE_MEMORY_CATEGORIES.has(category) ? "core" : "normal";
+  return { category, tier };
+}
+function getMemoryMeta(memoryMetadata, memText) {
+  const existing = memoryMetadata && memoryMetadata[memText];
+  if (existing && VALID_MEMORY_CATEGORIES.has(existing.category)) {
+    return existing;
+  }
+  const { category, tier } = classifyMemoryCategoryAndTier(memText);
+  return {
+    tier,
+    category,
+    source: "auto",
+    updatedAt: 0
+  };
+}
+function isManualProtectedMemory(memoryMetadata, memText) {
+  return Boolean(memoryMetadata && memoryMetadata[memText]?.source === "manual");
+}
+var TOPIC_STOPWORDS = /* @__PURE__ */ new Set([
+  "\u7528\u6237",
+  "\u5BF9\u65B9",
+  "\u81EA\u5DF1",
+  "\u559C\u6B22",
+  "\u5E73\u65F6",
+  "\u901A\u5E38",
+  "\u6BD4\u8F83",
+  "\u7ECF\u5E38",
+  "\u89C9\u5F97",
+  "\u5E0C\u671B",
+  "\u56E0\u4E3A",
+  "\u6240\u4EE5",
+  "\u5982\u679C",
+  "\u4ECA\u5929",
+  "\u73B0\u5728",
+  "\u4EE5\u540E",
+  "\u4EE5\u524D",
+  "\u66FE\u7ECF",
+  "\u4E00\u4E2A",
+  "\u4EC0\u4E48",
+  "\u600E\u4E48",
+  "\u8FD9\u4E2A",
+  "\u90A3\u4E2A",
+  "\u4E8B\u60C5",
+  "\u4E1C\u897F",
+  "\u65F6\u5019",
+  "\u4E00\u8D77"
+]);
+function extractTopicTokens(text) {
+  if (!text) return [];
+  const cleaned = text.replace(/^(用户|双方)/g, "").toLowerCase();
+  const tokens = /* @__PURE__ */ new Set();
+  const wordMatches = cleaned.match(/[a-z0-9_]{2,}/g);
+  if (wordMatches) {
+    for (const w of wordMatches) tokens.add(w);
+  }
+  const zhChunks = cleaned.match(/[\u4e00-\u9fa5]{2,}/g);
+  if (zhChunks) {
+    for (const chunk of zhChunks) {
+      for (let i2 = 0; i2 <= chunk.length - 2; i2++) {
+        const bi = chunk.slice(i2, i2 + 2);
+        if (!TOPIC_STOPWORDS.has(bi)) {
+          tokens.add(bi);
+        }
+      }
+      if (chunk.length >= 3) {
+        for (let i2 = 0; i2 <= chunk.length - 3; i2++) {
+          const tri = chunk.slice(i2, i2 + 3);
+          if (!TOPIC_STOPWORDS.has(tri)) {
+            tokens.add(tri);
+          }
+        }
+      }
+    }
+  }
+  return Array.from(tokens);
+}
+function selectTieredMemoriesForPrompt(params) {
+  const {
+    memories = [],
+    memoryMetadata,
+    userMessage = "",
+    recentMessages = [],
+    maxCore = 15,
+    maxNormal = 10
+  } = params;
+  const rawMemories = Array.isArray(memories) ? memories : [];
+  const validEntries = [];
+  rawMemories.forEach((m2, idx) => {
+    if (typeof m2 === "string" && m2.trim().length > 0 && !isPseudoMemory(m2)) {
+      validEntries.push({ text: m2, index: idx });
+    }
+  });
+  if (validEntries.length === 0) {
+    return {
+      coreMemories: [],
+      recalledNormalMemories: [],
+      formattedBlock: "(\u6682\u65E0\u8BB0\u5FC6)",
+      formattedIndexedBlock: "(\u6682\u65E0\u8BB0\u5FC6)"
+    };
+  }
+  const coreEntries = [];
+  const normalEntries = [];
+  validEntries.forEach(({ text: mem, index }) => {
+    const meta = getMemoryMeta(memoryMetadata, mem);
+    if (meta.tier === "core" || meta.source === "manual") {
+      coreEntries.push({ text: mem, manual: meta.source === "manual", index });
+    } else {
+      normalEntries.push({ text: mem, index });
+    }
+  });
+  coreEntries.sort((a, b) => {
+    if (a.manual !== b.manual) return a.manual ? -1 : 1;
+    return b.index - a.index;
+  });
+  const selectedCoreEntries = coreEntries.slice(0, maxCore).sort((a, b) => a.index - b.index);
+  const selectedCore = selectedCoreEntries.map((e2) => e2.text);
+  const queryContext = [
+    userMessage,
+    ...Array.isArray(recentMessages) ? recentMessages.slice(-4).map((m2) => m2?.text || "") : []
+  ].join(" ").toLowerCase();
+  const scoredNormal = [];
+  if (queryContext.trim().length > 0) {
+    for (const entry of normalEntries) {
+      const tokens = extractTopicTokens(entry.text);
+      let score = 0;
+      for (const tok of tokens) {
+        if (queryContext.includes(tok)) {
+          score += tok.length >= 3 ? 2 : 1;
+        }
+      }
+      if (score >= 2 || tokens.length <= 2 && score >= 1) {
+        scoredNormal.push({ text: entry.text, score, index: entry.index });
+      }
+    }
+  }
+  scoredNormal.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return b.index - a.index;
+  });
+  const selectedNormalEntries = scoredNormal.slice(0, maxNormal);
+  const recalledNormalMemories = selectedNormalEntries.map((e2) => e2.text);
+  const lines = [];
+  const indexedLines = [];
+  if (selectedCoreEntries.length > 0) {
+    lines.push("[\u6838\u5FC3\u8BB0\u5FC6]");
+    indexedLines.push("[\u6838\u5FC3\u8BB0\u5FC6]");
+    selectedCoreEntries.forEach((e2) => {
+      lines.push(`- ${e2.text}`);
+      indexedLines.push(`[${e2.index}] ${e2.text}${e2.manual ? " [\u624B\u52A8\u4FDD\u62A4]" : ""}`);
+    });
+  }
+  if (selectedNormalEntries.length > 0) {
+    if (lines.length > 0) {
+      lines.push("");
+      indexedLines.push("");
+    }
+    lines.push("[\u5F53\u524D\u8BDD\u9898\u76F8\u5173\u8BB0\u5FC6]");
+    indexedLines.push("[\u5F53\u524D\u8BDD\u9898\u76F8\u5173\u8BB0\u5FC6]");
+    selectedNormalEntries.forEach((e2) => {
+      lines.push(`- ${e2.text}`);
+      indexedLines.push(`[${e2.index}] ${e2.text}`);
+    });
+  }
+  return {
+    coreMemories: selectedCore,
+    recalledNormalMemories,
+    formattedBlock: lines.length > 0 ? lines.join("\n") : "(\u672C\u8F6E\u5BF9\u8BDD\u6682\u65E0\u9700\u8981\u989D\u5916\u53EC\u56DE\u7684\u957F\u671F\u8BB0\u5FC6)",
+    formattedIndexedBlock: indexedLines.length > 0 ? indexedLines.join("\n") : "(\u672C\u8F6E\u5BF9\u8BDD\u6682\u65E0\u9700\u8981\u989D\u5916\u53EC\u56DE\u7684\u957F\u671F\u8BB0\u5FC6)"
+  };
+}
+function sanitizeAndValidateMemoryOperations(rawOps, existingMemories = [], memoryMetadata, maxOps = 1) {
+  if (!Array.isArray(rawOps) || rawOps.length === 0 || maxOps <= 0) {
+    return [];
+  }
+  const safeMemories = Array.isArray(existingMemories) ? existingMemories : [];
+  const validated = [];
+  for (const rawOp of rawOps) {
+    if (validated.length >= maxOps) break;
+    if (!rawOp || typeof rawOp !== "object") continue;
+    const op = rawOp;
+    const action = op.action;
+    if (action !== "add" && action !== "merge" && action !== "replace") continue;
+    const importance = Number(op.importance);
+    const confidence = Number(op.confidence);
+    if (!Number.isFinite(importance) || importance < 85) continue;
+    if (!Number.isFinite(confidence) || confidence < 0.85) continue;
+    const content = stripMechanicalMemoryPrefix(typeof op.content === "string" ? op.content : "");
+    if (!content || isPseudoMemory(content)) continue;
+    let targetIndex = null;
+    if (action === "merge" || action === "replace") {
+      if (typeof op.targetIndex !== "number" || !Number.isInteger(op.targetIndex) || op.targetIndex < 0 || op.targetIndex >= safeMemories.length) {
+        continue;
+      }
+      const targetText = safeMemories[op.targetIndex];
+      if (isManualProtectedMemory(memoryMetadata, targetText)) {
+        continue;
+      }
+      if (isDuplicateMemory(safeMemories, content, op.targetIndex)) {
+        continue;
+      }
+      targetIndex = op.targetIndex;
+    } else {
+      if (isDuplicateMemory(safeMemories, content)) {
+        continue;
+      }
+    }
+    const classified = classifyMemoryCategoryAndTier(
+      content,
+      VALID_MEMORY_CATEGORIES.has(op.category) ? op.category : void 0,
+      "auto"
+    );
+    validated.push({
+      action,
+      targetIndex,
+      content,
+      category: classified.category,
+      importance,
+      confidence,
+      reason: typeof op.reason === "string" ? op.reason.trim().slice(0, 120) : void 0
+    });
+  }
+  return validated;
+}
+
+// src/lib/lifeState/lifeStatePatch.ts
+var VALID_ACTIONS = /* @__PURE__ */ new Set(["none", "create", "update", "resolve"]);
+var VALID_TYPES = /* @__PURE__ */ new Set([
+  "future_plan",
+  "waiting_result",
+  "ongoing_issue",
+  "recent_emotion",
+  "health_status",
+  "temporary_goal",
+  "custom"
+]);
+var VALID_STATUSES = /* @__PURE__ */ new Set([
+  "pending",
+  "ongoing",
+  "waiting",
+  "completed",
+  "cancelled"
+]);
+var TRIVIAL_NOOP_VALUES = /* @__PURE__ */ new Set(["\u65E0", "\u65E0\u53D8\u5316", "\u6CA1\u6709", "\u6682\u65E0", "\u6B63\u5E38", "none", "null", "n/a", "na", "-"]);
+function cleanPatchString(raw, maxLen) {
+  if (typeof raw !== "string") return void 0;
+  const trimmed = raw.trim();
+  if (!trimmed || TRIVIAL_NOOP_VALUES.has(trimmed.toLowerCase())) {
+    return void 0;
+  }
+  return trimmed.slice(0, maxLen);
+}
+function sanitizeLifeStatePatch(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const input = raw;
+  const out = {};
+  if (typeof input.action === "string" && VALID_ACTIONS.has(input.action)) {
+    out.action = input.action;
+  }
+  if (out.action === "none") {
+    return {};
+  }
+  const id = cleanPatchString(input.id, 80);
+  if (id) out.id = id;
+  if (typeof input.type === "string" && VALID_TYPES.has(input.type)) {
+    out.type = input.type;
+  }
+  const title = cleanPatchString(input.title, 80);
+  if (title) out.title = title;
+  const summary = cleanPatchString(input.summary, 240);
+  if (summary) out.summary = summary;
+  if (typeof input.status === "string" && VALID_STATUSES.has(input.status)) {
+    out.status = input.status;
+  }
+  if (typeof input.importance === "number" && Number.isFinite(input.importance)) {
+    out.importance = Math.max(1, Math.min(5, Math.round(input.importance)));
+  }
+  const latestProgress = cleanPatchString(input.latestProgress, 200);
+  if (latestProgress) out.latestProgress = latestProgress;
+  const resolutionSummary = cleanPatchString(input.resolutionSummary, 200);
+  if (resolutionSummary) out.resolutionSummary = resolutionSummary;
+  if (typeof input.dueHours === "number" && Number.isFinite(input.dueHours) && input.dueHours > 0) {
+    out.dueHours = Math.max(1, Math.min(72, Math.round(input.dueHours)));
+  }
+  const mood = cleanPatchString(input.mood, 60);
+  if (mood) out.mood = mood;
+  const health = cleanPatchString(input.health, 80);
+  if (health) out.health = health;
+  const plan = cleanPatchString(input.plan, 120);
+  if (plan) out.plan = plan;
+  const activity = cleanPatchString(input.activity, 120);
+  if (activity) out.activity = activity;
+  const hasPayload = Boolean(
+    out.title || out.summary || out.latestProgress || out.resolutionSummary || out.mood || out.health || out.plan || out.activity || out.id && (out.action === "resolve" || out.action === "update")
+  );
+  if (!hasPayload) {
+    return {};
+  }
+  return out;
+}
+function isEmptyLifeStatePatch(patch) {
+  const sanitized = sanitizeLifeStatePatch(patch);
+  return Object.keys(sanitized).length === 0;
+}
+
 // server.ts
 import_dotenv.default.config();
 var app = (0, import_express.default)();
@@ -74180,7 +75196,13 @@ function buildApiLogObject(params) {
     ...typeof params.contextRawCount === "number" ? { contextRawCount: params.contextRawCount } : {},
     ...typeof params.contextSummarizedCount === "number" ? { contextSummarizedCount: params.contextSummarizedCount } : {},
     ...typeof params.contextEstimatedTokens === "number" ? { contextEstimatedTokens: params.contextEstimatedTokens } : {},
-    ...typeof params.contextCompressed === "boolean" ? { contextCompressed: params.contextCompressed } : {}
+    ...typeof params.contextCompressed === "boolean" ? { contextCompressed: params.contextCompressed } : {},
+    ...typeof params.reasoningAvailable === "boolean" ? { reasoningAvailable: params.reasoningAvailable } : {},
+    ...params.reasoningSource ? { reasoningSource: params.reasoningSource } : {},
+    ...typeof params.reasoningCharCount === "number" ? { reasoningCharCount: params.reasoningCharCount } : {},
+    ...typeof params.hasMemoryOperations === "boolean" ? { hasMemoryOperations: params.hasMemoryOperations } : {},
+    ...typeof params.memoryOperationsCount === "number" ? { memoryOperationsCount: params.memoryOperationsCount } : {},
+    ...typeof params.hasLifeStatePatch === "boolean" ? { hasLifeStatePatch: params.hasLifeStatePatch } : {}
   };
 }
 function buildGoogleRestBase(baseUrl) {
@@ -74263,35 +75285,310 @@ function parseRetryCooldownMs(msg) {
   }
   return 15 * 6e4;
 }
-function buildGeminiConfigForModel(modelName, params) {
+function isKnownGeminiThinkingModel(modelName) {
+  const lower2 = String(modelName || "").toLowerCase();
+  return lower2.startsWith("gemini-4-") || lower2.includes("gemini-3") || lower2.includes("gemini-2.5") || lower2.includes("thinking") || lower2.includes("pro-latest");
+}
+function mapEffortToGeminiLevel(effort, ThinkingLevelEnum) {
+  const normalized = String(effort || "medium").toLowerCase();
+  if (ThinkingLevelEnum) {
+    if (normalized === "low") return ThinkingLevelEnum.LOW || "LOW";
+    if (normalized === "high") return ThinkingLevelEnum.HIGH || "HIGH";
+    return ThinkingLevelEnum.MEDIUM || "MEDIUM";
+  }
+  if (normalized === "low") return "LOW";
+  if (normalized === "high") return "HIGH";
+  return "MEDIUM";
+}
+function mapEffortToGeminiBudget(effort, explicitBudget) {
+  if (typeof explicitBudget === "number" && Number.isFinite(explicitBudget) && explicitBudget > 0) {
+    return Math.round(explicitBudget);
+  }
+  if (effort === "low") return 1024;
+  if (effort === "medium") return 4096;
+  if (effort === "high") return 8192;
+  return void 0;
+}
+function buildGeminiConfigForModel(modelName, params, options) {
   const config = {};
+  const isG4 = isGemini4Model(modelName);
   if (params.systemInstruction) {
     config.systemInstruction = params.systemInstruction;
   }
   if (params.responseMimeType) {
     config.responseMimeType = params.responseMimeType;
   }
-  if (!isGemini4Model(modelName) && params.temperature !== void 0) {
+  if (!isG4 && params.temperature !== void 0) {
     config.temperature = params.temperature;
   }
   if (params.maxTokens !== void 0) {
     config.maxOutputTokens = params.maxTokens;
   }
+  const tc = params.thinkingConfig;
+  if (!options?.omitThinkingConfig && tc) {
+    if (tc.mode === "off") {
+      config.thinkingConfig = { includeThoughts: false };
+    } else if (tc.mode === "on") {
+      if (isG4) {
+        config.thinkingConfig = {
+          includeThoughts: true,
+          thinkingLevel: mapEffortToGeminiLevel(tc.reasoningEffort, options?.ThinkingLevelEnum)
+        };
+      } else {
+        const budget = mapEffortToGeminiBudget(tc.reasoningEffort, tc.thinkingBudget);
+        config.thinkingConfig = {
+          includeThoughts: true,
+          ...budget ? { thinkingBudget: budget } : {}
+        };
+      }
+    } else if (tc.mode === "custom" && options?.customParams) {
+      const custom = options.customParams;
+      const customThinkingBlock = custom.thinkingConfig && typeof custom.thinkingConfig === "object" ? { ...custom.thinkingConfig } : custom.generationConfig?.thinkingConfig && typeof custom.generationConfig.thinkingConfig === "object" ? { ...custom.generationConfig.thinkingConfig } : null;
+      const flatThinking = {};
+      if (typeof custom.includeThoughts === "boolean") flatThinking.includeThoughts = custom.includeThoughts;
+      if (custom.thinkingLevel !== void 0) flatThinking.thinkingLevel = custom.thinkingLevel;
+      if (!isG4 && custom.thinkingBudget !== void 0) flatThinking.thinkingBudget = custom.thinkingBudget;
+      const mergedThinking = {
+        ...customThinkingBlock || {},
+        ...flatThinking
+      };
+      if (isG4 && "thinkingBudget" in mergedThinking) {
+        delete mergedThinking.thinkingBudget;
+      }
+      if (Object.keys(mergedThinking).length > 0) {
+        config.thinkingConfig = mergedThinking;
+      }
+      for (const [k, v] of Object.entries(custom)) {
+        if (k === "thinkingConfig" || k === "generationConfig" || k === "includeThoughts" || k === "thinkingLevel" || k === "thinkingBudget" || k === "contents" || k === "model") {
+          continue;
+        }
+        if (isG4 && (k === "temperature" || k === "topP" || k === "topK")) {
+          continue;
+        }
+        config[k] = v;
+      }
+    } else if (tc.mode === "auto" && isKnownGeminiThinkingModel(modelName)) {
+      config.thinkingConfig = { includeThoughts: true };
+    }
+  } else if (!options?.omitThinkingConfig && isKnownGeminiThinkingModel(modelName)) {
+    config.thinkingConfig = { includeThoughts: true };
+  }
   return Object.keys(config).length > 0 ? config : void 0;
+}
+function isThinkingParamRejectionError(errMsg) {
+  const lower2 = String(errMsg || "").toLowerCase();
+  return (lower2.includes("400") || lower2.includes("invalid_argument") || lower2.includes("unknown")) && (lower2.includes("thinking") || lower2.includes("includethoughts") || lower2.includes("thinking_config") || lower2.includes("thinkinglevel") || lower2.includes("thinkingbudget") || lower2.includes("reasoning_effort"));
+}
+function assertValidAiEndpointUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    const err = new Error(`Base URL \u683C\u5F0F\u65E0\u6548: ${sanitizeSensitiveText(rawUrl, 120)}`);
+    err.statusCode = 400;
+    err.errorType = "INVALID_URL";
+    err.upstreamRequestSent = false;
+    err.mayHaveBeenCharged = false;
+    throw err;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    const err = new Error("\u4EC5\u652F\u6301 http:// \u6216 https:// \u534F\u8BAE\u7684 API \u5730\u5740");
+    err.statusCode = 400;
+    err.errorType = "INVALID_URL";
+    err.upstreamRequestSent = false;
+    err.mayHaveBeenCharged = false;
+    throw err;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === "169.254.169.254" || host === "metadata.google.internal" || /^169\.254\./.test(host)) {
+    const err = new Error("\u4E0D\u5141\u8BB8\u8BBF\u95EE\u4E91\u4E3B\u673A\u5143\u6570\u636E\u5730\u5740");
+    err.statusCode = 400;
+    err.errorType = "BLOCKED_URL";
+    err.upstreamRequestSent = false;
+    err.mayHaveBeenCharged = false;
+    throw err;
+  }
+}
+function createSseLineProcessor(protocol, includeSanitizedStructure) {
+  const accumulator = new StreamingReasoningAccumulator();
+  let lastChunkSanitized = void 0;
+  let streamErrorMsg = "";
+  let streamErrorStatus;
+  let sawAnyDataLine = false;
+  const processLine = (rawLine) => {
+    const line = rawLine.trim();
+    if (!line || line.startsWith(":")) return;
+    if (!line.startsWith("data:")) return;
+    sawAnyDataLine = true;
+    const dataStr = line.slice(5).trim();
+    if (!dataStr || dataStr === "[DONE]") return;
+    try {
+      const parsed = JSON.parse(dataStr);
+      if (includeSanitizedStructure) {
+        lastChunkSanitized = sanitizeResponseStructure(parsed);
+      }
+      if (parsed && typeof parsed === "object") {
+        if (parsed.error && typeof parsed.error === "object") {
+          streamErrorMsg = parsed.error.message || parsed.error.error || JSON.stringify(parsed.error);
+          if (typeof parsed.error.status === "number") {
+            streamErrorStatus = parsed.error.status;
+          } else if (typeof parsed.error.code === "number") {
+            streamErrorStatus = parsed.error.code;
+          }
+        } else if (typeof parsed.error === "string" && parsed.error.trim()) {
+          streamErrorMsg = parsed.error.trim();
+        } else if (parsed.type === "error" && parsed.message) {
+          streamErrorMsg = String(parsed.message);
+        }
+      }
+      if (protocol === "openai_compatible") {
+        accumulator.pushOpenAiChunk(parsed);
+      } else {
+        accumulator.pushAnthropicEvent(parsed);
+      }
+    } catch {
+    }
+  };
+  return {
+    accumulator,
+    processLine,
+    getState: () => ({
+      lastChunkSanitized,
+      streamErrorMsg,
+      streamErrorStatus,
+      sawAnyDataLine
+    })
+  };
+}
+function parseSseText(rawText, protocol, includeSanitizedStructure) {
+  const proc = createSseLineProcessor(protocol, includeSanitizedStructure);
+  for (const line of String(rawText || "").split(/\r?\n/)) {
+    proc.processLine(line);
+  }
+  const state = proc.getState();
+  const extracted = proc.accumulator.finalize();
+  if (state.streamErrorMsg && !extracted.text.trim() && !extracted.thinkingProcess.trim()) {
+    const err = new Error(`\u4E0A\u6E38\u6D41\u5F0F\u54CD\u5E94\u8FD4\u56DE\u9519\u8BEF: ${state.streamErrorMsg}`);
+    if (state.streamErrorStatus && state.streamErrorStatus >= 400 && state.streamErrorStatus < 600) {
+      err.statusCode = state.streamErrorStatus;
+    }
+    err.mayHaveBeenCharged = true;
+    throw err;
+  }
+  return {
+    accumulator: proc.accumulator,
+    lastChunkSanitized: state.lastChunkSanitized
+  };
+}
+async function consumeSseResponse(response, protocol, includeSanitizedStructure) {
+  if (!response.body) {
+    const textFallback = await response.text().catch(() => "");
+    if (textFallback) {
+      return parseSseText(textFallback, protocol, includeSanitizedStructure);
+    }
+    throw new Error("\u4E0A\u6E38\u6D41\u5F0F\u54CD\u5E94\u4F53\u4E3A\u7A7A");
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  const proc = createSseLineProcessor(protocol, includeSanitizedStructure);
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: !done });
+        let newlineIdx = buffer.indexOf("\n");
+        while (newlineIdx !== -1) {
+          const line = buffer.slice(0, newlineIdx);
+          buffer = buffer.slice(newlineIdx + 1);
+          proc.processLine(line);
+          newlineIdx = buffer.indexOf("\n");
+        }
+      }
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const remLine of buffer.split("\n")) {
+            proc.processLine(remLine);
+          }
+        }
+        break;
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+    }
+  }
+  const state = proc.getState();
+  const extracted = proc.accumulator.finalize();
+  if (state.streamErrorMsg && !extracted.text.trim() && !extracted.thinkingProcess.trim()) {
+    const err = new Error(`\u4E0A\u6E38\u6D41\u5F0F\u54CD\u5E94\u8FD4\u56DE\u9519\u8BEF: ${state.streamErrorMsg}`);
+    if (state.streamErrorStatus && state.streamErrorStatus >= 400 && state.streamErrorStatus < 600) {
+      err.statusCode = state.streamErrorStatus;
+    }
+    err.mayHaveBeenCharged = true;
+    throw err;
+  }
+  return {
+    accumulator: proc.accumulator,
+    lastChunkSanitized: state.lastChunkSanitized
+  };
+}
+function buildNetworkOrTimeoutError(options) {
+  const { err, protocol, endpoint, timeoutMs, startTime, headersReceived, readBodyFailed } = options;
+  const durationMs = Date.now() - startTime;
+  const isAbort = err?.name === "AbortError" || err?.name === "TimeoutError";
+  const causeCode = err?.cause?.code || err?.code;
+  const causeErrno = err?.cause?.errno;
+  const causeSyscall = err?.cause?.syscall;
+  const msgStr = String(err?.message || "");
+  const isNetworkDrop = causeCode === "ECONNRESET" || causeCode === "UND_ERR_SOCKET" || causeCode === "UND_ERR_BODY_TIMEOUT" || causeCode === "UND_ERR_HEADERS_TIMEOUT" || causeCode === "EPIPE" || causeCode === "ETIMEDOUT" || msgStr.toLowerCase().includes("fetch failed");
+  const sec = Math.max(1, Math.round(timeoutMs / 1e3));
+  const enhancedErr = new Error(
+    isAbort ? `\u8BF7\u6C42\u8D85\u65F6 (${sec}\u79D2)\uFF0C\u4E0A\u6E38 API \u672A\u80FD\u5728\u9650\u5B9A\u65F6\u95F4\u5185\u8FD4\u56DE\u5B8C\u6574\u56DE\u590D\u3002` : readBodyFailed ? `\u4E0A\u6E38\u5DF2\u5EFA\u7ACB\u54CD\u5E94\u4F46\u8BFB\u53D6\u6B63\u6587\u4E2D\u65AD (${msgStr || causeCode || "stream interrupted"})` : `\u8FDE\u63A5\u4E0A\u6E38\u63A5\u53E3\u5931\u8D25 (${msgStr || causeCode || "fetch failed"})`
+  );
+  enhancedErr.name = err?.name || "FetchError";
+  enhancedErr.cause = err?.cause;
+  enhancedErr.protocol = protocol;
+  enhancedErr.endpoint = endpoint;
+  enhancedErr.headersReceived = headersReceived;
+  enhancedErr.readBodyFailed = readBodyFailed;
+  enhancedErr.durationMs = durationMs;
+  enhancedErr.upstreamRequestSent = true;
+  enhancedErr.mayHaveBeenCharged = Boolean(err?.mayHaveBeenCharged) || headersReceived || isAbort || isNetworkDrop || durationMs > 8e3;
+  enhancedErr.causeCode = causeCode;
+  enhancedErr.causeErrno = causeErrno;
+  enhancedErr.causeSyscall = causeSyscall;
+  if (typeof err?.statusCode === "number") {
+    enhancedErr.statusCode = err.statusCode;
+  }
+  return enhancedErr;
 }
 async function callAiServiceDetailed(params) {
   const cleanBaseUrl = params.baseUrl ? params.baseUrl.trim().replace(/\/+$/, "") : "";
   const cleanKey = params.apiKey && params.apiKey.trim() || "";
   const activeKey = cleanKey || (!cleanBaseUrl && (!params.providerType || params.providerType === "google_gemini") && false ? process.env.GEMINI_API_KEY || "" : "");
   const targetModel = params.model?.trim() || GEMINI_DEFAULT_TEXT_MODEL;
+  const safeCustomHeaders = sanitizeOutboundHeaders(params.customHeaders);
+  const timeoutMs = normalizeTimeoutMs(params.timeoutMs, DEFAULT_TEXT_TIMEOUT_MS);
+  const parsedCustom = params.thinkingConfig?.mode === "custom" ? parseCustomThinkingParamsJson(params.thinkingConfig.customParamsJson) : { ok: true, params: {} };
+  if (!parsedCustom.ok) {
+    const cfgErr = new Error(parsedCustom.error || "\u81EA\u5B9A\u4E49\u601D\u8003\u53C2\u6570 JSON \u8BED\u6CD5\u65E0\u6548");
+    cfgErr.statusCode = 400;
+    cfgErr.errorType = "INVALID_THINKING_PARAMS";
+    cfgErr.upstreamRequestSent = false;
+    cfgErr.mayHaveBeenCharged = false;
+    throw cfgErr;
+  }
   const effectiveProtocol = resolveEffectiveProtocol({
     apiProtocol: params.apiProtocol,
     provider: params.providerType,
     baseUrl: cleanBaseUrl
   });
+  const wantStream = Boolean(params.stream ?? params.thinkingConfig?.useStreaming);
   const startTime = Date.now();
-  let headersReceived = false;
-  let readBodyFailed = false;
   if (effectiveProtocol === "openai_compatible") {
     if (!cleanBaseUrl && !activeKey) {
       const err = new Error("\u672A\u914D\u7F6E Base URL \u6216 API Key\u3002\u8BF7\u5728\u7CFB\u7EDF\u8BBE\u7F6E\u4E2D\u914D\u7F6E API Provider\u3002");
@@ -74301,156 +75598,587 @@ async function callAiServiceDetailed(params) {
       err.mayHaveBeenCharged = false;
       throw err;
     }
-    let endpoint = cleanBaseUrl;
-    if (!endpoint) endpoint = "https://api.openai.com/v1";
+    let endpoint = cleanBaseUrl || "https://api.openai.com/v1";
     if (!endpoint.endsWith("/chat/completions")) {
       endpoint = endpoint.endsWith("/v1") ? `${endpoint}/chat/completions` : `${endpoint}/v1/chat/completions`;
     }
+    assertValidAiEndpointUrl(endpoint);
     const messages = [];
     if (params.systemInstruction) {
       messages.push({ role: "system", content: params.systemInstruction });
     }
     messages.push({ role: "user", content: params.prompt });
+    const buildOpenAiPayload = (useStream, includeStreamOptions) => {
+      const payload = {
+        model: targetModel,
+        messages,
+        temperature: params.temperature ?? 0.7
+      };
+      if (params.maxTokens) {
+        payload.max_tokens = params.maxTokens;
+      }
+      if (params.responseMimeType === "application/json") {
+        payload.response_format = { type: "json_object" };
+      }
+      const tc = params.thinkingConfig;
+      if (tc?.mode === "on") {
+        payload.reasoning_effort = tc.reasoningEffort || "medium";
+      } else if (tc?.mode === "custom" && parsedCustom.params) {
+        for (const [k, v] of Object.entries(parsedCustom.params)) {
+          if (k === "model" || k === "messages") continue;
+          payload[k] = v;
+        }
+      }
+      if (useStream) {
+        payload.stream = true;
+        if (includeStreamOptions && payload.stream_options === void 0) {
+          payload.stream_options = { include_usage: true };
+        }
+      } else {
+        payload.stream = false;
+      }
+      return payload;
+    };
+    const executeOpenAiHttp = async (useStream, includeStreamOptions) => {
+      const payload = buildOpenAiPayload(useStream, includeStreamOptions);
+      const headers = {
+        "Content-Type": "application/json",
+        "Accept": useStream ? "text/event-stream, application/json" : "application/json",
+        ...safeCustomHeaders || {}
+      };
+      if (activeKey && !headers["Authorization"] && !headers["authorization"]) {
+        headers["Authorization"] = `Bearer ${activeKey}`;
+      }
+      if (endpoint.includes("openrouter.ai")) {
+        headers["HTTP-Referer"] = headers["HTTP-Referer"] || "https://ai.studio.simulated.phone";
+        headers["X-Title"] = headers["X-Title"] || "Simulated Android Phone";
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let headersReceived = false;
+      try {
+        let response;
+        try {
+          response = await fetch(endpoint, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(payload),
+            signal: controller.signal
+          });
+        } catch (fetchErr) {
+          throw buildNetworkOrTimeoutError({
+            err: fetchErr,
+            protocol: "openai_compatible",
+            endpoint,
+            timeoutMs,
+            startTime,
+            headersReceived: false,
+            readBodyFailed: false
+          });
+        }
+        headersReceived = true;
+        if (!response.ok) {
+          let errorText = "";
+          let readBodyFailed = false;
+          try {
+            errorText = await response.text();
+          } catch {
+            readBodyFailed = true;
+          }
+          let parsedErrorMsg = errorText;
+          try {
+            const parsed = JSON.parse(errorText);
+            parsedErrorMsg = parsed.error?.message || parsed.message || errorText;
+          } catch {
+          }
+          const durationMs = Date.now() - startTime;
+          let err;
+          if (response.status === 401) {
+            err = new Error(`[401 \u9274\u6743\u5931\u8D25] API Key \u65E0\u6548\u6216\u672A\u6388\u6743: ${parsedErrorMsg}`);
+          } else if (response.status === 404) {
+            err = new Error(`[404 \u8DEF\u7531\u6216\u6A21\u578B\u4E0D\u5B58\u5728] \u8BF7\u6C42\u7AEF\u70B9 ${endpoint} \u6216\u6A21\u578B ${targetModel} \u4E0D\u5B58\u5728: ${parsedErrorMsg}`);
+          } else if (response.status === 429) {
+            err = new Error(`[429 \u914D\u989D\u6216\u9650\u6D41] \u8D26\u6237\u914D\u989D\u4E0D\u8DB3\u6216\u89E6\u53D1\u8BF7\u6C42\u9891\u7387\u9650\u5236: ${parsedErrorMsg}`);
+            err.isQuotaExceeded = true;
+          } else if (response.status >= 500) {
+            err = new Error(`[${response.status} \u670D\u52A1\u7AEF\u9519\u8BEF] API Provider \u4E0A\u6E38\u5F02\u5E38: ${parsedErrorMsg}`);
+          } else {
+            err = new Error(`[${response.status} API \u9519\u8BEF] ${parsedErrorMsg}`);
+          }
+          err.statusCode = response.status;
+          err.protocol = "openai_compatible";
+          err.endpoint = endpoint;
+          err.headersReceived = true;
+          err.readBodyFailed = readBodyFailed;
+          err.durationMs = durationMs;
+          err.upstreamRequestSent = true;
+          err.mayHaveBeenCharged = response.status >= 500 || response.status === 429;
+          throw err;
+        }
+        const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+        if (useStream && contentType.includes("text/event-stream")) {
+          try {
+            const { accumulator, lastChunkSanitized } = await consumeSseResponse(
+              response,
+              "openai_compatible",
+              params.includeSanitizedStructure
+            );
+            const extracted2 = accumulator.finalize();
+            if (!extracted2.text.trim() && !extracted2.thinkingProcess.trim()) {
+              const emptyErr = new Error(`\u4E0A\u6E38\u6A21\u578B (${targetModel}) \u6D41\u5F0F\u8FD4\u56DE\u4E3A\u7A7A`);
+              emptyErr.statusCode = 502;
+              emptyErr.errorType = "EMPTY_RESPONSE";
+              emptyErr.protocol = "openai_compatible";
+              emptyErr.endpoint = endpoint;
+              emptyErr.headersReceived = true;
+              emptyErr.durationMs = Date.now() - startTime;
+              emptyErr.upstreamRequestSent = true;
+              emptyErr.mayHaveBeenCharged = true;
+              throw emptyErr;
+            }
+            return {
+              text: extracted2.text,
+              thinkingProcess: extracted2.thinkingProcess,
+              reasoningAvailable: extracted2.reasoningAvailable,
+              reasoningSource: extracted2.reasoningSource,
+              detectedFields: extracted2.detectedFields,
+              streamingSupported: true,
+              streamingUsed: true,
+              hasThoughtSignatureOnly: extracted2.hasThoughtSignatureOnly,
+              rawStructureSanitized: lastChunkSanitized,
+              usage: accumulator.usage,
+              isRealTokens: accumulator.isRealTokens,
+              modelUsed: targetModel
+            };
+          } catch (streamErr) {
+            if (streamErr?.protocol && streamErr?.upstreamRequestSent) {
+              throw streamErr;
+            }
+            throw buildNetworkOrTimeoutError({
+              err: streamErr,
+              protocol: "openai_compatible",
+              endpoint,
+              timeoutMs,
+              startTime,
+              headersReceived: true,
+              readBodyFailed: true
+            });
+          }
+        }
+        let rawBodyText = "";
+        try {
+          rawBodyText = await response.text();
+        } catch (readErr) {
+          throw buildNetworkOrTimeoutError({
+            err: readErr,
+            protocol: "openai_compatible",
+            endpoint,
+            timeoutMs,
+            startTime,
+            headersReceived: true,
+            readBodyFailed: true
+          });
+        }
+        const trimmedBody = rawBodyText.trim();
+        if (!trimmedBody) {
+          const emptyErr = new Error(`\u4E0A\u6E38\u6A21\u578B (${targetModel}) \u8FD4\u56DE\u7A7A\u54CD\u5E94\u4F53`);
+          emptyErr.statusCode = 502;
+          emptyErr.errorType = "EMPTY_RESPONSE";
+          emptyErr.protocol = "openai_compatible";
+          emptyErr.endpoint = endpoint;
+          emptyErr.headersReceived = true;
+          emptyErr.readBodyFailed = true;
+          emptyErr.durationMs = Date.now() - startTime;
+          emptyErr.upstreamRequestSent = true;
+          emptyErr.mayHaveBeenCharged = true;
+          throw emptyErr;
+        }
+        if (trimmedBody.startsWith("data:") || /^event:\s*\S+/m.test(trimmedBody)) {
+          const { accumulator, lastChunkSanitized } = parseSseText(
+            rawBodyText,
+            "openai_compatible",
+            params.includeSanitizedStructure
+          );
+          const extracted2 = accumulator.finalize();
+          if (!extracted2.text.trim() && !extracted2.thinkingProcess.trim()) {
+            const emptyErr = new Error(`\u4E0A\u6E38\u6A21\u578B (${targetModel}) \u6D41\u5F0F\u8FD4\u56DE\u4E3A\u7A7A`);
+            emptyErr.statusCode = 502;
+            emptyErr.errorType = "EMPTY_RESPONSE";
+            emptyErr.protocol = "openai_compatible";
+            emptyErr.endpoint = endpoint;
+            emptyErr.headersReceived = true;
+            emptyErr.durationMs = Date.now() - startTime;
+            emptyErr.upstreamRequestSent = true;
+            emptyErr.mayHaveBeenCharged = true;
+            throw emptyErr;
+          }
+          return {
+            text: extracted2.text,
+            thinkingProcess: extracted2.thinkingProcess,
+            reasoningAvailable: extracted2.reasoningAvailable,
+            reasoningSource: extracted2.reasoningSource,
+            detectedFields: extracted2.detectedFields,
+            streamingSupported: true,
+            streamingUsed: true,
+            hasThoughtSignatureOnly: extracted2.hasThoughtSignatureOnly,
+            rawStructureSanitized: lastChunkSanitized,
+            usage: accumulator.usage,
+            isRealTokens: accumulator.isRealTokens,
+            modelUsed: targetModel
+          };
+        }
+        let resJson;
+        try {
+          resJson = JSON.parse(trimmedBody);
+        } catch (jsonErr2) {
+          const snippet = sanitizeSensitiveText(trimmedBody, 120);
+          const err = new Error(`\u4E0A\u6E38\u54CD\u5E94\u6570\u636E\u89E3\u6790\u5931\u8D25 (${jsonErr2.message}): ${snippet}`);
+          err.name = jsonErr2.name;
+          err.statusCode = 502;
+          err.protocol = "openai_compatible";
+          err.endpoint = endpoint;
+          err.headersReceived = headersReceived;
+          err.readBodyFailed = true;
+          err.durationMs = Date.now() - startTime;
+          err.upstreamRequestSent = true;
+          err.mayHaveBeenCharged = true;
+          throw err;
+        }
+        if (resJson && typeof resJson === "object" && resJson.error) {
+          const upstreamErrMsg = resJson.error?.message || (typeof resJson.error === "string" ? resJson.error : JSON.stringify(resJson.error));
+          const err = new Error(`\u4E0A\u6E38\u8FD4\u56DE\u9519\u8BEF payload: ${upstreamErrMsg}`);
+          err.statusCode = Number(resJson.error?.status || resJson.error?.code) || 502;
+          err.protocol = "openai_compatible";
+          err.endpoint = endpoint;
+          err.headersReceived = true;
+          err.durationMs = Date.now() - startTime;
+          err.upstreamRequestSent = true;
+          err.mayHaveBeenCharged = true;
+          throw err;
+        }
+        const extracted = extractApiReasoning(resJson, "openai_compatible");
+        if (!extracted.text.trim() && !extracted.thinkingProcess.trim()) {
+          const emptyErr = new Error(`\u4E0A\u6E38\u6A21\u578B (${targetModel}) \u8FD4\u56DE\u7A7A\u5185\u5BB9`);
+          emptyErr.statusCode = 502;
+          emptyErr.errorType = "EMPTY_RESPONSE";
+          emptyErr.protocol = "openai_compatible";
+          emptyErr.endpoint = endpoint;
+          emptyErr.headersReceived = true;
+          emptyErr.durationMs = Date.now() - startTime;
+          emptyErr.upstreamRequestSent = true;
+          emptyErr.mayHaveBeenCharged = true;
+          throw emptyErr;
+        }
+        const usageMeta = resJson.usage;
+        let usage = void 0;
+        let isRealTokens = false;
+        if (usageMeta && typeof usageMeta === "object") {
+          isRealTokens = true;
+          usage = {
+            promptTokens: typeof usageMeta.prompt_tokens === "number" ? usageMeta.prompt_tokens : void 0,
+            completionTokens: typeof usageMeta.completion_tokens === "number" ? usageMeta.completion_tokens : void 0,
+            totalTokens: typeof usageMeta.total_tokens === "number" ? usageMeta.total_tokens : void 0
+          };
+        }
+        return {
+          text: extracted.text,
+          thinkingProcess: extracted.thinkingProcess,
+          reasoningAvailable: extracted.reasoningAvailable,
+          reasoningSource: extracted.reasoningSource,
+          detectedFields: extracted.detectedFields,
+          streamingSupported: false,
+          streamingUsed: false,
+          hasThoughtSignatureOnly: extracted.hasThoughtSignatureOnly,
+          rawStructureSanitized: params.includeSanitizedStructure ? sanitizeResponseStructure(resJson) : void 0,
+          usage,
+          isRealTokens,
+          modelUsed: resJson.model || targetModel
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    try {
+      return await executeOpenAiHttp(wantStream, wantStream);
+    } catch (firstErr) {
+      const msg = String(firstErr?.message || "").toLowerCase();
+      if (wantStream && firstErr?.statusCode === 400) {
+        if (msg.includes("stream_options")) {
+          return await executeOpenAiHttp(true, false);
+        }
+        if (params.allowStreamFallback !== false && msg.includes("stream")) {
+          return await executeOpenAiHttp(false, false);
+        }
+      }
+      throw firstErr;
+    }
+  }
+  if (effectiveProtocol === "anthropic") {
+    if (!activeKey) {
+      const err = new Error("\u672A\u914D\u7F6E Anthropic API Key\u3002\u8BF7\u5728\u7CFB\u7EDF\u8BBE\u7F6E\u4E2D\u914D\u7F6E API Provider\u3002");
+      err.statusCode = 400;
+      err.errorType = "CONFIG_MISSING";
+      err.upstreamRequestSent = false;
+      err.mayHaveBeenCharged = false;
+      throw err;
+    }
+    let endpoint = cleanBaseUrl || "https://api.anthropic.com";
+    if (!endpoint.endsWith("/messages")) {
+      endpoint = endpoint.endsWith("/v1") ? `${endpoint}/messages` : `${endpoint}/v1/messages`;
+    }
+    assertValidAiEndpointUrl(endpoint);
+    const baseMaxTokens = params.maxTokens && params.maxTokens > 0 ? params.maxTokens : 2048;
     const payload = {
       model: targetModel,
-      messages,
-      temperature: params.temperature ?? 0.7
+      max_tokens: baseMaxTokens,
+      messages: [{ role: "user", content: params.prompt }],
+      stream: wantStream
     };
-    if (params.maxTokens) {
-      payload.max_tokens = params.maxTokens;
+    if (params.systemInstruction) {
+      payload.system = params.systemInstruction;
     }
-    if (params.responseMimeType === "application/json") {
-      payload.response_format = { type: "json_object" };
+    const tc = params.thinkingConfig;
+    if (tc?.mode === "on") {
+      const budget = typeof tc.thinkingBudget === "number" && tc.thinkingBudget >= 1024 ? Math.round(tc.thinkingBudget) : tc.reasoningEffort === "high" ? 8192 : tc.reasoningEffort === "low" ? 1024 : 4096;
+      payload.thinking = { type: "enabled", budget_tokens: budget };
+      if (payload.max_tokens <= budget) {
+        payload.max_tokens = budget + 1024;
+      }
+    } else if (tc?.mode === "custom" && parsedCustom.params) {
+      for (const [k, v] of Object.entries(parsedCustom.params)) {
+        if (k === "model" || k === "messages") continue;
+        payload[k] = v;
+      }
     }
     const headers = {
       "Content-Type": "application/json",
-      "Accept": "application/json",
-      "Connection": "close",
-      ...params.customHeaders || {}
+      "Accept": wantStream ? "text/event-stream, application/json" : "application/json",
+      "x-api-key": activeKey,
+      "anthropic-version": "2023-06-01",
+      ...safeCustomHeaders || {}
     };
-    if (activeKey) {
-      headers["Authorization"] = `Bearer ${activeKey}`;
-    }
-    if (endpoint.includes("openrouter.ai")) {
-      headers["HTTP-Referer"] = "https://ai.studio.simulated.phone";
-      headers["X-Title"] = "Simulated Android Phone";
-    }
-    const timeoutMs = params.timeoutMs || 45e3;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let response;
+    let headersReceived = false;
     try {
-      response = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(payload),
-        signal: controller.signal
-      });
+      let response;
+      try {
+        response = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+          signal: controller.signal
+        });
+      } catch (fetchErr) {
+        throw buildNetworkOrTimeoutError({
+          err: fetchErr,
+          protocol: "anthropic",
+          endpoint,
+          timeoutMs,
+          startTime,
+          headersReceived: false,
+          readBodyFailed: false
+        });
+      }
       headersReceived = true;
-    } catch (fetchErr) {
-      clearTimeout(timer);
-      const durationMs = Date.now() - startTime;
-      const isAbort = fetchErr.name === "AbortError";
-      const causeCode = fetchErr.cause?.code || fetchErr.code;
-      const causeErrno = fetchErr.cause?.errno;
-      const causeSyscall = fetchErr.cause?.syscall;
-      const isNetworkDrop = causeCode === "ECONNRESET" || causeCode === "UND_ERR_SOCKET" || fetchErr.message?.includes("fetch failed");
-      const enhancedErr = new Error(
-        isAbort ? `\u8BF7\u6C42\u8D85\u65F6 (${timeoutMs / 1e3}\u79D2)\uFF0C\u4E0A\u6E38 API \u672A\u80FD\u5728\u9650\u5B9A\u65F6\u95F4\u5185\u8FD4\u56DE\u5B8C\u6574\u56DE\u590D\u3002` : `\u8FDE\u63A5\u4E0A\u6E38\u63A5\u53E3\u5931\u8D25 (${fetchErr.message || "fetch failed"})`
-      );
-      enhancedErr.name = fetchErr.name;
-      enhancedErr.cause = fetchErr.cause;
-      enhancedErr.protocol = "openai_compatible";
-      enhancedErr.endpoint = endpoint;
-      enhancedErr.headersReceived = false;
-      enhancedErr.readBodyFailed = false;
-      enhancedErr.durationMs = durationMs;
-      enhancedErr.upstreamRequestSent = true;
-      enhancedErr.mayHaveBeenCharged = isAbort || isNetworkDrop || durationMs > 12e3;
-      enhancedErr.causeCode = causeCode;
-      enhancedErr.causeErrno = causeErrno;
-      enhancedErr.causeSyscall = causeSyscall;
-      throw enhancedErr;
-    }
-    clearTimeout(timer);
-    if (!response.ok) {
-      let errorText = "";
+      if (!response.ok) {
+        const errText = await response.text().catch(() => "");
+        let parsedErrMsg = errText;
+        try {
+          const parsed = JSON.parse(errText);
+          parsedErrMsg = parsed.error?.message || parsed.message || errText;
+        } catch {
+        }
+        const err = new Error(`[${response.status} Anthropic API \u9519\u8BEF] ${parsedErrMsg}`);
+        err.statusCode = response.status;
+        err.protocol = "anthropic";
+        err.endpoint = endpoint;
+        err.headersReceived = true;
+        err.durationMs = Date.now() - startTime;
+        err.upstreamRequestSent = true;
+        err.mayHaveBeenCharged = response.status >= 500 || response.status === 429;
+        throw err;
+      }
+      const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+      if (wantStream && contentType.includes("text/event-stream")) {
+        try {
+          const { accumulator, lastChunkSanitized } = await consumeSseResponse(
+            response,
+            "anthropic",
+            params.includeSanitizedStructure
+          );
+          const extracted2 = accumulator.finalize();
+          if (!extracted2.text.trim() && !extracted2.thinkingProcess.trim()) {
+            const emptyErr = new Error(`\u4E0A\u6E38\u6A21\u578B (${targetModel}) \u6D41\u5F0F\u8FD4\u56DE\u4E3A\u7A7A`);
+            emptyErr.statusCode = 502;
+            emptyErr.errorType = "EMPTY_RESPONSE";
+            emptyErr.protocol = "anthropic";
+            emptyErr.endpoint = endpoint;
+            emptyErr.headersReceived = true;
+            emptyErr.durationMs = Date.now() - startTime;
+            emptyErr.upstreamRequestSent = true;
+            emptyErr.mayHaveBeenCharged = true;
+            throw emptyErr;
+          }
+          return {
+            text: extracted2.text,
+            thinkingProcess: extracted2.thinkingProcess,
+            reasoningAvailable: extracted2.reasoningAvailable,
+            reasoningSource: extracted2.reasoningSource,
+            detectedFields: extracted2.detectedFields,
+            streamingSupported: true,
+            streamingUsed: true,
+            rawStructureSanitized: lastChunkSanitized,
+            usage: accumulator.usage,
+            isRealTokens: accumulator.isRealTokens,
+            modelUsed: targetModel
+          };
+        } catch (streamErr) {
+          if (streamErr?.protocol && streamErr?.upstreamRequestSent) {
+            throw streamErr;
+          }
+          throw buildNetworkOrTimeoutError({
+            err: streamErr,
+            protocol: "anthropic",
+            endpoint,
+            timeoutMs,
+            startTime,
+            headersReceived: true,
+            readBodyFailed: true
+          });
+        }
+      }
+      let rawBodyText = "";
       try {
-        errorText = await response.text();
-      } catch {
-        readBodyFailed = true;
+        rawBodyText = await response.text();
+      } catch (readErr) {
+        throw buildNetworkOrTimeoutError({
+          err: readErr,
+          protocol: "anthropic",
+          endpoint,
+          timeoutMs,
+          startTime,
+          headersReceived: true,
+          readBodyFailed: true
+        });
       }
-      let parsedErrorMsg = errorText;
+      const trimmedBody = rawBodyText.trim();
+      if (!trimmedBody) {
+        const emptyErr = new Error(`\u4E0A\u6E38\u6A21\u578B (${targetModel}) \u8FD4\u56DE\u7A7A\u54CD\u5E94\u4F53`);
+        emptyErr.statusCode = 502;
+        emptyErr.errorType = "EMPTY_RESPONSE";
+        emptyErr.protocol = "anthropic";
+        emptyErr.endpoint = endpoint;
+        emptyErr.headersReceived = true;
+        emptyErr.readBodyFailed = true;
+        emptyErr.durationMs = Date.now() - startTime;
+        emptyErr.upstreamRequestSent = true;
+        emptyErr.mayHaveBeenCharged = true;
+        throw emptyErr;
+      }
+      if (trimmedBody.startsWith("data:") || /^event:\s*\S+/m.test(trimmedBody)) {
+        const { accumulator, lastChunkSanitized } = parseSseText(
+          rawBodyText,
+          "anthropic",
+          params.includeSanitizedStructure
+        );
+        const extracted2 = accumulator.finalize();
+        if (!extracted2.text.trim() && !extracted2.thinkingProcess.trim()) {
+          const emptyErr = new Error(`\u4E0A\u6E38\u6A21\u578B (${targetModel}) \u6D41\u5F0F\u8FD4\u56DE\u4E3A\u7A7A`);
+          emptyErr.statusCode = 502;
+          emptyErr.errorType = "EMPTY_RESPONSE";
+          emptyErr.protocol = "anthropic";
+          emptyErr.endpoint = endpoint;
+          emptyErr.headersReceived = true;
+          emptyErr.durationMs = Date.now() - startTime;
+          emptyErr.upstreamRequestSent = true;
+          emptyErr.mayHaveBeenCharged = true;
+          throw emptyErr;
+        }
+        return {
+          text: extracted2.text,
+          thinkingProcess: extracted2.thinkingProcess,
+          reasoningAvailable: extracted2.reasoningAvailable,
+          reasoningSource: extracted2.reasoningSource,
+          detectedFields: extracted2.detectedFields,
+          streamingSupported: true,
+          streamingUsed: true,
+          rawStructureSanitized: lastChunkSanitized,
+          usage: accumulator.usage,
+          isRealTokens: accumulator.isRealTokens,
+          modelUsed: targetModel
+        };
+      }
+      let resJson;
       try {
-        const parsed = JSON.parse(errorText);
-        parsedErrorMsg = parsed.error?.message || parsed.message || errorText;
-      } catch {
+        resJson = JSON.parse(trimmedBody);
+      } catch (jsonErr2) {
+        const snippet = sanitizeSensitiveText(trimmedBody, 120);
+        const err = new Error(`Anthropic \u54CD\u5E94\u6570\u636E\u89E3\u6790\u5931\u8D25 (${jsonErr2.message}): ${snippet}`);
+        err.name = jsonErr2.name;
+        err.statusCode = 502;
+        err.protocol = "anthropic";
+        err.endpoint = endpoint;
+        err.headersReceived = headersReceived;
+        err.readBodyFailed = true;
+        err.durationMs = Date.now() - startTime;
+        err.upstreamRequestSent = true;
+        err.mayHaveBeenCharged = true;
+        throw err;
       }
-      const durationMs = Date.now() - startTime;
-      let err;
-      if (response.status === 401) {
-        err = new Error(`[401 \u9274\u6743\u5931\u8D25] API Key \u65E0\u6548\u6216\u672A\u6388\u6743: ${parsedErrorMsg}`);
-      } else if (response.status === 404) {
-        err = new Error(`[404 \u8DEF\u7531\u6216\u6A21\u578B\u4E0D\u5B58\u5728] \u8BF7\u6C42\u7AEF\u70B9 ${endpoint} \u6216\u6A21\u578B ${targetModel} \u4E0D\u5B58\u5728: ${parsedErrorMsg}`);
-      } else if (response.status === 429) {
-        err = new Error(`[429 \u914D\u989D\u6216\u9650\u6D41] \u8D26\u6237\u914D\u989D\u4E0D\u8DB3\u6216\u89E6\u53D1\u8BF7\u6C42\u9891\u7387\u9650\u5236: ${parsedErrorMsg}`);
-        err.isQuotaExceeded = true;
-      } else if (response.status >= 500) {
-        err = new Error(`[${response.status} \u670D\u52A1\u7AEF\u9519\u8BEF] API Provider \u4E0A\u6E38\u5F02\u5E38: ${parsedErrorMsg}`);
-      } else {
-        err = new Error(`[${response.status} API \u9519\u8BEF] ${parsedErrorMsg}`);
+      if (resJson && typeof resJson === "object" && (resJson.error || resJson.type === "error")) {
+        const upstreamErrMsg = resJson.error?.message || (typeof resJson.error === "string" ? resJson.error : resJson.message || JSON.stringify(resJson.error));
+        const err = new Error(`Anthropic \u8FD4\u56DE\u9519\u8BEF payload: ${upstreamErrMsg}`);
+        err.statusCode = Number(resJson.error?.status) || 502;
+        err.protocol = "anthropic";
+        err.endpoint = endpoint;
+        err.headersReceived = true;
+        err.durationMs = Date.now() - startTime;
+        err.upstreamRequestSent = true;
+        err.mayHaveBeenCharged = true;
+        throw err;
       }
-      err.statusCode = response.status;
-      err.protocol = "openai_compatible";
-      err.endpoint = endpoint;
-      err.headersReceived = true;
-      err.readBodyFailed = readBodyFailed;
-      err.durationMs = durationMs;
-      err.upstreamRequestSent = true;
-      err.mayHaveBeenCharged = true;
-      throw err;
-    }
-    let resJson;
-    try {
-      resJson = await response.json();
-    } catch (jsonErr2) {
-      readBodyFailed = true;
-      const durationMs = Date.now() - startTime;
-      const err = new Error(`\u4E0A\u6E38\u54CD\u5E94\u6570\u636E\u89E3\u6790\u5931\u8D25: ${jsonErr2.message}`);
-      err.name = jsonErr2.name;
-      err.cause = jsonErr2.cause;
-      err.statusCode = response.status;
-      err.protocol = "openai_compatible";
-      err.endpoint = endpoint;
-      err.headersReceived = true;
-      err.readBodyFailed = true;
-      err.durationMs = durationMs;
-      err.upstreamRequestSent = true;
-      err.mayHaveBeenCharged = true;
-      throw err;
-    }
-    const choice = resJson.choices?.[0];
-    const messageObj = choice?.message;
-    const reasoning = messageObj?.reasoning_content || messageObj?.reasoning || messageObj?.thinking;
-    const content = typeof messageObj?.content === "string" ? messageObj.content : "";
-    const fullText = reasoning && typeof reasoning === "string" && reasoning.trim() ? `<think>${reasoning.trim()}</think>${content}` : content;
-    const usageMeta = resJson.usage;
-    let usage = void 0;
-    let isRealTokens = false;
-    if (usageMeta && typeof usageMeta === "object") {
-      isRealTokens = true;
-      usage = {
-        promptTokens: typeof usageMeta.prompt_tokens === "number" ? usageMeta.prompt_tokens : void 0,
-        completionTokens: typeof usageMeta.completion_tokens === "number" ? usageMeta.completion_tokens : void 0,
-        totalTokens: typeof usageMeta.total_tokens === "number" ? usageMeta.total_tokens : void 0
+      const extracted = extractApiReasoning(resJson, "anthropic");
+      if (!extracted.text.trim() && !extracted.thinkingProcess.trim()) {
+        const emptyErr = new Error(`\u4E0A\u6E38\u6A21\u578B (${targetModel}) \u8FD4\u56DE\u7A7A\u5185\u5BB9`);
+        emptyErr.statusCode = 502;
+        emptyErr.errorType = "EMPTY_RESPONSE";
+        emptyErr.protocol = "anthropic";
+        emptyErr.endpoint = endpoint;
+        emptyErr.headersReceived = true;
+        emptyErr.durationMs = Date.now() - startTime;
+        emptyErr.upstreamRequestSent = true;
+        emptyErr.mayHaveBeenCharged = true;
+        throw emptyErr;
+      }
+      const usageMeta = resJson?.usage;
+      const usage = usageMeta && typeof usageMeta === "object" ? {
+        promptTokens: typeof usageMeta.input_tokens === "number" ? usageMeta.input_tokens : void 0,
+        completionTokens: typeof usageMeta.output_tokens === "number" ? usageMeta.output_tokens : void 0
+      } : void 0;
+      return {
+        text: extracted.text,
+        thinkingProcess: extracted.thinkingProcess,
+        reasoningAvailable: extracted.reasoningAvailable,
+        reasoningSource: extracted.reasoningSource,
+        detectedFields: extracted.detectedFields,
+        streamingSupported: false,
+        streamingUsed: false,
+        rawStructureSanitized: params.includeSanitizedStructure ? sanitizeResponseStructure(resJson) : void 0,
+        usage,
+        isRealTokens: Boolean(usage),
+        modelUsed: resJson?.model || targetModel
       };
+    } catch (err) {
+      if (!err.protocol) {
+        err.protocol = "anthropic";
+        err.endpoint = endpoint;
+        err.durationMs = Date.now() - startTime;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
-    return {
-      text: fullText,
-      usage,
-      isRealTokens,
-      modelUsed: targetModel
-    };
   }
   if (effectiveProtocol === "google_native") {
     if (!activeKey) {
@@ -74461,13 +76189,16 @@ async function callAiServiceDetailed(params) {
       err.mayHaveBeenCharged = false;
       throw err;
     }
+    if (cleanBaseUrl) {
+      assertValidAiEndpointUrl(cleanBaseUrl);
+    }
     const clientOptions = {
       apiKey: activeKey,
       httpOptions: {
+        timeout: timeoutMs,
         headers: {
           "User-Agent": "aistudio-build",
-          "Connection": "close",
-          ...params.customHeaders || {}
+          ...safeCustomHeaders || {}
         }
       }
     };
@@ -74477,10 +76208,121 @@ async function callAiServiceDetailed(params) {
     const isOfficialGeminiEndpoint = !cleanBaseUrl || cleanBaseUrl.includes("googleapis.com");
     const primaryModel = isOfficialGeminiEndpoint ? normalizeOfficialGeminiModel(targetModel) : targetModel;
     try {
-      const { GoogleGenAI: GoogleGenAI3 } = await loadGoogleGenAi();
+      const genAiModule = await loadGoogleGenAi();
+      const { GoogleGenAI: GoogleGenAI3, ThinkingLevel: ThinkingLevel2 } = genAiModule;
       const aiClient = new GoogleGenAI3(clientOptions);
-      let result;
-      let usedModel = primaryModel;
+      const runGeminiAttempt = async (modelToRun, omitThinkingConfig) => {
+        const generateOptions = {
+          model: modelToRun,
+          contents: params.prompt
+        };
+        const modelConfig = buildGeminiConfigForModel(modelToRun, params, {
+          ThinkingLevelEnum: ThinkingLevel2,
+          customParams: parsedCustom.params,
+          omitThinkingConfig
+        });
+        if (modelConfig) {
+          generateOptions.config = modelConfig;
+        }
+        if (wantStream && typeof aiClient.models.generateContentStream === "function") {
+          const stream = await aiClient.models.generateContentStream(generateOptions);
+          const accumulator = new StreamingReasoningAccumulator();
+          let lastChunkSanitized = void 0;
+          for await (const chunk of stream) {
+            accumulator.pushGeminiChunk(chunk);
+            if (params.includeSanitizedStructure) {
+              lastChunkSanitized = sanitizeResponseStructure(chunk);
+            }
+          }
+          const extracted2 = accumulator.finalize();
+          if (!extracted2.text.trim() && !extracted2.thinkingProcess.trim()) {
+            const emptyErr = new Error(`\u4E0A\u6E38\u6A21\u578B (${modelToRun}) \u6D41\u5F0F\u8FD4\u56DE\u4E3A\u7A7A`);
+            emptyErr.statusCode = 502;
+            emptyErr.errorType = "EMPTY_RESPONSE";
+            emptyErr.upstreamRequestSent = true;
+            emptyErr.mayHaveBeenCharged = true;
+            throw emptyErr;
+          }
+          return {
+            text: extracted2.text,
+            thinkingProcess: extracted2.thinkingProcess,
+            reasoningAvailable: extracted2.reasoningAvailable,
+            reasoningSource: extracted2.reasoningSource,
+            detectedFields: extracted2.detectedFields,
+            streamingSupported: true,
+            streamingUsed: true,
+            hasThoughtSignatureOnly: extracted2.hasThoughtSignatureOnly,
+            rawStructureSanitized: lastChunkSanitized,
+            usage: accumulator.usage,
+            isRealTokens: accumulator.isRealTokens,
+            modelUsed: modelToRun
+          };
+        }
+        const result = await aiClient.models.generateContent(generateOptions);
+        const extracted = extractApiReasoning(result, "google_native");
+        if (!extracted.text.trim() && !extracted.thinkingProcess.trim()) {
+          const emptyErr = new Error(`\u4E0A\u6E38\u6A21\u578B (${modelToRun}) \u8FD4\u56DE\u7A7A\u5185\u5BB9`);
+          emptyErr.statusCode = 502;
+          emptyErr.errorType = "EMPTY_RESPONSE";
+          emptyErr.upstreamRequestSent = true;
+          emptyErr.mayHaveBeenCharged = true;
+          throw emptyErr;
+        }
+        const usageMeta = result?.usageMetadata;
+        let usage = void 0;
+        let isRealTokens = false;
+        if (usageMeta && typeof usageMeta === "object") {
+          isRealTokens = true;
+          usage = {
+            promptTokens: typeof usageMeta.promptTokenCount === "number" ? usageMeta.promptTokenCount : void 0,
+            completionTokens: typeof usageMeta.candidatesTokenCount === "number" ? usageMeta.candidatesTokenCount : void 0,
+            totalTokens: typeof usageMeta.totalTokenCount === "number" ? usageMeta.totalTokenCount : void 0
+          };
+        }
+        return {
+          text: extracted.text,
+          thinkingProcess: extracted.thinkingProcess,
+          reasoningAvailable: extracted.reasoningAvailable,
+          reasoningSource: extracted.reasoningSource,
+          detectedFields: extracted.detectedFields,
+          streamingSupported: false,
+          streamingUsed: false,
+          hasThoughtSignatureOnly: extracted.hasThoughtSignatureOnly,
+          rawStructureSanitized: params.includeSanitizedStructure ? sanitizeResponseStructure(result) : void 0,
+          usage,
+          isRealTokens,
+          modelUsed: modelToRun
+        };
+      };
+      const runWithAutoThinkingFallback = async (modelToRun) => {
+        try {
+          return await runGeminiAttempt(modelToRun, false);
+        } catch (attemptErr) {
+          const msg = String(attemptErr?.message || attemptErr || "");
+          const isAutoMode = !params.thinkingConfig || params.thinkingConfig.mode === "auto";
+          if (isAutoMode && isThinkingParamRejectionError(msg)) {
+            return await runGeminiAttempt(modelToRun, true);
+          }
+          throw attemptErr;
+        }
+      };
+      const withGeminiTimeout = (promise) => {
+        let timerId = null;
+        const timeoutPromise = new Promise((_resolve, reject) => {
+          timerId = setTimeout(() => {
+            const tErr = new Error(
+              `\u8BF7\u6C42\u8D85\u65F6 (${Math.round(timeoutMs / 1e3)}\u79D2)\uFF0C\u4E0A\u6E38 API \u672A\u80FD\u5728\u9650\u5B9A\u65F6\u95F4\u5185\u8FD4\u56DE\u5B8C\u6574\u56DE\u590D\u3002`
+            );
+            tErr.name = "AbortError";
+            tErr.statusCode = 504;
+            tErr.mayHaveBeenCharged = true;
+            reject(tErr);
+          }, timeoutMs);
+        });
+        return Promise.race([promise, timeoutPromise]).finally(() => {
+          if (timerId) clearTimeout(timerId);
+        });
+      };
       if (isOfficialGeminiEndpoint) {
         const now = Date.now();
         const orderedCandidates = Array.from(/* @__PURE__ */ new Set([primaryModel, ...GEMINI_TEXT_FALLBACK_ORDER]));
@@ -74496,25 +76338,14 @@ async function callAiServiceDetailed(params) {
           throw cooldownErr;
         }
         let lastErr = null;
-        let recovered = false;
         for (let idx = 0; idx < activeCandidates.length; idx++) {
           const candidateModel = activeCandidates[idx];
-          const generateOptions = {
-            model: candidateModel,
-            contents: params.prompt
-          };
-          const modelConfig = buildGeminiConfigForModel(candidateModel, params);
-          if (modelConfig) {
-            generateOptions.config = modelConfig;
-          }
           try {
-            result = await aiClient.models.generateContent(generateOptions);
-            usedModel = candidateModel;
-            recovered = true;
+            const out = await withGeminiTimeout(runWithAutoThinkingFallback(candidateModel));
             if (idx > 0) {
               console.info(`[Gemini Fallback] ${primaryModel} \u53D7\u9650\uFF0C\u5DF2\u81EA\u52A8\u5207\u6362\u81F3 ${candidateModel}`);
             }
-            break;
+            return out;
           } catch (candidateErr) {
             lastErr = candidateErr;
             const msg = String(candidateErr?.message || candidateErr || "");
@@ -74529,37 +76360,10 @@ async function callAiServiceDetailed(params) {
             throw candidateErr;
           }
         }
-        if (!recovered) {
-          throw lastErr || new Error("Gemini API \u914D\u989D\u5DF2\u7528\u5C3D (429 RESOURCE_EXHAUSTED)");
-        }
+        throw lastErr || new Error("Gemini API \u914D\u989D\u5DF2\u7528\u5C3D (429 RESOURCE_EXHAUSTED)");
       } else {
-        const generateOptions = {
-          model: primaryModel,
-          contents: params.prompt
-        };
-        const modelConfig = buildGeminiConfigForModel(primaryModel, params);
-        if (modelConfig) {
-          generateOptions.config = modelConfig;
-        }
-        result = await aiClient.models.generateContent(generateOptions);
+        return await withGeminiTimeout(runWithAutoThinkingFallback(primaryModel));
       }
-      const usageMeta = result?.usageMetadata;
-      let usage = void 0;
-      let isRealTokens = false;
-      if (usageMeta && typeof usageMeta === "object") {
-        isRealTokens = true;
-        usage = {
-          promptTokens: typeof usageMeta.promptTokenCount === "number" ? usageMeta.promptTokenCount : void 0,
-          completionTokens: typeof usageMeta.candidatesTokenCount === "number" ? usageMeta.candidatesTokenCount : void 0,
-          totalTokens: typeof usageMeta.totalTokenCount === "number" ? usageMeta.totalTokenCount : void 0
-        };
-      }
-      return {
-        text: result?.text || "",
-        usage,
-        isRealTokens,
-        modelUsed: usedModel
-      };
     } catch (geminiErr) {
       const errMsg = geminiErr.message || "";
       const durationMs = Date.now() - startTime;
@@ -74584,7 +76388,7 @@ async function callAiServiceDetailed(params) {
       err.endpoint = cleanBaseUrl || "https://generativelanguage.googleapis.com";
       err.durationMs = durationMs;
       err.upstreamRequestSent = true;
-      err.mayHaveBeenCharged = durationMs > 1e4 || errMsg.includes("fetch failed");
+      err.mayHaveBeenCharged = Boolean(geminiErr?.mayHaveBeenCharged) || geminiErr?.name === "AbortError" || durationMs > 8e3 || errMsg.includes("fetch failed");
       err.causeCode = causeCode;
       err.causeErrno = causeErrno;
       err.causeSyscall = causeSyscall;
@@ -74601,7 +76405,9 @@ function handleAiEndpointError(res, error, contextName) {
   const isQuota = error?.statusCode === 429 || error?.isQuotaExceeded || error?.message?.includes("429") || error?.message?.includes("RESOURCE_EXHAUSTED") || error?.message?.includes("Quota exceeded") || error?.message?.includes("\u914D\u989D\u7528\u5C3D") || error?.message?.includes("quota");
   const httpStatus = isQuota ? 429 : typeof error?.statusCode === "number" && error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 502;
   const statusMsg = isQuota ? "429 \u914D\u989D\u8D85\u9650/\u8BF7\u6C42\u9891\u7387\u8FC7\u9AD8" : error?.message || `${contextName} \u6267\u884C\u5F02\u5E38`;
-  const endpointType = error?.protocol === "openai_compatible" ? "chat_completions" : error?.protocol === "google_native" ? "generate_content" : void 0;
+  const endpointType = error?.protocol === "openai_compatible" ? "chat_completions" : error?.protocol === "anthropic" ? "messages" : error?.protocol === "google_native" ? "generate_content" : void 0;
+  const upstreamRequestSent = typeof error?.upstreamRequestSent === "boolean" ? error.upstreamRequestSent : true;
+  const mayHaveBeenCharged = Boolean(error?.mayHaveBeenCharged);
   if (isQuota) {
     console.info(`[${contextName}] AI Provider \u89E6\u53D1 429 \u914D\u989D\u4FDD\u62A4: ${statusMsg}`);
     return res.status(429).json({
@@ -74613,8 +76419,8 @@ function handleAiEndpointError(res, error, contextName) {
       errorType: error?.errorType || "rate_limit",
       protocol: error?.protocol,
       causeCode: error?.causeCode,
-      upstreamRequestSent: typeof error?.upstreamRequestSent === "boolean" ? error.upstreamRequestSent : true,
-      mayHaveBeenCharged: Boolean(error?.mayHaveBeenCharged),
+      upstreamRequestSent,
+      mayHaveBeenCharged,
       retryable: true,
       apiLog: buildApiLogObject({
         appName: contextName || "AI\u63A5\u53E3",
@@ -74634,8 +76440,8 @@ function handleAiEndpointError(res, error, contextName) {
         causeSyscall: error?.causeSyscall,
         headersReceived: error?.headersReceived,
         readBodyFailed: error?.readBodyFailed,
-        mayHaveBeenCharged: Boolean(error?.mayHaveBeenCharged),
-        upstreamRequestSent: typeof error?.upstreamRequestSent === "boolean" ? error.upstreamRequestSent : true
+        mayHaveBeenCharged,
+        upstreamRequestSent
       })
     });
   }
@@ -74648,8 +76454,8 @@ function handleAiEndpointError(res, error, contextName) {
     errorType: error?.errorType || (httpStatus === 401 ? "auth_error" : "upstream_error"),
     protocol: error?.protocol,
     causeCode: error?.causeCode,
-    upstreamRequestSent: typeof error?.upstreamRequestSent === "boolean" ? error.upstreamRequestSent : true,
-    mayHaveBeenCharged: Boolean(error?.mayHaveBeenCharged),
+    upstreamRequestSent,
+    mayHaveBeenCharged,
     retryable: true,
     apiLog: buildApiLogObject({
       appName: contextName || "AI\u63A5\u53E3",
@@ -74669,21 +76475,28 @@ function handleAiEndpointError(res, error, contextName) {
       causeSyscall: error?.causeSyscall,
       headersReceived: error?.headersReceived,
       readBodyFailed: error?.readBodyFailed,
-      mayHaveBeenCharged: Boolean(error?.mayHaveBeenCharged),
-      upstreamRequestSent: typeof error?.upstreamRequestSent === "boolean" ? error.upstreamRequestSent : true
+      mayHaveBeenCharged,
+      upstreamRequestSent
     })
   });
 }
 app.post("/api/provider/test-connection", async (req, res) => {
-  const { providerType, baseUrl, apiKey, serviceType = "text", customHeaders } = req.body;
+  const { providerType, apiProtocol, baseUrl, apiKey, serviceType = "text", customHeaders } = req.body || {};
   const startTime = Date.now();
   const cleanKey = apiKey && apiKey.trim() || "";
   const cleanBaseUrl = baseUrl ? baseUrl.trim().replace(/\/+$/, "") : "";
+  const safeCustomHeaders = sanitizeOutboundHeaders(customHeaders) || {};
+  const effectiveProtocol = resolveEffectiveProtocol({
+    apiProtocol,
+    provider: providerType,
+    baseUrl: cleanBaseUrl
+  });
   if (!cleanKey && providerType !== "ollama") {
     return res.status(400).json({
       success: false,
       latencyMs: 0,
       providerType: providerType || "custom",
+      apiProtocol: effectiveProtocol,
       checkedEndpoint: cleanBaseUrl || "\u672A\u586B\u5199",
       errorType: "auth_error",
       message: "\u8BF7\u5148\u8F93\u5165\u6709\u6548\u7684 API Key",
@@ -74691,17 +76504,114 @@ app.post("/api/provider/test-connection", async (req, res) => {
     });
   }
   const maskedKey = cleanKey.length > 8 ? `${cleanKey.slice(0, 3)}****${cleanKey.slice(-4)}` : cleanKey ? "****" : "(\u65E0\u5BC6\u94A5)";
-  if (providerType === "google_gemini") {
+  if (effectiveProtocol === "anthropic") {
+    let endpoint = cleanBaseUrl || "https://api.anthropic.com";
+    if (!endpoint.endsWith("/messages")) {
+      endpoint = endpoint.endsWith("/v1") ? `${endpoint}/messages` : `${endpoint}/v1/messages`;
+    }
+    try {
+      assertValidAiEndpointUrl(endpoint);
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": cleanKey,
+          "anthropic-version": "2023-06-01",
+          ...safeCustomHeaders
+        },
+        body: JSON.stringify({
+          model: "claude-3-5-sonnet-20241022",
+          max_tokens: 1,
+          messages: [{ role: "user", content: "hi" }]
+        }),
+        signal: AbortSignal.timeout(12e3)
+      });
+      const latencyMs = Date.now() - startTime;
+      const bodyText = await resp.text().catch(() => "");
+      let parsedMsg = bodyText;
+      try {
+        const j = JSON.parse(bodyText);
+        parsedMsg = j.error?.message || j.message || bodyText;
+      } catch {
+      }
+      if (resp.status === 401 || resp.status === 403) {
+        return res.status(resp.status).json({
+          success: false,
+          latencyMs,
+          statusCode: resp.status,
+          providerType: providerType || "anthropic",
+          apiProtocol: "anthropic",
+          checkedEndpoint: endpoint,
+          errorType: "auth_error",
+          maskedKey,
+          message: `Anthropic API Key \u9274\u6743\u5931\u8D25 (${resp.status})`,
+          error: parsedMsg
+        });
+      }
+      if (resp.status === 404) {
+        return res.status(404).json({
+          success: false,
+          latencyMs,
+          statusCode: 404,
+          providerType: providerType || "anthropic",
+          apiProtocol: "anthropic",
+          checkedEndpoint: endpoint,
+          errorType: "not_found",
+          maskedKey,
+          message: "Base URL \u8DEF\u5F84\u9519\u8BEF (404 Not Found)\uFF0C\u672A\u80FD\u627E\u5230 /v1/messages \u63A5\u53E3",
+          error: parsedMsg
+        });
+      }
+      if (resp.ok || resp.status === 400) {
+        return res.json({
+          success: true,
+          latencyMs,
+          statusCode: resp.status,
+          providerType: providerType || "anthropic",
+          apiProtocol: "anthropic",
+          checkedEndpoint: endpoint,
+          maskedKey,
+          message: `Anthropic \u534F\u8BAE\u7AEF\u70B9\u8FDE\u901A\u6210\u529F\uFF01(\u8017\u65F6 ${latencyMs}ms)`
+        });
+      }
+      return res.status(resp.status).json({
+        success: false,
+        latencyMs,
+        statusCode: resp.status,
+        providerType: providerType || "anthropic",
+        apiProtocol: "anthropic",
+        checkedEndpoint: endpoint,
+        errorType: resp.status === 429 ? "rate_limit" : "server_error",
+        maskedKey,
+        message: `Anthropic \u7AEF\u70B9\u54CD\u5E94\u5F02\u5E38 (${resp.status})`,
+        error: parsedMsg
+      });
+    } catch (err) {
+      return res.status(500).json({
+        success: false,
+        latencyMs: Date.now() - startTime,
+        providerType: providerType || "anthropic",
+        apiProtocol: "anthropic",
+        checkedEndpoint: endpoint,
+        errorType: err.name === "TimeoutError" ? "timeout" : "network_error",
+        maskedKey,
+        message: err.name === "TimeoutError" ? "\u7F51\u7EDC\u8FDE\u63A5\u8D85\u65F6 (12\u79D2)" : "\u7F51\u7EDC\u8FDE\u63A5\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5 Base URL",
+        error: err.message
+      });
+    }
+  }
+  if (effectiveProtocol === "google_native") {
     const isV1Path = cleanBaseUrl.includes("/v1") && !cleanBaseUrl.includes("v1beta");
     const testEndpoint = cleanBaseUrl ? isV1Path ? cleanBaseUrl.endsWith("/models") ? cleanBaseUrl : `${cleanBaseUrl}/models` : cleanBaseUrl.endsWith("/v1beta") ? `${cleanBaseUrl}/models?key=${cleanKey}` : `${cleanBaseUrl}/v1beta/models?key=${cleanKey}` : `https://generativelanguage.googleapis.com/v1beta/models?key=${cleanKey}`;
     try {
+      assertValidAiEndpointUrl(testEndpoint);
       const resp = await fetch(testEndpoint, {
         method: "GET",
         headers: {
           "User-Agent": "aistudio-build-provider-test",
           "x-goog-api-key": cleanKey,
           "Authorization": `Bearer ${cleanKey}`,
-          ...customHeaders
+          ...safeCustomHeaders
         },
         signal: AbortSignal.timeout(1e4)
       });
@@ -74716,7 +76626,7 @@ app.post("/api/provider/test-connection", async (req, res) => {
                 "Content-Type": "application/json",
                 "x-goog-api-key": cleanKey,
                 "Authorization": `Bearer ${cleanKey}`,
-                ...customHeaders
+                ...safeCustomHeaders
               },
               body: JSON.stringify({ contents: [{ parts: [{ text: "ping" }] }] }),
               signal: AbortSignal.timeout(1e4)
@@ -74727,7 +76637,8 @@ app.post("/api/provider/test-connection", async (req, res) => {
                 latencyMs: Date.now() - startTime,
                 statusCode: 200,
                 statusText: "OK",
-                providerType: "google_gemini",
+                providerType: providerType || "google_gemini",
+                apiProtocol: "google_native",
                 checkedEndpoint: probeEndpoint.replace(cleanKey, "***"),
                 maskedKey,
                 availableModelsCount: 1,
@@ -74750,7 +76661,8 @@ app.post("/api/provider/test-connection", async (req, res) => {
             latencyMs,
             statusCode: resp.status,
             statusText: resp.statusText,
-            providerType: "google_gemini",
+            providerType: providerType || "google_gemini",
+            apiProtocol: "google_native",
             checkedEndpoint: testEndpoint.replace(cleanKey, "***"),
             errorType: "auth_error",
             maskedKey,
@@ -74763,7 +76675,8 @@ app.post("/api/provider/test-connection", async (req, res) => {
           latencyMs,
           statusCode: resp.status,
           statusText: resp.statusText,
-          providerType: "google_gemini",
+          providerType: providerType || "google_gemini",
+          apiProtocol: "google_native",
           checkedEndpoint: testEndpoint.replace(cleanKey, "***"),
           errorType: "server_error",
           maskedKey,
@@ -74778,7 +76691,8 @@ app.post("/api/provider/test-connection", async (req, res) => {
         latencyMs,
         statusCode: 200,
         statusText: "OK",
-        providerType: "google_gemini",
+        providerType: providerType || "google_gemini",
+        apiProtocol: "google_native",
         checkedEndpoint: testEndpoint.replace(cleanKey, "***"),
         maskedKey,
         availableModelsCount: modelsCount,
@@ -74789,7 +76703,8 @@ app.post("/api/provider/test-connection", async (req, res) => {
       return res.status(500).json({
         success: false,
         latencyMs,
-        providerType: "google_gemini",
+        providerType: providerType || "google_gemini",
+        apiProtocol: "google_native",
         checkedEndpoint: testEndpoint.replace(cleanKey, "***"),
         errorType: err.name === "TimeoutError" ? "timeout" : "network_error",
         maskedKey,
@@ -74808,9 +76723,10 @@ app.post("/api/provider/test-connection", async (req, res) => {
     }
   }
   try {
+    assertValidAiEndpointUrl(modelsEndpoint);
     const headers = {
       "Content-Type": "application/json",
-      ...customHeaders
+      ...safeCustomHeaders
     };
     if (cleanKey) {
       headers["Authorization"] = `Bearer ${cleanKey}`;
@@ -74830,6 +76746,7 @@ app.post("/api/provider/test-connection", async (req, res) => {
         statusCode: 200,
         statusText: "OK",
         providerType: providerType || "openai_compatible",
+        apiProtocol: "openai_compatible",
         checkedEndpoint: modelsEndpoint,
         maskedKey,
         availableModelsCount: count,
@@ -74852,7 +76769,7 @@ app.post("/api/provider/test-connection", async (req, res) => {
         signal: AbortSignal.timeout(12e3)
       });
       const pingLatency = Date.now() - startTime;
-      const pingText = await pingResp.text();
+      await pingResp.text().catch(() => "");
       if (pingResp.ok || pingResp.status === 400 || pingResp.status !== 401 && pingResp.status !== 404) {
         return res.json({
           success: true,
@@ -74860,6 +76777,7 @@ app.post("/api/provider/test-connection", async (req, res) => {
           statusCode: pingResp.status,
           statusText: pingResp.statusText,
           providerType: providerType || "openai_compatible",
+          apiProtocol: "openai_compatible",
           checkedEndpoint: chatEndpoint,
           maskedKey,
           message: `\u8FDE\u63A5\u6210\u529F\uFF01\u5DF2\u9A8C\u8BC1 Chat Completions \u7AEF\u70B9\u8FDE\u901A (\u8017\u65F6 ${pingLatency}ms\uFF0C\u8BE5 Provider \u672A\u5F00\u542F /models \u5217\u8868)`
@@ -74871,6 +76789,7 @@ app.post("/api/provider/test-connection", async (req, res) => {
           latencyMs: pingLatency,
           statusCode: 401,
           providerType: providerType || "openai_compatible",
+          apiProtocol: "openai_compatible",
           checkedEndpoint: chatEndpoint,
           errorType: "auth_error",
           maskedKey,
@@ -74907,6 +76826,7 @@ app.post("/api/provider/test-connection", async (req, res) => {
       statusCode: resp.status,
       statusText: resp.statusText,
       providerType: providerType || "openai_compatible",
+      apiProtocol: "openai_compatible",
       checkedEndpoint: modelsEndpoint,
       errorType,
       maskedKey,
@@ -74919,6 +76839,7 @@ app.post("/api/provider/test-connection", async (req, res) => {
       success: false,
       latencyMs,
       providerType: providerType || "openai_compatible",
+      apiProtocol: "openai_compatible",
       checkedEndpoint: modelsEndpoint,
       errorType: err.name === "TimeoutError" ? "timeout" : "network_error",
       maskedKey,
@@ -75201,12 +77122,18 @@ app.post("/api/provider/fetch-models", async (req, res) => {
         const rawList = Array.isArray(data.data) ? data.data : Array.isArray(data.models) ? data.models : Array.isArray(data) ? data : [];
         if (rawList && rawList.length > 0) {
           const formatted = rawList.map((m2) => {
-            const id = typeof m2 === "string" ? m2 : m2.id || m2.name;
+            const id = String(typeof m2 === "string" ? m2 : m2.id || m2.name || "");
+            const cap = classifyModelCapabilities(id, typeof m2 === "object" ? m2 : void 0);
+            const legacyType = cap.primaryCategory === "image_generation" ? "image" : cap.primaryCategory === "speech_generation" || cap.primaryCategory === "speech_recognition" ? "voice" : "text";
             return {
-              id: String(id),
-              name: typeof m2 === "object" && m2.name ? m2.name : String(id),
-              type: "text",
-              owned_by: "Proxy-Direct"
+              id,
+              name: typeof m2 === "object" && m2.name ? m2.name : id,
+              type: legacyType,
+              capabilityCategory: cap.primaryCategory,
+              supportedCapabilities: cap.supportedCategories,
+              capabilityHint: cap.capabilityHint,
+              confidence: cap.confidence,
+              owned_by: typeof m2 === "object" ? m2.owned_by || "Proxy-Direct" : "Proxy-Direct"
             };
           });
           attemptsTrace.push({
@@ -75283,7 +77210,7 @@ app.post("/api/provider/fetch-models", async (req, res) => {
   });
 });
 app.post("/api/provider/test-model", async (req, res) => {
-  const { providerType, baseUrl, apiKey, model, apiProtocol, serviceType = "text", testPrompt, customHeaders } = req.body;
+  const { providerType, baseUrl, apiKey, model, apiProtocol, testPrompt, customHeaders, thinkingConfig, timeoutMs } = req.body || {};
   const startTime = Date.now();
   const prompt = testPrompt || "\u8BF7\u4EC5\u56DE\u590D\u4E00\u53E5\u8BDD\uFF1A\u6A21\u578B\u94FE\u8DEF\u6D4B\u8BD5\u6B63\u5E38\uFF0C\u5DF2\u51C6\u5907\u5C31\u7EEA\uFF01";
   const resolvedCfg = resolveTextGenerationConfig({
@@ -75293,7 +77220,8 @@ app.post("/api/provider/test-model", async (req, res) => {
     providerType,
     apiProtocol,
     customHeaders,
-    timeoutMs: 25e3
+    thinkingConfig,
+    timeoutMs: timeoutMs || 6e4
   });
   try {
     const detailed = await callAiServiceDetailed({
@@ -75305,7 +77233,8 @@ app.post("/api/provider/test-model", async (req, res) => {
       apiProtocol: resolvedCfg.apiProtocol,
       temperature: 0.3,
       timeoutMs: resolvedCfg.timeoutMs,
-      customHeaders: resolvedCfg.customHeaders
+      customHeaders: resolvedCfg.customHeaders,
+      thinkingConfig: resolvedCfg.thinkingConfig
     });
     const reply = detailed.text;
     const latencyMs = Date.now() - startTime;
@@ -75316,8 +77245,9 @@ app.post("/api/provider/test-model", async (req, res) => {
         model: detailed.modelUsed || resolvedCfg.model,
         apiProtocol: resolvedCfg.apiProtocol,
         reply: reply.trim(),
-        promptTokens: detailed.usage?.promptTokens ?? Math.round(prompt.length / 2),
-        completionTokens: detailed.usage?.completionTokens ?? Math.round(reply.length / 2)
+        promptTokens: detailed.usage?.promptTokens ?? null,
+        completionTokens: detailed.usage?.completionTokens ?? null,
+        isRealTokens: Boolean(detailed.isRealTokens)
       });
     }
     return res.status(502).json({
@@ -75341,42 +77271,178 @@ app.post("/api/provider/test-model", async (req, res) => {
     });
   }
 });
-app.post("/api/test-api", async (req, res) => {
-  const { apiKey, baseUrl, model } = req.body;
+app.post("/api/provider/test-thinking", async (req, res) => {
+  const {
+    providerType,
+    baseUrl,
+    apiKey,
+    model,
+    apiProtocol,
+    customHeaders,
+    thinkingConfig,
+    timeoutMs
+  } = req.body || {};
   const startTime = Date.now();
-  const cleanKey = apiKey && apiKey.trim() || process.env.GEMINI_API_KEY || "";
-  const cleanBaseUrl = baseUrl ? baseUrl.trim().replace(/\/+$/, "") : "";
-  const targetModel = model || "gemini-4-hydrogen";
-  if (!cleanKey) {
-    return res.status(400).json({
+  const resolvedCfg = resolveTextGenerationConfig({
+    apiKey,
+    baseUrl,
+    model,
+    providerType,
+    apiProtocol,
+    customHeaders,
+    thinkingConfig,
+    timeoutMs: timeoutMs || 6e4
+  });
+  if (resolvedCfg.thinkingConfig?.mode === "custom") {
+    const check = parseCustomThinkingParamsJson(resolvedCfg.thinkingConfig.customParamsJson);
+    if (!check.ok) {
+      return res.status(400).json({
+        success: false,
+        connectionOk: false,
+        answerOk: false,
+        reasoningAvailable: false,
+        reasoningSource: "none",
+        detectedFields: [],
+        streamingSupported: false,
+        nonStreamingSupported: false,
+        reasoningCharCount: 0,
+        answerCharCount: 0,
+        latencyMs: Date.now() - startTime,
+        model: resolvedCfg.model,
+        apiProtocol: resolvedCfg.apiProtocol,
+        error: check.error || "\u81EA\u5B9A\u4E49\u601D\u8003\u53C2\u6570 JSON \u683C\u5F0F\u65E0\u6548"
+      });
+    }
+  }
+  const probePrompt = "\u8BF7\u76F4\u63A5\u8BA1\u7B97\u5E76\u7B80\u6D01\u56DE\u7B54\uFF1A17 \xD7 23 \u7B49\u4E8E\u591A\u5C11\uFF1F";
+  const probeTimeout = Math.min(resolvedCfg.timeoutMs, 9e4);
+  let nonStreamRes = null;
+  let streamRes = null;
+  let nonStreamErr;
+  let streamErr;
+  try {
+    nonStreamRes = await callAiServiceDetailed({
+      prompt: probePrompt,
+      model: resolvedCfg.model,
+      apiKey: resolvedCfg.apiKey,
+      baseUrl: resolvedCfg.baseUrl,
+      providerType: resolvedCfg.providerType,
+      apiProtocol: resolvedCfg.apiProtocol,
+      customHeaders: resolvedCfg.customHeaders,
+      thinkingConfig: resolvedCfg.thinkingConfig,
+      stream: false,
+      allowStreamFallback: false,
+      includeSanitizedStructure: true,
+      timeoutMs: probeTimeout
+    });
+  } catch (err) {
+    nonStreamErr = err?.message || "\u975E\u6D41\u5F0F\u8BF7\u6C42\u5931\u8D25";
+  }
+  const authOrConfigBlocked = nonStreamErr && (nonStreamErr.includes("CONFIG_MISSING") || nonStreamErr.includes("401") || nonStreamErr.includes("\u65E0\u6548") || nonStreamErr.includes("\u672A\u914D\u7F6E"));
+  if (!authOrConfigBlocked) {
+    try {
+      streamRes = await callAiServiceDetailed({
+        prompt: probePrompt,
+        model: resolvedCfg.model,
+        apiKey: resolvedCfg.apiKey,
+        baseUrl: resolvedCfg.baseUrl,
+        providerType: resolvedCfg.providerType,
+        apiProtocol: resolvedCfg.apiProtocol,
+        customHeaders: resolvedCfg.customHeaders,
+        thinkingConfig: resolvedCfg.thinkingConfig,
+        stream: true,
+        allowStreamFallback: false,
+        includeSanitizedStructure: true,
+        timeoutMs: probeTimeout
+      });
+    } catch (err) {
+      streamErr = err?.message || "\u6D41\u5F0F\u8BF7\u6C42\u5931\u8D25";
+    }
+  }
+  const latencyMs = Date.now() - startTime;
+  const nonStreamingSupported = Boolean(nonStreamRes && (nonStreamRes.text.trim() || nonStreamRes.reasoningAvailable));
+  const streamingSupported = Boolean(streamRes && streamRes.streamingUsed && (streamRes.text.trim() || streamRes.reasoningAvailable));
+  if (!nonStreamRes && !streamRes) {
+    return res.status(502).json({
       success: false,
-      latency: 0,
-      errorType: "missing_key",
-      error: "\u672A\u68C0\u6D4B\u5230 API Key\u3002\u8BF7\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u6709\u6548\u5BC6\u94A5\u3002"
+      connectionOk: false,
+      answerOk: false,
+      reasoningAvailable: false,
+      reasoningSource: "none",
+      detectedFields: [],
+      streamingSupported: false,
+      nonStreamingSupported: false,
+      reasoningCharCount: 0,
+      answerCharCount: 0,
+      latencyMs,
+      model: resolvedCfg.model,
+      apiProtocol: resolvedCfg.apiProtocol,
+      error: nonStreamErr || streamErr || "\u8FDE\u63A5\u6D4B\u8BD5\u5931\u8D25"
     });
   }
+  const preferred = resolvedCfg.thinkingConfig?.useStreaming && streamRes ? streamRes : streamRes?.reasoningAvailable && !nonStreamRes?.reasoningAvailable ? streamRes : nonStreamRes || streamRes;
+  const combinedFields = Array.from(
+    /* @__PURE__ */ new Set([
+      ...nonStreamRes?.detectedFields || [],
+      ...streamRes?.detectedFields || []
+    ])
+  );
+  const answerText = (preferred.text || nonStreamRes?.text || streamRes?.text || "").trim();
+  const reasoningText = (preferred.thinkingProcess || streamRes?.thinkingProcess || nonStreamRes?.thinkingProcess || "").trim();
+  const reasoningAvailable = reasoningText.length > 0;
+  const likelyUpstreamStripped = !reasoningAvailable && answerText.length > 0;
+  return res.json({
+    success: true,
+    connectionOk: true,
+    answerOk: answerText.length > 0,
+    reasoningAvailable,
+    reasoningSource: preferred.reasoningSource || "none",
+    detectedFields: combinedFields,
+    streamingSupported,
+    nonStreamingSupported,
+    streamingReasoningAvailable: Boolean(streamRes?.reasoningAvailable),
+    nonStreamingReasoningAvailable: Boolean(nonStreamRes?.reasoningAvailable),
+    reasoningCharCount: reasoningText.length,
+    answerCharCount: answerText.length,
+    reasoningPreview: reasoningAvailable ? reasoningText.slice(0, 400) : "",
+    answerPreview: answerText.slice(0, 200),
+    latencyMs,
+    model: preferred.modelUsed || resolvedCfg.model,
+    apiProtocol: resolvedCfg.apiProtocol,
+    hasThoughtSignatureOnly: Boolean(preferred.hasThoughtSignatureOnly),
+    likelyUpstreamStripped,
+    noticeMessage: likelyUpstreamStripped ? "\u5F53\u524D\u63A5\u53E3\u53EA\u8FD4\u56DE\u6700\u7EC8\u7B54\u6848\uFF0C\u5C0F\u624B\u673A\u65E0\u6CD5\u6062\u590D\u88AB\u4E0A\u6E38\u5220\u9664\u7684\u601D\u8003\u5185\u5BB9\u3002\u8BF7\u66F4\u6362\u652F\u6301reasoning\u900F\u4F20\u7684\u6A21\u578B\u6216API\u7AD9\uFF0C\u6216\u67E5\u8BE2\u7AD9\u70B9\u6240\u9700\u7684\u601D\u8003\u53C2\u6570\u3002" : void 0,
+    sanitizedResponseStructure: preferred.rawStructureSanitized || nonStreamRes?.rawStructureSanitized || streamRes?.rawStructureSanitized
+  });
+});
+app.post("/api/test-api", async (req, res) => {
+  const { apiConfig, apiKey, baseUrl, model, providerType, apiProtocol, customHeaders, timeoutMs } = req.body || {};
+  const startTime = Date.now();
+  const resolvedCfg = resolveTextGenerationConfig(
+    apiConfig || { apiKey, baseUrl, model, providerType, apiProtocol, customHeaders, timeoutMs }
+  );
   try {
-    const reply = await callAiService({
+    const detailed = await callAiServiceDetailed({
       prompt: "\u8BF7\u4EC5\u56DE\u590D\u4E00\u53E5\u8BDD\uFF1A\u606D\u559C\uFF01API \u4E0E\u6A21\u578B\u53CD\u5411\u4EE3\u7406\u7F51\u7EDC\u5DF2\u8FDE\u901A\uFF0C\u94FE\u8DEF\u4E0E\u6743\u9650\u6B63\u5E38\u3002",
-      apiKey: cleanKey,
-      baseUrl: cleanBaseUrl,
-      model: targetModel
+      apiKey: resolvedCfg.apiKey,
+      baseUrl: resolvedCfg.baseUrl,
+      model: resolvedCfg.model,
+      providerType: resolvedCfg.providerType,
+      apiProtocol: resolvedCfg.apiProtocol,
+      customHeaders: resolvedCfg.customHeaders,
+      timeoutMs: resolvedCfg.timeoutMs
     });
     const latency = Date.now() - startTime;
     return res.json({
       success: true,
       latency,
-      model: targetModel,
-      baseUrl: cleanBaseUrl || "\u5B98\u65B9\u9ED8\u8BA4\u7AEF\u70B9",
-      message: reply.trim()
+      model: detailed.modelUsed || resolvedCfg.model,
+      apiProtocol: resolvedCfg.apiProtocol,
+      baseUrl: resolvedCfg.baseUrl || "\u5B98\u65B9\u9ED8\u8BA4\u7AEF\u70B9",
+      message: detailed.text.trim()
     });
   } catch (error) {
-    const latency = Date.now() - startTime;
-    return res.status(500).json({
-      success: false,
-      latency,
-      error: error.message || "API \u8FDE\u63A5\u6D4B\u8BD5\u5931\u8D25"
-    });
+    return handleAiEndpointError(res, error, "API\u8FDE\u63A5\u6D4B\u8BD5");
   }
 });
 app.get("/api/weather/reverse-geocode", async (req, res) => {
@@ -76360,7 +78426,8 @@ app.post("/api/gemini/weather-proactive-care", async (req, res) => {
     apiConfig
   } = req.body;
   const startTime = Date.now();
-  const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
+  const weatherCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
+  const selectedModel = weatherCfg.model;
   try {
     const prompt = `\u4F60\u6B63\u5728\u626E\u6F14\u5FAE\u4FE1\u597D\u53CB\u3010${character.name}\u3011(\u5FAE\u4FE1\u53F7: ${character.wxid})\u3002
 \u4EBA\u8BBE\u80CC\u666F\u4E0E\u8BF4\u8BDD\u53E3\u543B\uFF1A
@@ -76385,59 +78452,45 @@ ${memosSummary}
 \u3010\u6838\u5FC3\u751F\u6210\u8981\u6C42\u3011\uFF1A
 1. \u5FC5\u987B\u5B8C\u5168\u7B26\u5408\u3010${character.name}\u3011\u72EC\u7279\u7684\u4EBA\u8BBE\u6027\u683C\uFF08\u5982\u5B66\u9738\u987E\u8A00\u7684\u51B7\u9759\u5185\u655B\u4F46\u7EC6\u8282\u5165\u5FAE\u3001\u603B\u88C1\u9646\u6C89\u7684\u6C89\u7A33\u9738\u9053\u4E0E\u7EC6\u81F4\u5475\u62A4\u3001\u5C0F\u8475\u7684\u6D3B\u6CFC\u5143\u6C14\u4E0E\u8D34\u5FC3\u95FA\u871C\u611F\uFF09\uFF0C\u7528\u5FAE\u4FE1\u771F\u5B9E\u804A\u5929\u7684\u53E3\u543B\u4E3B\u52A8\u53D1\u6765\u5173\u6000\u3002
 2. \u7EDD\u5BF9\u4E0D\u80FD\u50CF\u673A\u68B0\u673A\u5668\u4EBA\u64AD\u62A5\u5929\u6C14\u9884\u62A5\u6570\u636E\uFF01\u8981\u50CF\u771F\u5B9E\u751F\u6D3B\u4E2D\u7684\u5FAE\u4FE1\u597D\u53CB\u4E00\u6837\u81EA\u7136\u3001\u4F53\u8D34\u3001\u6709\u6E29\u5EA6\u5730\u5173\u5FC3\u7528\u6237\uFF08\u4F8B\u5982\uFF1A\u201C\u5C71\u96E8\uFF0C\u4E0B\u5348\u53EF\u80FD\u8981\u4E0B\u96E8\uFF0C\u51FA\u95E8\u8BB0\u5F97\u5E26\u4F1E\u54E6\u3002\u201D\u6216\u201C\u770B\u4F60\u5907\u5FD8\u5F55\u91CC\u5199\u7740\u4E0B\u5348\u8981\u53BB\u8DD1\u6B65\uFF0C\u508D\u665A\u6709\u5927\u96E8\uFF0C\u8BB0\u5F97\u6539\u5728\u5BA4\u5185\u54E6\u201D\uFF09\u3002
-3. \u8F93\u51FA\u683C\u5F0F\u8981\u6C42\uFF1A
-\u5728\u56DE\u7B54\u6700\u5F00\u5934\u7528 <think>...</think> \u6807\u7B7E\u5199\u660E\u4F60\u7684\u601D\u8003\u94FE\uFF0C\u5206\u6790\u5F53\u524D\u5929\u6C14\u4E8B\u4EF6\u3001\u7ED3\u5408\u7528\u6237\u65E5\u7A0B\uFF08\u82E5\u6709\uFF09\u4E0E\u89D2\u8272\u4EBA\u8BBE\u7684\u5207\u5165\u70B9\uFF1B
-\u5728 </think> \u6807\u7B7E\u4E4B\u540E\u76F4\u63A5\u8F93\u51FA\u4F60\u8981\u53D1\u9001\u7ED9\u7528\u6237\u7684\u5FAE\u4FE1\u6D88\u606F\u6587\u672C\uFF081~3\u53E5\u8BDD\uFF0C\u7B26\u5408\u5FAE\u4FE1\u65E5\u5E38\u6253\u5B57\u4E60\u60EF\uFF09\u3002
+3. \u76F4\u63A5\u8F93\u51FA\u4F60\u8981\u53D1\u9001\u7ED9\u7528\u6237\u7684\u5FAE\u4FE1\u6D88\u606F\u6587\u672C\uFF081~3\u53E5\u8BDD\uFF0C\u7B26\u5408\u5FAE\u4FE1\u65E5\u5E38\u6253\u5B57\u4E60\u60EF\uFF09\uFF0C\u4E0D\u8981\u9644\u52A0\u989D\u5916\u89E3\u91CA\u6216\u6807\u7B7E\u3002
 `;
-    let responseText = "";
-    let thinkingProcess = `\u5206\u6790\u5929\u6C14\u4E8B\u4EF6 [${weatherEvent.title}]\uFF0C\u7ED3\u5408 ${character.name} \u7684\u4EBA\u8BBE\u53E3\u543B\u751F\u6210\u5FAE\u4FE1\u5173\u6000\u3002`;
-    let replyContent = "";
-    let detailedRes = null;
-    try {
-      detailedRes = await callAiServiceDetailed({
-        prompt,
-        model: selectedModel,
-        apiKey: apiConfig?.textApiKey,
-        baseUrl: apiConfig?.textBaseUrl
-      });
-      responseText = detailedRes.text;
-    } catch (e2) {
-      console.warn("Weather care AI call failed, using fallback:", e2.message);
-    }
-    if (!responseText) {
-      const isRain = weatherEvent.type.includes("rain") || weatherEvent.type === "severe_weather";
-      const isHeat = weatherEvent.type === "high_temp";
-      const isCold = weatherEvent.type === "low_temp" || weatherEvent.type === "temp_drop";
-      if (isRain) {
-        responseText = `<think>\u611F\u77E5\u5230\u5373\u5C06\u964D\u96E8\uFF08\u964D\u96E8\u6982\u7387\u8F83\u9AD8\uFF09\uFF0C\u6839\u636E${character.name}\u4EBA\u8BBE\u63D0\u9192\u5E26\u4F1E\u4E0E\u907F\u96E8\u3002</think>${userProfile?.name || "\u5C0F\u6E05"}\uFF0C\u770B\u5929\u6C14\u7B49\u4E0B\u53EF\u80FD\u8981\u4E0B\u96E8\u5462\uFF0C\u51FA\u95E8\u8BB0\u5F97\u5E26\u628A\u4F1E\u54E6\uFF0C\u522B\u6DCB\u6E7F\u5566\uFF01\u{1F327}\uFE0F`;
-      } else if (isHeat) {
-        responseText = `<think>\u611F\u77E5\u5230\u9AD8\u6E29\u9884\u8B66\uFF0C\u63D0\u9192\u9632\u6691\u964D\u6E29\u4E0E\u8865\u5145\u6C34\u5206\u3002</think>\u4ECA\u5929\u5916\u9762\u6C14\u6E29\u597D\u9AD8\u5440\uFF0C\u5C3D\u91CF\u5C11\u5728\u592A\u9633\u5E95\u4E0B\u6652\u7740\uFF0C\u591A\u559D\u70B9\u6C34\u6CE8\u610F\u9632\u6691\u54E6\uFF01\u2600\uFE0F`;
-      } else if (isCold) {
-        responseText = `<think>\u611F\u77E5\u5230\u6C14\u6E29\u9AA4\u964D\uFF0C\u63D0\u9192\u589E\u6DFB\u8863\u7269\u4FDD\u6696\u3002</think>\u4ECA\u5929\u964D\u6E29\u660E\u663E\uFF0C\u5916\u9762\u98CE\u5927\u633A\u51B7\u7684\uFF0C\u51FA\u95E8\u591A\u7A7F\u4EF6\u5916\u5957\uFF0C\u5343\u4E07\u522B\u7740\u51C9\u4E86\u54E6\uFF01\u{1F9E3}`;
-      } else {
-        responseText = `<think>\u611F\u77E5\u5230\u7A81\u53D1\u5929\u6C14\u53D8\u5316\uFF0C\u751F\u6210\u6696\u5FC3\u95EE\u5019\u3002</think>\u6CE8\u610F\u770B\u5929\u6C14\u53D8\u5316\u54E6\uFF0C\u5916\u51FA\u7167\u987E\u597D\u81EA\u5DF1\uFF01\u2728`;
-      }
-    }
-    const thinkMatch = responseText.match(/<think>([\s\S]*?)<\/think>/i);
-    if (thinkMatch) {
-      thinkingProcess = thinkMatch[1].trim();
-      replyContent = responseText.replace(/<think>[\s\S]*?<\/think>/i, "").trim();
-    } else {
-      replyContent = responseText.trim();
-    }
+    const detailedRes = await callAiServiceDetailed({
+      prompt,
+      model: weatherCfg.model,
+      apiKey: weatherCfg.apiKey,
+      baseUrl: weatherCfg.baseUrl,
+      providerType: weatherCfg.providerType,
+      apiProtocol: weatherCfg.apiProtocol,
+      customHeaders: weatherCfg.customHeaders,
+      thinkingConfig: weatherCfg.thinkingConfig,
+      stream: Boolean(weatherCfg.thinkingConfig?.useStreaming),
+      timeoutMs: weatherCfg.timeoutMs
+    });
+    const tagCleanup = extractThinkingAndContent(detailedRes.text);
+    const replyContent = sanitizeReplyText(tagCleanup.cleanText || detailedRes.text);
+    const thinkingProcess = (detailedRes.thinkingProcess || tagCleanup.thinkingProcess || "").trim();
+    const reasoningAvailable = thinkingProcess.length > 0;
+    const reasoningSource = reasoningAvailable ? detailedRes.reasoningSource !== "none" ? detailedRes.reasoningSource : "think_tag" : "none";
     const duration = Date.now() - startTime;
     res.json({
       success: true,
       text: replyContent,
       thinkingProcess,
+      reasoningAvailable,
+      reasoningSource,
       apiLog: buildApiLogObject({
         appName: "\u5929\u6C14-AI\u4E3B\u52A8\u5173\u6000",
+        provider: weatherCfg.providerType,
         modelName: detailedRes?.modelUsed || selectedModel,
         interfaceType: "ProactiveWeatherCare",
-        category: "text",
+        category: "text_generation",
         durationMs: duration,
         usage: detailedRes?.usage,
         isRealTokens: detailedRes?.isRealTokens,
+        protocol: weatherCfg.apiProtocol,
+        reasoningAvailable,
+        reasoningSource,
+        reasoningCharCount: thinkingProcess.length,
         purpose: `AI [${character.name}] \u9488\u5BF9 [${weatherEvent.title}] \u53D1\u9001\u5FAE\u4FE1\u5929\u6C14\u5173\u6000 (\u8017\u65F6 ${duration}ms)`
       })
     });
@@ -76933,6 +78986,77 @@ function formatFullDateTime(timestamp) {
   const ss = String(d.getSeconds()).padStart(2, "0");
   return `${YYYY}-${MM}-${DD} ${hh}:${mm}:${ss}`;
 }
+function parseUnifiedChatResponse(rawText) {
+  const source = String(rawText || "").trim();
+  if (!source) {
+    return { parsedObj: null, messages: [], usedPlainTextFallback: true };
+  }
+  const tryJson = (candidate) => {
+    try {
+      const obj = JSON.parse(candidate);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        return obj;
+      }
+    } catch {
+    }
+    return null;
+  };
+  const strippedFence = source.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
+  let parsedObj = tryJson(strippedFence);
+  if (!parsedObj) {
+    const firstBrace = source.indexOf("{");
+    const lastBrace = source.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      parsedObj = tryJson(source.slice(firstBrace, lastBrace + 1));
+    }
+  }
+  if (parsedObj) {
+    let msgs = [];
+    if (Array.isArray(parsedObj.reply?.messages)) {
+      msgs = parsedObj.reply.messages.filter((m2) => typeof m2 === "string" && m2.trim().length > 0);
+    } else if (Array.isArray(parsedObj.messages)) {
+      msgs = parsedObj.messages.filter((m2) => typeof m2 === "string" && m2.trim().length > 0);
+    } else if (typeof parsedObj.reply === "string" && parsedObj.reply.trim()) {
+      msgs = [parsedObj.reply.trim()];
+    } else if (typeof parsedObj.reply?.text === "string" && parsedObj.reply.text.trim()) {
+      msgs = [parsedObj.reply.text.trim()];
+    } else if (typeof parsedObj.text === "string" && parsedObj.text.trim()) {
+      msgs = [parsedObj.text.trim()];
+    }
+    return { parsedObj, messages: msgs, usedPlainTextFallback: false };
+  }
+  if (strippedFence.startsWith("{") && (strippedFence.includes('"messages"') || strippedFence.includes('"reply"'))) {
+    const arrMatch = strippedFence.match(/"messages"\s*:\s*\[([\s\S]*?)\]/);
+    if (arrMatch) {
+      const salvagedMsgs = [];
+      const strRe = /"((?:\\.|[^"\\])*)"/g;
+      let m2;
+      while ((m2 = strRe.exec(arrMatch[1])) !== null) {
+        try {
+          const decoded = JSON.parse(`"${m2[1]}"`);
+          if (typeof decoded === "string" && decoded.trim()) {
+            salvagedMsgs.push(decoded.trim());
+          }
+        } catch {
+          if (m2[1].trim()) salvagedMsgs.push(m2[1].trim());
+        }
+      }
+      if (salvagedMsgs.length > 0) {
+        return { parsedObj: null, messages: salvagedMsgs, usedPlainTextFallback: false };
+      }
+    }
+    const strReplyMatch = strippedFence.match(/"(?:reply|text)"\s*:\s*"((?:\\.|[^"\\])*)"/);
+    if (strReplyMatch && strReplyMatch[1].trim()) {
+      try {
+        const decoded = JSON.parse(`"${strReplyMatch[1]}"`);
+        return { parsedObj: null, messages: [decoded], usedPlainTextFallback: false };
+      } catch {
+        return { parsedObj: null, messages: [strReplyMatch[1]], usedPlainTextFallback: false };
+      }
+    }
+  }
+  return { parsedObj: null, messages: [source], usedPlainTextFallback: true };
+}
 app.post("/api/gemini/chat", async (req, res) => {
   const {
     character,
@@ -76955,8 +79079,15 @@ app.post("/api/gemini/chat", async (req, res) => {
     weatherInfo,
     devicesSummary,
     permissions,
-    apiConfig
+    apiConfig,
+    structuredUnifiedReply,
+    includeMemoryExtraction,
+    includeLifeStateExtraction,
+    activeLifeEvents
   } = req.body;
+  const isUnifiedMode = structuredUnifiedReply === true;
+  const allowMemoryInReply = includeMemoryExtraction !== false;
+  const allowLifeStateInReply = includeLifeStateExtraction !== false;
   const startTime = Date.now();
   const requestId = typeof req.body?.requestId === "string" && req.body.requestId.trim() ? req.body.requestId.trim() : `chat_${startTime}_${Math.random().toString(36).slice(2, 7)}`;
   const textGenConfig = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
@@ -76971,8 +79102,16 @@ ${character.personality ? `\u6027\u683C\u7279\u5F81\u4E0E\u53E3\u543B\u4E60\u60E
 ` : ""}
 ${character.modelConfig?.systemPromptPrefix ? `\u3010\u524D\u7F6E\u6838\u5FC3\u539F\u5219\u3011\uFF1A${character.modelConfig.systemPromptPrefix}
 ` : ""}
-\u957F\u671F\u8BB0\u5FC6\u5E93\uFF1A
-${character.memories && character.memories.length > 0 ? character.memories.map((m2) => `- ${m2}`).join("\n") : "(\u6682\u65E0\u8BB0\u5FC6)"}
+${(() => {
+      const tiered = selectTieredMemoriesForPrompt({
+        memories: Array.isArray(character?.memories) ? character.memories : [],
+        memoryMetadata: character?.memoryMetadata,
+        userMessage: typeof userMessage === "string" ? userMessage : "",
+        recentMessages: Array.isArray(conversationHistory) ? conversationHistory.slice(-4) : []
+      });
+      return `\u957F\u671F\u8BB0\u5FC6\u5E93\uFF1A
+${isUnifiedMode ? tiered.formattedIndexedBlock : tiered.formattedBlock}`;
+    })()}
 ${recalledMemoriesSummary ? `
 ${recalledMemoriesSummary}
 ` : ""}
@@ -77052,10 +79191,11 @@ ${worldBookContext.trim()}
 ${isProactiveCare ? "4. \u3010\u672C\u6B21\u4E3A\u4E3B\u52A8\u7ECF\u671F\u95EE\u5019\u89E6\u53D1\u3011\uFF1A\u8BF7\u4E3B\u52A8\u5411\u7528\u6237\u53D1\u6765\u4E00\u6761\u7B26\u5408\u4F60\u4EBA\u8BBE\u53E3\u543B\u7684\u8D34\u5FC3\u7ECF\u671F\u95EE\u5019\u4E0E\u6E29\u6696\u7559\u8A00\u3002" : ""}
 `;
     }
-    if (permissions?.appAccess?.memosData && memosSummary) {
+    if (permissions?.appAccess?.memosData && typeof memosSummary === "string" && memosSummary.trim()) {
+      const compactMemos = memosSummary.trim().slice(0, 800);
       contextPrompt += `
-[\u5DF2\u83B7\u6388\u6743] \u8BFB\u53D6\u5230\u7684\u7528\u6237\u8FD1\u671F\u5907\u5FD8\u5F55\u6458\u8981\uFF1A
-${memosSummary}
+[\u5DF2\u83B7\u6388\u6743] \u7528\u6237\u8FD1\u671F\u5907\u5FD8\u5F55\u6458\u8981\uFF1A
+${compactMemos}
 `;
     }
     if (permissions?.realDevice?.batterySense && realDeviceContext?.batteryLevel !== void 0) {
@@ -77096,7 +79236,26 @@ ${devicesSummary}
    - \u82E5\u7528\u6237\u660E\u786E\u8981\u6C42\u64CD\u4F5C\u8BBE\u5907\u4F46 [\u63A7\u5236\u8BBE\u5907] \u6743\u9650\u88AB\u5173\u95ED\uFF0C\u8BF7\u5411\u7528\u6237\u793C\u8C8C\u8BF4\u660E\u6743\u9650\u672A\u6388\u6743\u3002
 `;
     }
-    if (req.body.lifeStateContext) {
+    if (isUnifiedMode && Array.isArray(activeLifeEvents)) {
+      if (activeLifeEvents.length > 0) {
+        const eventLines = activeLifeEvents.slice(0, 6).map((evt) => {
+          const idPart = evt.id ? `id="${evt.id}"` : "";
+          const typePart = evt.type || "custom";
+          const statusPart = evt.status || "ongoing";
+          const progressPart = evt.latestProgress ? ` | \u6700\u65B0\u8FDB\u5C55: ${evt.latestProgress}` : "";
+          return `\u2022 [${idPart}, ${typePart}, ${statusPart}] ${evt.title}: ${evt.summary || ""}${progressPart}`;
+        });
+        contextPrompt += `
+\u3010\u{1F4CC} \u89D2\u8272\u5F53\u524D\u6D3B\u8DC3\u751F\u6D3B\u72B6\u6001\u4E0E\u5F85\u7EED\u4E8B\u4EF6\u3011:
+${eventLines.join("\n")}
+\u8BF7\u4FDD\u6301\u8FDE\u7EED\u6027\uFF0C\u4E0D\u8981\u7F16\u9020\u51B2\u7A81\u8FD1\u51B5\u3002
+`;
+      } else if (allowLifeStateInReply) {
+        contextPrompt += `
+\u3010\u{1F4CC} \u89D2\u8272\u5F53\u524D\u6D3B\u8DC3\u751F\u6D3B\u72B6\u6001\u4E0E\u5F85\u7EED\u4E8B\u4EF6\u3011: \u6682\u65E0\u8FDB\u884C\u4E2D\u4E8B\u4EF6\u3002
+`;
+      }
+    } else if (req.body.lifeStateContext) {
       contextPrompt += `
 ${req.body.lifeStateContext}
 `;
@@ -77106,7 +79265,43 @@ ${req.body.lifeStateContext}
 ${crossChannelTransitionContext.trim()}
 `;
     }
-    contextPrompt += `
+    if (isUnifiedMode) {
+      contextPrompt += `
+\u3010\u{1F3A8} \u771F\u5B9E\u56FE\u50CF\u751F\u6210\u5DE5\u5177\u8C03\u7528\u80FD\u529B (generate_image)\u3011:
+\u4EC5\u5F53\u7528\u6237**\u660E\u786E\u8981\u6C42\u4F60\u753B\u56FE\u3001\u751F\u6210\u56FE\u7247\u3001\u5236\u4F5C\u56FE\u7247\u3001\u505A\u5934\u50CF\u3001\u753B\u573A\u666F\u3001\u62CD\u4E00\u5F20\u53D1\u8FC7\u6765\u3001\u753B\u4E00\u53EA/\u753B\u4E00\u5E45\u2026\u2026**\u65F6\uFF0C\u624D\u5728 JSON \u7684 "actions" \u6570\u7EC4\u4E2D\u8FD4\u56DE\uFF1A
+{ "type": "generate_image", "prompt": "\u8BE6\u7EC6\u82F1\u6587/\u4E2D\u6587\u89C6\u89C9\u63D0\u793A\u8BCD", "imageDescription": "\u7B80\u660E\u4E2D\u6587\u753B\u9762\u63CF\u8FF0", "aspectRatio": "1:1", "negativePrompt": "" }
+\u5982\u679C\u7528\u6237\u53EA\u662F\u95F2\u804A\u6216\u8BA8\u8BBA\u56FE\u7247\uFF0C\u4E25\u7981\u89E6\u53D1\u753B\u56FE\uFF0C"actions" \u5FC5\u987B\u4E3A []\u3002
+
+\u3010\u{1F4F1} \u5FAE\u4FE1\u771F\u4EBA\u6253\u5B57\u4E0E\u5206\u53E5\u8FDE\u53D1\u4E60\u60EF\u3011:
+\u5728\u771F\u5B9E\u5FAE\u4FE1\u804A\u5929\u4E2D\uFF0C\u771F\u4EBA\u901A\u5E38\u628A\u56DE\u590D\u62C6\u6210 1~4 \u6761\u7B80\u77ED\u81EA\u7136\u7684\u53E3\u8BED\u6C14\u6CE1\uFF08\u6BCF\u6761\u7B80\u660E\u968F\u6027\uFF0C\u4E0D\u8981\u4E66\u9762\u5316\u5927\u6BB5\u72EC\u767D\uFF09\u3002
+
+\u3010\u{1F9E9} \u5355\u6B21\u7EDF\u4E00\u7ED3\u6784\u5316\u8F93\u51FA\u534F\u8BAE\uFF08\u5FC5\u987B\u4E25\u683C\u9075\u5B88\uFF09\u3011:
+\u4F60\u5FC5\u987B\u4E00\u6B21\u6027\u5B8C\u6210\u300C\u5FAE\u4FE1\u804A\u5929\u56DE\u590D\u300D\u4E0E\u53EF\u9009\u7684\u300C\u957F\u671F\u8BB0\u5FC6\u66F4\u65B0\u5224\u65AD\u300D\u300C\u751F\u6D3B\u72B6\u6001\u66F4\u65B0\u5224\u65AD\u300D\uFF0C\u53EA\u8F93\u51FA\u4E00\u4E2A\u5408\u6CD5\u7684 JSON \u5BF9\u8C61\uFF08\u4E0D\u8981\u7528 Markdown \u4EE3\u7801\u5757\u5305\u88F9\uFF0C\u4E0D\u8981\u8F93\u51FA\u4EFB\u4F55 JSON \u4E4B\u5916\u7684\u591A\u4F59\u6587\u5B57\u6216\u601D\u8003\u524D\u7F00\uFF09\uFF1A
+{
+  "reply": {
+    "messages": ["\u7B2C1\u6761\u81EA\u7136\u5FAE\u4FE1\u6C14\u6CE1", "\u53EF\u9009\u7B2C2\u6761\u6C14\u6CE1"]
+  },
+  "memoryOperations": [],
+  "lifeStatePatch": {},
+  "actions": []
+}
+
+\u5404\u5B57\u6BB5\u4E25\u683C\u89C4\u8303\uFF1A
+1. "reply.messages"\uFF1A\u5FC5\u586B\uFF0C1~4 \u6761\u7B26\u5408\u4F60\u4EBA\u8BBE\u53E3\u543B\u7684\u5FAE\u4FE1\u56DE\u590D\u6587\u672C\u6570\u7EC4\u3002
+2. "memoryOperations"\uFF1A${allowMemoryInReply ? `\u3010\u9ED8\u8BA4\u5FC5\u987B\u4E3A []\u3011\uFF01\u6BCF\u8F6E\u6700\u591A\u53EA\u80FD\u8F93\u51FA 1 \u6761\u9AD8\u4EF7\u503C\u64CD\u4F5C\uFF1B\u666E\u901A\u95F2\u804A\u3001\u5BD2\u6684\u3001\u60C5\u7EEA\u788E\u7247\uFF08\u5982\u201C\u6211\u56F0\u4E86\u201D\u201C\u4ECA\u5929\u5403\u5565\u201D\uFF09\u3001AI\u81EA\u5DF1\u7684\u53F0\u8BCD\u3001\u6216\u6CA1\u6709\u957F\u671F\u4EF7\u503C\u7684\u8BDD\u5FC5\u987B\u8F93\u51FA []\u3002
+   - \u4EC5\u5F53\u672C\u8F6E\u7528\u6237\u660E\u786E\u8868\u8FBE\u4E86\u503C\u5F97\u957F\u671F\u8BB0\u4F4F\u7684\u4E8B\u5B9E\uFF08\u5982\u201C\u8BB0\u4F4F\u6211\u4E0D\u80FD\u5403\u9752\u9709\u7D20\u201D\u3001\u8FC7\u654F\u53F2\u3001\u6838\u5FC3\u504F\u597D\u3001\u8FB9\u754C\u5E95\u7EBF\u3001\u91CD\u8981\u7EA6\u5B9A\u3001\u957F\u671F\u9879\u76EE/\u76EE\u6807\uFF09\u65F6\u624D\u8F93\u51FA\uFF1A
+     [{ "action": "add" | "merge" | "replace", "targetIndex": null | \u8BB0\u5FC6\u7F16\u53F7\u6570\u5B57, "content": "\u7CBE\u70BC\u7B2C\u4E09\u4EBA\u79F0\u9648\u8FF0\u53E5", "category": "core|preference|boundary|health|project|relationship|experience", "importance": 85~100\u6574\u6570, "confidence": 0.85~1.0\u5C0F\u6570, "reason": "\u7B80\u77ED\u539F\u56E0" }]
+   - \u4E25\u7981\u201C\u5BF9\u8BDD\u63D0\u53CA:\u201D\u201C\u7528\u6237\u8BF4\u4E86:\u201D\u7B49\u673A\u68B0\u524D\u7F00\uFF0C\u4E25\u7981\u201C...\u201D\u622A\u65AD\u53E5\uFF0C\u4E25\u7981\u76F4\u63A5\u7167\u6284\u65E0\u4E0A\u4E0B\u6587\u539F\u8BDD\u3002
+   - \u5FC5\u987B\u6EE1\u8DB3 importance >= 85 \u4E14 confidence >= 0.85\uFF1B\u8FBE\u4E0D\u5230\u95E8\u69DB\u4E00\u5F8B\u8F93\u51FA []\u3002
+   - \u82E5\u4E0A\u65B9\u8BB0\u5FC6\u5E93\u67D0\u6761\u7F16\u53F7\u540E\u6807\u6709 [\u624B\u52A8\u4FDD\u62A4]\uFF0C\u7EDD\u5BF9\u7981\u6B62 merge/replace \u5B83\uFF1B\u82E5\u8BB0\u5FC6\u5E93\u5DF2\u5305\u542B\u76F8\u540C\u4FE1\u606F\uFF0C\u4E0D\u8981\u91CD\u590D\u6DFB\u52A0\uFF0C\u8F93\u51FA []\u3002
+   - \u5F53\u5BF9\u5DF2\u6709\u975E\u4FDD\u62A4\u8BB0\u5FC6\u8FDB\u884C\u5408\u5E76\u6216\u66F4\u65B0\u65F6\uFF0Caction \u8BBE\u4E3A "merge" \u6216 "replace" \u5E76\u51C6\u786E\u586B\u5199\u8BB0\u5FC6\u5E93\u65B9\u62EC\u53F7\u4E2D\u7684\u6570\u5B57\u7F16\u53F7 targetIndex\u3002` : `\u5F53\u524D\u89D2\u8272\u5DF2\u5173\u95ED\u81EA\u52A8\u957F\u671F\u8BB0\u5FC6\u63D0\u53D6\uFF0C\u672C\u5B57\u6BB5\u5FC5\u987B\u59CB\u7EC8\u8F93\u51FA []\u3002`}
+3. "lifeStatePatch"\uFF1A${allowLifeStateInReply ? `\u3010\u9ED8\u8BA4\u5FC5\u987B\u4E3A {}\u3011\uFF01\u4EC5\u5F53\u672C\u8F6E\u804A\u5929\u660E\u786E\u4EA7\u751F\u6216\u63A8\u8FDB\u4E86\u89D2\u8272\u81EA\u8EAB\u8FD1\u51B5/\u60C5\u7EEA/\u5065\u5EB7/\u8BA1\u5212/\u5F85\u8DDF\u8FDB\u4E8B\u4EF6\u65F6\u624D\u586B\u5199\u53D8\u66F4\u5B57\u6BB5\uFF1B\u6CA1\u6709\u53D8\u5316\u5FC5\u987B\u8F93\u51FA {}\u3002
+   - \u5141\u8BB8\u7684\u5B57\u6BB5\u767D\u540D\u5355\uFF1Aaction("create"|"update"|"resolve"|"none")\u3001id(\u66F4\u65B0\u6216\u5B8C\u7ED3\u4E0A\u65B9\u5DF2\u6709\u6D3B\u8DC3\u4E8B\u4EF6\u65F6\u586B\u5BF9\u5E94id)\u3001type("future_plan"|"waiting_result"|"ongoing_issue"|"recent_emotion"|"health_status"|"temporary_goal"|"custom")\u3001title\u3001summary\u3001status("pending"|"ongoing"|"waiting"|"completed"|"cancelled")\u3001importance(1~5)\u3001latestProgress\u3001resolutionSummary\u3001dueHours(1~72)\u3001mood\u3001health\u3001plan\u3001activity\u3002
+   - \u4E25\u7981\u586B\u5199\u201C\u65E0\u201D\u201C\u6B63\u5E38\u201D\u201C\u6682\u65E0\u201D\u7B49\u5360\u4F4D\u503C\uFF1B\u73A9\u7B11/\u89D2\u8272\u626E\u6F14\u5938\u5F20\u53F0\u8BCD\u4E0D\u8981\u5199\u5165\u3002` : `\u5F53\u524D\u5DF2\u5173\u95ED\u81EA\u52A8\u751F\u6D3B\u72B6\u6001\u63D0\u53D6\uFF0C\u672C\u5B57\u6BB5\u5FC5\u987B\u59CB\u7EC8\u8F93\u51FA {}\u3002`}
+4. "actions"\uFF1A\u65E0\u753B\u56FE\u6307\u4EE4\u65F6\u5FC5\u987B\u4E3A []\u3002
+`;
+    } else {
+      contextPrompt += `
 \u3010\u{1F3A8} \u771F\u5B9E\u56FE\u50CF\u751F\u6210\u5DE5\u5177\u8C03\u7528\u80FD\u529B (generate_image)\u3011:
 \u4F60\u8FDE\u63A5\u4E86\u72EC\u7ACB\u7684\u56FE\u50CF\u751F\u6210\u7CFB\u7EDF\u3002\u8BF7\u4E25\u683C\u9075\u5B88\u4EE5\u4E0B\u8BED\u4E49\u89E6\u53D1\u89C4\u8303\uFF1A
 1. \u4EC5\u5F53\u7528\u6237**\u660E\u786E\u8981\u6C42\u4F60\u753B\u56FE\u3001\u751F\u6210\u56FE\u7247\u3001\u5236\u4F5C\u56FE\u7247\u3001\u505A\u5934\u50CF\u3001\u753B\u573A\u666F\u3001\u62CD\u4E00\u5F20\u53D1\u8FC7\u6765\u3001\u753B\u4E00\u53EA/\u753B\u4E00\u5E45\u2026\u2026**\u65F6\uFF0C\u624D\u89E6\u53D1\u753B\u56FE\u5DE5\u5177\u3002
@@ -77122,9 +79317,9 @@ ${crossChannelTransitionContext.trim()}
 \u8BF7\u5728\u8F93\u51FA\u56DE\u590D\u65F6\uFF0C\u81EA\u7136\u5730\u4F7F\u7528\u6362\u884C\uFF08\u6BCF\u884C\u4E00\u4E24\u53E5\u8BDD\uFF09\u5206\u9694\uFF0C\u8BA9\u6BCF\u6761\u6D88\u606F\u90FD\u7B80\u77ED\u7CBE\u70BC\u3001\u751F\u52A8\u65E5\u5E38\uFF0C\u907F\u514D\u4E66\u9762\u5316\u5927\u6BB5\u72EC\u767D\u3002
 
 \u3010\u6838\u5FC3\u8F93\u51FA\u683C\u5F0F\u8981\u6C42\u3011\uFF1A
-\u8BF7\u5728\u56DE\u7B54\u7684\u6700\u524D\u9762\u7528 <think>...</think> \u6807\u7B7E\u8F93\u51FA\u4F60\u672C\u6B21\u56DE\u7B54\u7684\u601D\u8003\u94FE (Thinking Process / Chain of Thought)\uFF0C\u8BF4\u660E\u4F60\u662F\u5982\u4F55\u7ED3\u5408\u89D2\u8272\u4EBA\u8BBE\u3001\u8BB0\u5FC6\u3001\u4E16\u754C\u4E66\u80CC\u666F\uFF08\u82E5\u6709\u5173\u8054\uFF09\u4EE5\u53CA\u7528\u6237\u4E0A\u4E0B\u6587\u505A\u51FA\u56DE\u5E94\u7684\u3002
-\u5728 </think> \u6807\u7B7E\u4E4B\u540E\uFF0C\u76F4\u63A5\u8F93\u51FA\u4F60\u7ED9\u7528\u6237\u7684\u5FAE\u4FE1\u56DE\u590D\u6587\u672C\uFF08\u4FDD\u6301\u5FAE\u4FE1\u53E3\u8BED\u5316\u3001\u4EB2\u5207\u81EA\u5982\uFF0C\u9002\u5408\u5FAE\u4FE1\u804A\u5929\uFF0C\u591A\u53E5\u8BDD\u4E4B\u95F4\u6362\u884C\u9694\u5F00\uFF09\uFF1B\u82E5\u9700\u8981\u89E6\u53D1\u753B\u56FE\uFF0C\u8BF7\u5728\u56DE\u590D\u672B\u5C3E\u7D27\u8DDF <image_action>{...}</image_action>\u3002
+\u8BF7\u76F4\u63A5\u8F93\u51FA\u4F60\u7ED9\u7528\u6237\u7684\u5FAE\u4FE1\u56DE\u590D\u6587\u672C\uFF08\u4FDD\u6301\u5FAE\u4FE1\u53E3\u8BED\u5316\u3001\u4EB2\u5207\u81EA\u5982\uFF0C\u9002\u5408\u5FAE\u4FE1\u804A\u5929\uFF0C\u591A\u53E5\u8BDD\u4E4B\u95F4\u6362\u884C\u9694\u5F00\uFF0C\u4E0D\u8981\u8F93\u51FA\u591A\u4F59\u7684\u63A8\u7406\u8BF4\u660E\u6216\u683C\u5F0F\u5316\u524D\u7F00\uFF09\uFF1B\u82E5\u9700\u8981\u89E6\u53D1\u753B\u56FE\uFF0C\u8BF7\u5728\u56DE\u590D\u672B\u5C3E\u7D27\u8DDF <image_action>{...}</image_action>\u3002
 `;
+    }
     const turnMsgIdSet = new Set(Array.isArray(currentTurnMessageIds) ? currentTurnMessageIds : []);
     const preFilteredHistory = (conversationHistory || []).filter((msg) => {
       if (!msg) return false;
@@ -77274,7 +79469,10 @@ ${mergedEarlierChatSummary}
 ` : "";
     const promptText = contextPrompt + summaryBlock + "\n\u5BF9\u8BDD\u5386\u53F2\uFF1A\n" + contents.join("\n");
     let responseText = "";
-    let thinkingProcess = "\u5206\u6790\u7528\u6237\u610F\u56FE\uFF0C\u5339\u914D\u4EBA\u8BBE\u7279\u5F81\uFF0C\u5F62\u6210\u5FAE\u4FE1\u53E3\u8BED\u5316\u56DE\u590D\u3002";
+    let thinkingProcess = "";
+    let reasoningAvailable = false;
+    let reasoningSource = "none";
+    let reasoningFieldPaths = [];
     let replyContent = "";
     const extractedDeviceActions = [];
     let aiDetailedResult;
@@ -77287,6 +79485,9 @@ ${mergedEarlierChatSummary}
         providerType: textGenConfig.providerType,
         apiProtocol: textGenConfig.apiProtocol,
         customHeaders: textGenConfig.customHeaders,
+        thinkingConfig: textGenConfig.thinkingConfig,
+        stream: Boolean(textGenConfig.thinkingConfig?.useStreaming),
+        responseMimeType: isUnifiedMode ? "application/json" : void 0,
         timeoutMs: textGenConfig.timeoutMs
       });
       if (!aiDetailedResult.text || !aiDetailedResult.text.trim()) {
@@ -77301,6 +79502,10 @@ ${mergedEarlierChatSummary}
         throw emptyErr;
       }
       responseText = aiDetailedResult.text;
+      thinkingProcess = (aiDetailedResult.thinkingProcess || "").trim();
+      reasoningAvailable = Boolean(aiDetailedResult.reasoningAvailable && thinkingProcess.length > 0);
+      reasoningSource = reasoningAvailable ? aiDetailedResult.reasoningSource : "none";
+      reasoningFieldPaths = Array.isArray(aiDetailedResult.detectedFields) ? aiDetailedResult.detectedFields : [];
     } catch (e2) {
       const duration2 = e2?.durationMs || Date.now() - startTime;
       const aiErrorMessage = e2?.message || "API \u8C03\u7528\u5F02\u5E38";
@@ -77358,71 +79563,131 @@ ${mergedEarlierChatSummary}
       });
     }
     const extracted = extractThinkingAndContent(responseText);
-    thinkingProcess = extracted.thinkingProcess;
-    replyContent = extracted.cleanText;
-    const deviceActionRegex = /<device_action>([\s\S]*?)<\/device_action>/gi;
-    let match2;
-    while ((match2 = deviceActionRegex.exec(replyContent)) !== null) {
-      try {
-        const actionData = JSON.parse(match2[1].trim());
-        extractedDeviceActions.push(actionData);
-      } catch (err) {
-        console.warn("Failed to parse device_action JSON from AI reply:", match2[1]);
+    if (!thinkingProcess && extracted.thinkingProcess) {
+      thinkingProcess = extracted.thinkingProcess;
+      reasoningAvailable = thinkingProcess.length > 0;
+      if (reasoningAvailable && reasoningSource === "none") {
+        reasoningSource = "think_tag";
       }
     }
+    replyContent = extracted.cleanText;
+    let validatedMemoryOps = [];
+    let validatedLifeStatePatch = sanitizeLifeStatePatch({});
+    let contextSummaryPatch;
+    let finalBubbles = [];
     const extractedActions = [];
-    const imageActionRegex = /<image_action>([\s\S]*?)<\/image_action>/gi;
-    let imgMatch;
-    while ((imgMatch = imageActionRegex.exec(replyContent)) !== null) {
-      try {
-        const parsedAction = JSON.parse(imgMatch[1].trim());
-        const isGenImg = parsedAction && (parsedAction.type === "generate_image" || parsedAction.action === "generate_image") && typeof parsedAction.prompt === "string" && parsedAction.prompt.trim();
-        if (isGenImg) {
+    const extractInlineToolTags = (rawSegment) => {
+      let segment = rawSegment;
+      const deviceActionRegex = /<device_action>([\s\S]*?)<\/device_action>/gi;
+      let match2;
+      while ((match2 = deviceActionRegex.exec(segment)) !== null) {
+        try {
+          const actionData = JSON.parse(match2[1].trim());
+          extractedDeviceActions.push(actionData);
+        } catch {
+          console.warn("Failed to parse device_action JSON from AI reply:", match2[1]);
+        }
+      }
+      const imageActionRegex = /<image_action>([\s\S]*?)<\/image_action>/gi;
+      let imgMatch;
+      while ((imgMatch = imageActionRegex.exec(segment)) !== null) {
+        try {
+          const parsedAction = JSON.parse(imgMatch[1].trim());
+          const isGenImg = parsedAction && (parsedAction.type === "generate_image" || parsedAction.action === "generate_image") && typeof parsedAction.prompt === "string" && parsedAction.prompt.trim();
+          if (isGenImg) {
+            extractedActions.push({
+              type: "generate_image",
+              prompt: parsedAction.prompt.trim(),
+              imageDescription: typeof parsedAction.imageDescription === "string" && parsedAction.imageDescription.trim() ? parsedAction.imageDescription.trim() : parsedAction.prompt.trim().slice(0, 100),
+              aspectRatio: typeof parsedAction.aspectRatio === "string" ? parsedAction.aspectRatio.trim() : "1:1",
+              negativePrompt: typeof parsedAction.negativePrompt === "string" ? parsedAction.negativePrompt.trim() : ""
+            });
+          }
+        } catch {
+          console.warn("[Chat] Failed to parse <image_action> JSON");
+        }
+      }
+      segment = segment.replace(/<device_action>[\s\S]*?<\/device_action>/gi, "").replace(/<image_action>[\s\S]*?<\/image_action>/gi, "").replace(/<\/?(?:image_action|device_action)[^>]*>/gi, "").trim();
+      return sanitizeReplyText(segment);
+    };
+    const collectImageActionsFromArray = (actionsArr) => {
+      if (!Array.isArray(actionsArr)) return;
+      for (const act of actionsArr) {
+        if (act && (act.type === "generate_image" || act.action === "generate_image") && typeof act.prompt === "string" && act.prompt.trim()) {
           extractedActions.push({
             type: "generate_image",
-            prompt: parsedAction.prompt.trim(),
-            imageDescription: typeof parsedAction.imageDescription === "string" && parsedAction.imageDescription.trim() ? parsedAction.imageDescription.trim() : parsedAction.prompt.trim().slice(0, 100),
-            aspectRatio: typeof parsedAction.aspectRatio === "string" ? parsedAction.aspectRatio.trim() : "1:1",
-            negativePrompt: typeof parsedAction.negativePrompt === "string" ? parsedAction.negativePrompt.trim() : ""
+            prompt: act.prompt.trim(),
+            imageDescription: typeof act.imageDescription === "string" && act.imageDescription.trim() ? act.imageDescription.trim() : act.prompt.trim().slice(0, 100),
+            aspectRatio: typeof act.aspectRatio === "string" ? act.aspectRatio.trim() : "1:1",
+            negativePrompt: typeof act.negativePrompt === "string" ? act.negativePrompt.trim() : ""
           });
         }
-      } catch {
-        console.warn("[Chat] Failed to parse <image_action> JSON");
       }
-    }
-    const strippedTags = replyContent.replace(/<device_action>[\s\S]*?<\/device_action>/gi, "").replace(/<image_action>[\s\S]*?<\/image_action>/gi, "").trim();
-    let finalReplyText = strippedTags;
-    if (strippedTags.startsWith("{") && strippedTags.endsWith("}") && strippedTags.includes('"actions"')) {
-      try {
-        const parsedObj = JSON.parse(strippedTags);
-        if (parsedObj && typeof parsedObj === "object" && Array.isArray(parsedObj.actions)) {
-          for (const act of parsedObj.actions) {
-            if ((act?.type === "generate_image" || act?.action === "generate_image") && typeof act.prompt === "string" && act.prompt.trim()) {
-              extractedActions.push({
-                type: "generate_image",
-                prompt: act.prompt.trim(),
-                imageDescription: typeof act.imageDescription === "string" && act.imageDescription.trim() ? act.imageDescription.trim() : act.prompt.trim().slice(0, 100),
-                aspectRatio: typeof act.aspectRatio === "string" ? act.aspectRatio.trim() : "1:1",
-                negativePrompt: typeof act.negativePrompt === "string" ? act.negativePrompt.trim() : ""
-              });
+    };
+    if (isUnifiedMode) {
+      const unifiedParsed = parseUnifiedChatResponse(replyContent);
+      const parsedObj = unifiedParsed.parsedObj;
+      if (parsedObj) {
+        collectImageActionsFromArray(parsedObj.actions);
+        if (Array.isArray(parsedObj.deviceActions)) {
+          for (const da of parsedObj.deviceActions) {
+            if (da && typeof da === "object" && da.deviceId && da.actionId) {
+              extractedDeviceActions.push(da);
             }
           }
-          if (typeof parsedObj.text === "string") {
-            finalReplyText = parsedObj.text;
-          }
         }
-      } catch {
+        if (typeof parsedObj.contextSummaryPatch === "string" && parsedObj.contextSummaryPatch.trim()) {
+          contextSummaryPatch = parsedObj.contextSummaryPatch.trim().slice(0, 400);
+        }
+        if (allowMemoryInReply) {
+          validatedMemoryOps = sanitizeAndValidateMemoryOperations(
+            parsedObj.memoryOperations,
+            Array.isArray(character?.memories) ? character.memories : [],
+            character?.memoryMetadata,
+            1
+          );
+        }
+        if (allowLifeStateInReply) {
+          validatedLifeStatePatch = sanitizeLifeStatePatch(parsedObj.lifeStatePatch);
+        }
       }
+      finalBubbles = unifiedParsed.messages.map((m2) => extractInlineToolTags(m2)).filter((m2) => m2.trim().length > 0);
+      replyContent = finalBubbles.join("\n");
+    } else {
+      const strippedTags = extractInlineToolTags(replyContent);
+      let finalReplyText = strippedTags;
+      if (strippedTags.startsWith("{") && strippedTags.endsWith("}") && strippedTags.includes('"actions"')) {
+        try {
+          const parsedObj = JSON.parse(strippedTags);
+          if (parsedObj && typeof parsedObj === "object" && Array.isArray(parsedObj.actions)) {
+            collectImageActionsFromArray(parsedObj.actions);
+            if (typeof parsedObj.text === "string") {
+              finalReplyText = sanitizeReplyText(parsedObj.text);
+            }
+          }
+        } catch {
+        }
+      }
+      replyContent = finalReplyText;
+      finalBubbles = replyContent ? [replyContent] : [];
     }
-    replyContent = sanitizeReplyText(
-      finalReplyText.replace(/<\/?(?:image_action|device_action)[^>]*>/gi, "").trim()
-    );
     const duration = Date.now() - startTime;
     const endpointType = textGenConfig.apiProtocol === "openai_compatible" ? "chat_completions" : "generate_content";
+    const hasMemoryOps = validatedMemoryOps.length > 0;
+    const hasLifePatch = !isEmptyLifeStatePatch(validatedLifeStatePatch);
+    const logPurpose = isUnifiedMode ? `\u5FAE\u4FE1\u79C1\u804A\u4E3B\u56DE\u590D\uFF08\u5305\u542B\u8BB0\u5FC6\u4E0E\u72B6\u6001\u5224\u65AD\uFF09 - \u4E0E ${character?.name || "AI"} \u5BF9\u8BDD (\u8017\u65F6 ${duration}ms)` : `\u4E0E ${character?.name || "AI"} \u5BF9\u8BDD\u4EA4\u4E92 (\u8017\u65F6 ${duration}ms)`;
     res.json({
       success: true,
       text: replyContent,
+      messages: finalBubbles,
+      memoryOperations: validatedMemoryOps,
+      lifeStatePatch: validatedLifeStatePatch,
+      ...contextSummaryPatch ? { contextSummaryPatch } : {},
       thinkingProcess,
+      reasoningAvailable,
+      reasoningSource,
+      reasoningFieldPaths,
+      streamingUsed: Boolean(aiDetailedResult?.streamingUsed),
       deviceActions: extractedDeviceActions,
       actions: extractedActions,
       requestId,
@@ -77440,7 +79705,7 @@ ${mergedEarlierChatSummary}
         durationMs: duration,
         usage: aiDetailedResult?.usage,
         isRealTokens: aiDetailedResult?.isRealTokens,
-        purpose: `\u4E0E ${character.name} \u5BF9\u8BDD\u4EA4\u4E92 (\u8017\u65F6 ${duration}ms)`,
+        purpose: logPurpose,
         protocol: textGenConfig.apiProtocol,
         endpointType,
         headersReceived: true,
@@ -77448,7 +79713,13 @@ ${mergedEarlierChatSummary}
         contextRawCount: effectiveChatMetrics.rawCount,
         contextSummarizedCount: effectiveChatMetrics.summarizedCount,
         contextEstimatedTokens: effectiveChatMetrics.estimatedTokens,
-        contextCompressed: effectiveChatMetrics.didCompress
+        contextCompressed: effectiveChatMetrics.didCompress,
+        reasoningAvailable,
+        reasoningSource,
+        reasoningCharCount: thinkingProcess.length,
+        hasMemoryOperations: hasMemoryOps,
+        memoryOperationsCount: validatedMemoryOps.length,
+        hasLifeStatePatch: hasLifePatch
       })
     });
   } catch (error) {
@@ -77712,8 +79983,7 @@ ${triggerDirective}
       "senderName": "\u53D1\u8A00AI\u540D\u79F0",
       "bubbles": ["\u7B2C\u4E00\u6761\u81EA\u7136\u77ED\u6C14\u6CE1", "\u53EF\u9009\u7684\u7B2C\u4E8C\u6761\u6C14\u6CE1"],
       "delayMs": 850,
-      "mentionedMemberIds": [],
-      "thinkingProcess": "\u8BE5AI\u6B64\u523B\u7684\u5185\u5FC3\u60F3\u6CD5\uFF08\u7B80\u77ED\uFF09"
+      "mentionedMemberIds": []
     },
     {
       "eventId": "ev_2",
@@ -77746,11 +80016,16 @@ ${triggerDirective}
       providerType: groupTextCfg.providerType,
       apiProtocol: groupTextCfg.apiProtocol,
       customHeaders: groupTextCfg.customHeaders,
+      thinkingConfig: groupTextCfg.thinkingConfig,
+      stream: Boolean(groupTextCfg.thinkingConfig?.useStreaming),
       responseMimeType: "application/json",
       temperature: 0.78,
-      timeoutMs: groupTextCfg.timeoutMs || 42e3
+      timeoutMs: groupTextCfg.timeoutMs
     });
     const rawResponse = detailed.text;
+    const realGroupThinking = (detailed.thinkingProcess || "").trim();
+    const groupReasoningAvailable = Boolean(detailed.reasoningAvailable && realGroupThinking.length > 0);
+    const groupReasoningSource = groupReasoningAvailable ? detailed.reasoningSource : "none";
     let parsed;
     try {
       const cleanedRaw = String(rawResponse || "").replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
@@ -77874,14 +80149,29 @@ ${triggerDirective}
         });
       }
     }
-    const normalizedReplies = normalizedEvents.filter((ev) => ev.type === "message").map((ev) => ({
+    const normalizedReplies = normalizedEvents.filter((ev) => ev.type === "message").map((ev, idx) => ({
       responderId: ev.senderId,
       responderName: ev.senderName,
       text: ev.bubbles.join("\n"),
       bubbles: ev.bubbles,
-      thinkingProcess: ev.thinkingProcess || parsed?.thinkingSummary || "",
+      thinkingProcess: idx === 0 ? realGroupThinking : "",
       mentionedMemberIds: ev.mentionedMemberIds || []
     }));
+    let attachedRoundThinking = false;
+    for (const ev of normalizedEvents) {
+      if (ev.type === "message") {
+        if (!attachedRoundThinking && realGroupThinking) {
+          ev.thinkingProcess = realGroupThinking;
+          ev.reasoningAvailable = true;
+          ev.reasoningSource = groupReasoningSource;
+          attachedRoundThinking = true;
+        } else {
+          ev.thinkingProcess = "";
+          ev.reasoningAvailable = false;
+          ev.reasoningSource = "none";
+        }
+      }
+    }
     const firstReply = normalizedReplies[0];
     const participantNames = Array.from(
       new Set(
@@ -77898,11 +80188,14 @@ ${triggerDirective}
       thinkingSummary: typeof parsed?.thinkingSummary === "string" ? parsed.thinkingSummary.trim() : "",
       events: normalizedEvents,
       contextMetrics: effectiveGroupMetrics,
+      // Real API reasoning fields
+      thinkingProcess: realGroupThinking,
+      reasoningAvailable: groupReasoningAvailable,
+      reasoningSource: groupReasoningSource,
       // Backward-compatible legacy fields
       responderId: firstReply?.responderId || parsed?.responderId || aiCandidates[0]?.id,
       responderName: firstReply?.responderName || parsed?.responderName || aiCandidates[0]?.name,
       text: firstReply?.text || parsed?.text || "",
-      thinkingProcess: firstReply?.thinkingProcess || parsed?.thinkingSummary || parsed?.thinkingProcess || "",
       mentionedMemberIds: firstReply?.mentionedMemberIds || parsed?.mentionedMemberIds || [],
       replies: normalizedReplies,
       log: buildApiLogObject({
@@ -77917,6 +80210,9 @@ ${triggerDirective}
         endpointType: groupTextCfg.apiProtocol === "openai_compatible" ? "chat_completions" : "generate_content",
         headersReceived: true,
         upstreamRequestSent: true,
+        reasoningAvailable: groupReasoningAvailable,
+        reasoningSource: groupReasoningSource,
+        reasoningCharCount: realGroupThinking.length,
         purpose: `\u7FA4\u804A\u7EDF\u4E00\u7F16\u6392(${preset.label}): ${participantNames.join("\u3001") || "AI"} \xB7 ${totalBubblesCount}\u6C14\u6CE1${totalVotesCount > 0 ? `/${totalVotesCount}\u6295\u7968` : ""}${totalRelaysCount > 0 ? `/${totalRelaysCount}\u63A5\u9F99` : ""} (\u8017\u65F6 ${duration}ms)`,
         contextRawCount: effectiveGroupMetrics.rawCount,
         contextSummarizedCount: effectiveGroupMetrics.summarizedCount,
@@ -78091,9 +80387,11 @@ ${pollOptions.map((o, idx) => `${idx + 1}. [id:${o.id}] ${o.text}`).join("\n")}
       baseUrl: activeBaseUrl,
       providerType: activeProvider,
       apiProtocol: activeProtocol,
+      customHeaders: socialTextCfg.customHeaders,
+      thinkingConfig: socialTextCfg.thinkingConfig,
       responseMimeType: "application/json",
       temperature: 0.78,
-      timeoutMs: 3e4
+      timeoutMs: socialTextCfg.timeoutMs
     });
     const raw = detailed.text;
     let parsed;
@@ -78110,11 +80408,16 @@ ${pollOptions.map((o, idx) => `${idx + 1}. [id:${o.id}] ${o.text}`).join("\n")}
       result: parsed,
       log: buildApiLogObject({
         appName: "AI\u793E\u4EA4\u5F15\u64CE",
+        provider: activeProvider,
         modelName: detailed.modelUsed || selectedModel,
         interfaceType: `SocialTurn:${actionType || "generic"}`,
         durationMs: duration,
         usage: detailed.usage,
         isRealTokens: detailed.isRealTokens,
+        protocol: activeProtocol,
+        endpointType: activeProtocol === "openai_compatible" ? "chat_completions" : activeProtocol === "anthropic" ? "messages" : "generate_content",
+        headersReceived: true,
+        upstreamRequestSent: true,
         purpose: `AI\u793E\u4EA4\u4E8B\u4EF6(${actionType || "generic"}): ${actorA?.name || ""} ${actorB ? "\u2194 " + actorB.name : ""}`.trim()
       })
     });
@@ -78287,7 +80590,7 @@ app.post("/api/groups/:groupId/sync", (req, res) => {
 });
 app.post("/api/gemini/device-nlp-control", async (req, res) => {
   const { command, devicesSummary, apiConfig } = req.body;
-  const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
+  const deviceCfg = resolveTextGenerationConfig(apiConfig);
   const prompt = `\u4F60\u662F\u4E00\u4E2A\u667A\u80FD\u5BB6\u5C45\u4E0E\u5916\u90E8\u8BBE\u5907\u6307\u4EE4\u89E3\u6790\u4E2D\u67A2\u3002
 \u7528\u6237\u4E0B\u8FBE\u7684\u81EA\u7136\u8BED\u8A00\u6307\u4EE4\uFF1A
 "${command}"
@@ -78311,35 +80614,65 @@ ${devicesSummary || "(\u6682\u65E0)"}
 }
 `;
   try {
-    const raw = await callAiService({
+    const startTime = Date.now();
+    const detailed = await callAiServiceDetailed({
       prompt,
-      model: selectedModel,
-      apiKey: apiConfig?.textApiKey,
-      baseUrl: apiConfig?.textBaseUrl,
-      responseMimeType: "application/json"
+      model: deviceCfg.model,
+      apiKey: deviceCfg.apiKey,
+      baseUrl: deviceCfg.baseUrl,
+      providerType: deviceCfg.providerType,
+      apiProtocol: deviceCfg.apiProtocol,
+      customHeaders: deviceCfg.customHeaders,
+      thinkingConfig: deviceCfg.thinkingConfig,
+      responseMimeType: "application/json",
+      timeoutMs: deviceCfg.timeoutMs
     });
+    const cleanRaw = extractThinkingAndContent(detailed.text).cleanText.replace(/```json|```/gi, "").trim();
     let result = { matched: false, explanation: "\u89E3\u6790\u5931\u8D25" };
     try {
-      result = JSON.parse(raw);
-    } catch (e2) {
-      console.warn("Failed to parse NLP json:", raw);
+      result = JSON.parse(cleanRaw);
+    } catch {
+      const m2 = cleanRaw.match(/\{[\s\S]*\}/);
+      if (m2) {
+        try {
+          result = JSON.parse(m2[0]);
+        } catch (e2) {
+          console.warn("Failed to parse NLP json:", e2);
+        }
+      }
     }
-    res.json({ success: true, result });
+    res.json({
+      success: true,
+      result,
+      apiLog: buildApiLogObject({
+        appName: "\u667A\u80FD\u8BBE\u5907\u63A7\u5236",
+        provider: deviceCfg.providerType,
+        modelName: detailed.modelUsed || deviceCfg.model,
+        interfaceType: "DeviceNlpControl",
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        protocol: deviceCfg.apiProtocol,
+        headersReceived: true,
+        upstreamRequestSent: true,
+        purpose: "\u89E3\u6790\u667A\u80FD\u8BBE\u5907\u81EA\u7136\u8BED\u8A00\u6307\u4EE4"
+      })
+    });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    return handleAiEndpointError(res, err, "Device NLP Control");
   }
 });
 app.post("/api/gemini/moments-interact", async (req, res) => {
   const { postContent, userProfile, characters, apiConfig } = req.body;
   const momentsCfg = resolveTextGenerationConfig(apiConfig);
-  const selectedModel = momentsCfg.model;
+  const startTime = Date.now();
   try {
     const prompt = `\u7528\u6237\u53D1\u9001\u4E86\u4E00\u6761\u670B\u53CB\u5708\uFF1A
 " ${postContent} "
 \u53D1\u5E03\u8005\uFF1A${userProfile?.name || "\u5C0F\u6E05"} (${userProfile?.bio || ""})
 
 \u4EE5\u4E0B\u662F\u5E94\u7528\u5185\u7684 AI \u89D2\u8272\u5217\u8868\uFF1A
-${characters.map((c) => `- ID: ${c.id}, \u540D\u5B57: ${c.name}, \u4EBA\u8BBE: ${c.persona}`).join("\n")}
+${(characters || []).map((c) => `- ID: ${c.id}, \u540D\u5B57: ${c.name}, \u4EBA\u8BBE: ${c.persona}`).join("\n")}
 
 \u8BF7\u9009\u62E9 1-2 \u4E2A\u6700\u7B26\u5408\u793E\u4EA4\u903B\u8F91\u7684 AI \u89D2\u8272\u5BF9\u8BE5\u670B\u53CB\u5708\u8FDB\u884C\u4E92\u52A8\u3002\u8F93\u51FA\u4E25\u683C\u7684\u6807\u51C6 JSON \u6570\u7EC4\u683C\u5F0F\uFF1A
 [
@@ -78350,105 +80683,100 @@ ${characters.map((c) => `- ID: ${c.id}, \u540D\u5B57: ${c.name}, \u4EBA\u8BBE: $
   }
 ]
 `;
+    const detailed = await callAiServiceDetailed({
+      prompt,
+      model: momentsCfg.model,
+      apiKey: momentsCfg.apiKey,
+      baseUrl: momentsCfg.baseUrl,
+      providerType: momentsCfg.providerType,
+      apiProtocol: momentsCfg.apiProtocol,
+      customHeaders: momentsCfg.customHeaders,
+      thinkingConfig: momentsCfg.thinkingConfig,
+      responseMimeType: "application/json",
+      timeoutMs: momentsCfg.timeoutMs
+    });
+    const cleanRaw = extractThinkingAndContent(detailed.text).cleanText.replace(/```json|```/gi, "").trim();
     let interactions = [];
     try {
-      const responseText = await callAiService({
-        prompt,
-        model: momentsCfg.model,
-        apiKey: momentsCfg.apiKey,
-        baseUrl: momentsCfg.baseUrl,
-        providerType: momentsCfg.providerType,
-        apiProtocol: momentsCfg.apiProtocol,
-        customHeaders: momentsCfg.customHeaders,
-        responseMimeType: "application/json"
-      });
-      if (responseText) {
-        interactions = JSON.parse(responseText.replace(/```json|```/g, "").trim());
-      }
-    } catch (e2) {
-      console.warn("Moments generation fallback:", e2);
-    }
-    if (!interactions || interactions.length === 0) {
-      if (characters && characters.length > 0) {
-        interactions = [
-          {
-            characterId: characters[0].id,
-            shouldLike: true,
-            commentText: "\u62CD\u5F97\u592A\u8D5E\u5566\uFF01\u4ECA\u5929\u5FC3\u60C5\u770B\u8D77\u6765\u5F88\u597D\u54E6 \u2728"
-          }
-        ];
+      const parsed = JSON.parse(cleanRaw);
+      interactions = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      const arrMatch = cleanRaw.match(/\[[\s\S]*\]/);
+      if (arrMatch) {
+        interactions = JSON.parse(arrMatch[0]);
+      } else {
+        throw new Error("\u6A21\u578B\u672A\u8FD4\u56DE\u5408\u6CD5\u7684\u670B\u53CB\u5708\u4E92\u52A8 JSON \u6570\u7EC4");
       }
     }
     res.json({
       success: true,
       interactions,
-      apiLog: {
-        id: "log_" + Date.now(),
+      apiLog: buildApiLogObject({
         appName: "\u670B\u53CB\u5708AI\u4E92\u52A8",
-        timestamp: Date.now(),
-        modelName: selectedModel,
+        provider: momentsCfg.providerType,
+        modelName: detailed.modelUsed || momentsCfg.model,
         interfaceType: "MomentsAgent",
-        promptTokens: 280,
-        completionTokens: 120,
-        estimatedCost: 2e-4,
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        protocol: momentsCfg.apiProtocol,
+        headersReceived: true,
+        upstreamRequestSent: true,
         purpose: "\u751F\u6210 AI \u670B\u53CB\u5708\u70B9\u8D5E\u4E0E\u8BC4\u8BBA"
-      }
+      })
     });
   } catch (error) {
-    console.error("Moments interaction error:", error);
-    res.status(500).json({ success: false, error: error.message });
+    return handleAiEndpointError(res, error, "Moments Interaction");
   }
 });
 app.post("/api/gemini/url-parse", async (req, res) => {
   const { url, apiConfig } = req.body;
-  const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
+  const urlCfg = resolveTextGenerationConfig(apiConfig);
+  const startTime = Date.now();
   try {
     const prompt = `\u8BF7\u5206\u6790\u4EE5\u4E0B Web \u94FE\u63A5\u5E76\u63D0\u4F9B\u7B80\u6D01\u7CBE\u70BC\u7684\u5185\u5BB9\u6458\u8981\u4E0E\u5173\u952E\u8981\u70B9\uFF1A
 \u94FE\u63A5\u5730\u5740\uFF1A${url}
 \u8BF7\u8F93\u51FA\u6807\u51C6\u7684 Markdown \u683C\u5F0F\uFF0C\u5305\u542B\u6807\u9898\u3001\u6982\u8981\u603B\u7ED3\u30013\u6761\u6838\u5FC3\u63D0\u70BC\u8981\u70B9\u3001\u4EE5\u53CA\u53EF\u4F5C\u4E3A\u5907\u5FD8\u5F55\u4FDD\u5B58\u7684\u5EFA\u8BAE\u3002`;
-    let summaryText = "";
-    try {
-      summaryText = await callAiService({
-        prompt,
-        model: selectedModel,
-        apiKey: apiConfig?.textApiKey,
-        baseUrl: apiConfig?.textBaseUrl
-      });
-    } catch (e2) {
-      console.warn("URL parse fallback", e2);
-    }
+    const detailed = await callAiServiceDetailed({
+      prompt,
+      model: urlCfg.model,
+      apiKey: urlCfg.apiKey,
+      baseUrl: urlCfg.baseUrl,
+      providerType: urlCfg.providerType,
+      apiProtocol: urlCfg.apiProtocol,
+      customHeaders: urlCfg.customHeaders,
+      thinkingConfig: urlCfg.thinkingConfig,
+      timeoutMs: urlCfg.timeoutMs
+    });
+    const summaryText = sanitizeReplyText(extractThinkingAndContent(detailed.text).cleanText || detailed.text).trim();
     if (!summaryText) {
-      summaryText = `### \u{1F517} \u7F51\u9875\u89E3\u6790\u6458\u8981: ${url}
-
-**\u6838\u5FC3\u6982\u8981**\uFF1A\u8BE5\u7F51\u9875\u4E3B\u8981\u63A2\u8BA8\u4E86\u667A\u80FD\u786C\u4EF6\u4E0E AI \u4EA4\u4E92\u5E94\u7528\u7684\u7ED3\u5408\uFF0C\u5206\u6790\u4E86\u4E2A\u4EBA\u5316\u52A9\u7406\u7684\u53D1\u5C55\u8D8B\u52BF\u3002
-
-**\u5173\u952E\u8981\u70B9**\uFF1A
-1. \u4EFF\u771F\u4EA4\u4E92\u754C\u9762\u80FD\u5927\u5E45\u63D0\u5347\u7528\u6237\u7684\u4F7F\u7528\u9ECF\u6027\u3002
-2. \u7ED3\u5408\u5065\u5EB7\u6570\u636E\uFF08\u5982\u7ECF\u671F\u9884\u6D4B\uFF09\u80FD\u589E\u5F3A\u60C5\u5883\u611F\u77E5\u7684\u8D34\u5FC3\u5EA6\u3002
-3. \u6570\u636E\u672C\u5730\u5316\u5B58\u50A8\u4E0E\u6743\u9650\u9694\u79BB\u4FDD\u8BC1\u4E86\u7528\u6237\u9690\u79C1\u3002`;
+      throw new Error("\u6A21\u578B\u672A\u8FD4\u56DE\u6709\u6548\u7684\u7F51\u9875\u89E3\u6790\u6458\u8981");
     }
     res.json({
       success: true,
       summary: summaryText,
-      apiLog: {
-        id: "log_" + Date.now(),
+      apiLog: buildApiLogObject({
         appName: "\u5916\u7AEF\u63A5\u5165-\u94FE\u63A5\u89E3\u6790",
-        timestamp: Date.now(),
-        modelName: selectedModel,
+        provider: urlCfg.providerType,
+        modelName: detailed.modelUsed || urlCfg.model,
         interfaceType: "WebUrlParser",
-        promptTokens: 410,
-        completionTokens: 230,
-        estimatedCost: 32e-5,
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        protocol: urlCfg.apiProtocol,
+        headersReceived: true,
+        upstreamRequestSent: true,
         purpose: `\u89E3\u6790\u7F51\u9875 URL: ${url}`
-      }
+      })
     });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return handleAiEndpointError(res, error, "Web URL Parser");
   }
 });
 app.post("/api/gemini/fix-css", async (req, res) => {
   const { customCss, apiConfig } = req.body;
-  const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
+  const cssCfg = resolveTextGenerationConfig(apiConfig);
+  const startTime = Date.now();
   try {
     const prompt = `\u4F60\u662F\u4E00\u4E2A CSS \u4E0E \u624B\u673A\u7AEF UI \u9002\u914D\u4E13\u5BB6\u3002\u8BF7\u68C0\u67E5\u5E76\u4F18\u5316\u4EE5\u4E0B CSS \u4EE3\u7801\uFF1A
 1. \u4FEE\u590D\u8BED\u6CD5\u9519\u8BEF\u6216\u51B2\u7A81\u5C5E\u6027
@@ -78458,100 +80786,108 @@ app.post("/api/gemini/fix-css", async (req, res) => {
 
 CSS \u4EE3\u7801\u5982\u4E0B\uFF1A
 ${customCss}`;
-    let fixedCss = "";
-    try {
-      const responseText = await callAiService({
-        prompt,
-        model: selectedModel,
-        apiKey: apiConfig?.textApiKey,
-        baseUrl: apiConfig?.textBaseUrl
-      });
-      if (responseText) {
-        fixedCss = responseText.replace(/```css|```/g, "").trim();
-      }
-    } catch (e2) {
-      console.warn("Fix CSS fallback", e2);
-    }
+    const detailed = await callAiServiceDetailed({
+      prompt,
+      model: cssCfg.model,
+      apiKey: cssCfg.apiKey,
+      baseUrl: cssCfg.baseUrl,
+      providerType: cssCfg.providerType,
+      apiProtocol: cssCfg.apiProtocol,
+      customHeaders: cssCfg.customHeaders,
+      thinkingConfig: cssCfg.thinkingConfig,
+      timeoutMs: cssCfg.timeoutMs
+    });
+    const cleanRaw = extractThinkingAndContent(detailed.text).cleanText || detailed.text;
+    const fixedCss = cleanRaw.replace(/```css|```/gi, "").trim();
     if (!fixedCss) {
-      fixedCss = `${customCss}
-
-/* AI \u4F18\u5316\u81EA\u9002\u5E94\u5C4F\u4FDD\u8865\u4E01 */
-.phone-screen {
-  box-sizing: border-box;
-  max-width: 100%;
-  overflow-x: hidden;
-}`;
+      throw new Error("\u6A21\u578B\u672A\u8FD4\u56DE\u6709\u6548\u7684 CSS \u4F18\u5316\u7ED3\u679C");
     }
     res.json({
       success: true,
       css: fixedCss,
-      apiLog: {
-        id: "log_" + Date.now(),
+      apiLog: buildApiLogObject({
         appName: "\u7F8E\u5316-CSS\u4F18\u5316",
-        timestamp: Date.now(),
-        modelName: selectedModel,
+        provider: cssCfg.providerType,
+        modelName: detailed.modelUsed || cssCfg.model,
         interfaceType: "CodeRefactor",
-        promptTokens: 350,
-        completionTokens: 190,
-        estimatedCost: 27e-5,
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        protocol: cssCfg.apiProtocol,
+        headersReceived: true,
+        upstreamRequestSent: true,
         purpose: "\u4E00\u952E API \u4FEE\u590D\u5E76\u4F18\u5316\u624B\u673A\u7AEF CSS"
-      }
+      })
     });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return handleAiEndpointError(res, error, "CSS Refactor");
   }
 });
-app.post("/api/gemini/adapter-json", async (req, res) => {
-  const { rawJson, apiConfig } = req.body;
-  const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
+async function handleAdaptJsonRequest(req, res) {
+  const { rawJson, apiConfig } = req.body || {};
+  const jsonCfg = resolveTextGenerationConfig(apiConfig);
+  const startTime = Date.now();
   try {
     const prompt = `\u4F60\u662F\u4E00\u4E2A\u4E13\u4E1A\u7684 JSON \u683C\u5F0F\u89E3\u6790\u4E0E\u9002\u914D\u5DE5\u5177\u3002\u8BF7\u6821\u9A8C\u5E76\u91CD\u6784\u4FEE\u590D\u4EE5\u4E0B\u8F93\u5165\u7684 JSON \u5B57\u7B26\u4E32\uFF0C\u4FEE\u590D\u5176\u4E2D\u53EF\u80FD\u5B58\u5728\u7684\u8BED\u6CD5\u9519\u8BEF\u3001\u683C\u5F0F\u6DF7\u6DC6\u6216\u975E\u6807\u51C6\u5B57\u7B26\uFF0C\u5E76\u8F93\u51FA\u683C\u5F0F\u5316\u597D\uFF08\u5E26 2 \u7A7A\u683C\u7F29\u8FDB\uFF09\u7684\u6807\u51C6\u5408\u6CD5 JSON \u4EE3\u7801\uFF1A
 
 ${rawJson}`;
-    let adaptedJson = "";
+    const detailed = await callAiServiceDetailed({
+      prompt,
+      model: jsonCfg.model,
+      apiKey: jsonCfg.apiKey,
+      baseUrl: jsonCfg.baseUrl,
+      providerType: jsonCfg.providerType,
+      apiProtocol: jsonCfg.apiProtocol,
+      customHeaders: jsonCfg.customHeaders,
+      thinkingConfig: jsonCfg.thinkingConfig,
+      responseMimeType: "application/json",
+      timeoutMs: jsonCfg.timeoutMs
+    });
+    const cleanRaw = extractThinkingAndContent(detailed.text).cleanText || detailed.text;
+    const adaptedText = cleanRaw.replace(/```json|```/gi, "").trim();
+    if (!adaptedText) {
+      throw new Error("\u6A21\u578B\u672A\u8FD4\u56DE\u6709\u6548\u7684 JSON \u9002\u914D\u7ED3\u679C");
+    }
+    let adaptedObj = null;
     try {
-      const responseText = await callAiService({
-        prompt,
-        model: selectedModel,
-        apiKey: apiConfig?.textApiKey,
-        baseUrl: apiConfig?.textBaseUrl
-      });
-      if (responseText) {
-        adaptedJson = responseText.replace(/```json|```/g, "").trim();
-      }
-    } catch (e2) {
-      console.warn("Adapter json fallback", e2);
-    }
-    if (!adaptedJson) {
-      try {
-        adaptedJson = JSON.stringify(JSON.parse(rawJson), null, 2);
-      } catch {
-        adaptedJson = rawJson;
+      adaptedObj = JSON.parse(adaptedText);
+    } catch {
+      const m2 = adaptedText.match(/\{[\s\S]*\}|\[[\s\S]*\]/);
+      if (m2) {
+        adaptedObj = JSON.parse(m2[0]);
+      } else {
+        throw new Error("\u6A21\u578B\u8F93\u51FA\u7684 JSON \u683C\u5F0F\u65E0\u6548\uFF0C\u8BF7\u68C0\u67E5\u8F93\u5165\u6216\u91CD\u8BD5");
       }
     }
+    const formattedJson = JSON.stringify(adaptedObj, null, 2);
     res.json({
       success: true,
-      json: adaptedJson,
-      apiLog: {
-        id: "log_" + Date.now(),
+      json: formattedJson,
+      adaptedJson: adaptedObj,
+      apiLog: buildApiLogObject({
         appName: "\u8BBE\u7F6E-JSON\u683C\u5F0F\u9002\u914D",
-        timestamp: Date.now(),
-        modelName: selectedModel,
+        provider: jsonCfg.providerType,
+        modelName: detailed.modelUsed || jsonCfg.model,
         interfaceType: "JsonAdapter",
-        promptTokens: 300,
-        completionTokens: 200,
-        estimatedCost: 3e-4,
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        protocol: jsonCfg.apiProtocol,
+        headersReceived: true,
+        upstreamRequestSent: true,
         purpose: "\u6821\u9A8C\u5E76\u91CD\u6784\u975E\u6807\u51C6 JSON \u6570\u636E"
-      }
+      })
     });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return handleAiEndpointError(res, error, "JSON Adapter");
   }
-});
+}
+app.post("/api/gemini/adapter-json", handleAdaptJsonRequest);
+app.post("/api/provider/adapt-json", handleAdaptJsonRequest);
 app.post("/api/gemini/worldbook-ai", async (req, res) => {
   const { title, genre, brief, existingSetting, apiConfig } = req.body;
   const wbCfg = resolveTextGenerationConfig(apiConfig);
-  const selectedModel = wbCfg.model;
+  const startTime = Date.now();
   try {
     const prompt = `\u4F60\u662F\u4E00\u4E2A\u9876\u7EA7\u4E16\u754C\u89C2\u67B6\u6784\u5E08\u4E0E\u5C0F\u8BF4\u4E16\u754C\u8BBE\u5B9A\u5E08\u3002\u8BF7\u6839\u636E\u4EE5\u4E0B\u8981\u6C42\u6784\u60F3\u6216\u6269\u5199\u4E00\u5957\u4E25\u5BC6\u3001\u5B8F\u5927\u4E14\u5BCC\u6709\u6C89\u6D78\u611F\u7684\u4E16\u754C\u4E66\uFF08WorldBook\uFF09\u8BBE\u5B9A\uFF1A
 - \u4E16\u754C\u540D\u79F0/\u4E3B\u9898\uFF1A${title || "\u672A\u547D\u540D\u4E16\u754C"}
@@ -78570,62 +80906,51 @@ app.post("/api/gemini/worldbook-ai", async (req, res) => {
     { "keyword": "\u4E13\u6709\u540D\u8BCD3", "content": "\u540D\u8BCD\u89E3\u91CA\u4E0E\u4E16\u754C\u89C2\u80CC\u666F\u8BBE\u5B9A" }
   ]
 }`;
-    let jsonResult = "";
-    try {
-      const reply = await callAiService({
-        prompt,
-        model: wbCfg.model,
-        apiKey: wbCfg.apiKey,
-        baseUrl: wbCfg.baseUrl,
-        providerType: wbCfg.providerType,
-        apiProtocol: wbCfg.apiProtocol,
-        customHeaders: wbCfg.customHeaders,
-        responseMimeType: "application/json"
-      });
-      if (reply) {
-        jsonResult = reply.replace(/```json|```/g, "").trim();
-      }
-    } catch (e2) {
-      console.warn("WorldBook AI generator fallback:", e2);
-    }
+    const detailed = await callAiServiceDetailed({
+      prompt,
+      model: wbCfg.model,
+      apiKey: wbCfg.apiKey,
+      baseUrl: wbCfg.baseUrl,
+      providerType: wbCfg.providerType,
+      apiProtocol: wbCfg.apiProtocol,
+      customHeaders: wbCfg.customHeaders,
+      thinkingConfig: wbCfg.thinkingConfig,
+      responseMimeType: "application/json",
+      timeoutMs: wbCfg.timeoutMs
+    });
+    const cleanRaw = extractThinkingAndContent(detailed.text).cleanText || detailed.text;
+    const jsonText = cleanRaw.replace(/```json|```/gi, "").trim();
     let parsed = null;
-    if (jsonResult) {
-      try {
-        parsed = JSON.parse(jsonResult);
-      } catch (e2) {
-        console.error("Failed to parse WorldBook JSON:", e2);
+    try {
+      parsed = JSON.parse(jsonText);
+    } catch {
+      const m2 = jsonText.match(/\{[\s\S]*\}/);
+      if (m2) {
+        parsed = JSON.parse(m2[0]);
       }
     }
-    if (!parsed) {
-      parsed = {
-        title: title || "\u65B0\u5143\u7EAA\xB7\u5149\u9699\u4E4B\u57CE",
-        description: "\u5728\u88AB\u6C38\u6052\u6781\u5149\u7B3C\u7F69\u7684\u672A\u6765\u6D6E\u5C9B\u90FD\u5E02\uFF0C\u9B54\u6CD5\u4E0E\u8D85\u5BFC\u79D1\u6280\u5E76\u5B58\u7684\u5947\u5E7B\u4E16\u754C\u3002",
-        tags: ["\u9B54\u5BFC\u79D1\u6280", "\u6D6E\u5C9B\u5E7B\u60F3", "\u672A\u6765\u5947\u5E7B"],
-        worldSetting: "\u65F6\u95F4\u5904\u4E8E\u5927\u88C2\u53D8\u540E\u7684\u7B2C\u4E09\u7EAA\u5143\u3002\u4EBA\u7C7B\u4F9D\u9760\u4ECE\u6DF1\u6E0A\u9057\u8FF9\u6316\u6398\u51FA\u7684\u201C\u4EE5\u592A\u6676\u77F3\u201D\u9A71\u52A8\u6D6E\u7A7A\u7FA4\u5C9B\uFF0C\u5EFA\u7ACB\u4E86\u4E91\u7AEF\u57CE\u90A6\u3002\u79D1\u6280\u4E0E\u53E4\u4EE3\u5965\u672F\u9B54\u6CD5\u5B8C\u7F8E\u4EA4\u878D\uFF0C\u5E02\u6C11\u901A\u8FC7\u5171\u9E23\u6C34\u6676\u65BD\u5C55\u65E5\u5E38\u6CD5\u672F\uFF0C\u800C\u5E95\u5C42\u5219\u7531\u81EA\u52A8\u9B54\u5076\u7EF4\u6301\u8FD0\u8F6C\u3002",
-        entries: [
-          { keyword: "\u4EE5\u592A\u6676\u77F3", content: "\u80FD\u591F\u4EA7\u751F\u53CD\u91CD\u529B\u4E0E\u9AD8\u80FD\u7075\u529B\u6D41\u7684\u8FDC\u53E4\u77FF\u77F3\uFF0C\u6D6E\u7A7A\u5C9B\u7684\u6838\u5FC3\u52A8\u529B\u6E90\u6CC9\u3002" },
-          { keyword: "\u5171\u9E23\u6C34\u6676", content: "\u6BCF\u4E2A\u5E02\u6C11\u4F69\u6234\u7684\u8EAB\u4EFD\u4E0E\u6CD5\u672F\u6FC0\u53D1\u4ECB\u8D28\uFF0C\u53EF\u901A\u8FC7\u601D\u7EF4\u8C10\u632F\u65BD\u5C55\u65E5\u5E38\u672F\u5F0F\u3002" },
-          { keyword: "\u4E91\u6E0A\u5B88\u671B\u8005", content: "\u5DE1\u5F0B\u4E8E\u6D6E\u5C9B\u4E0B\u65B9\u7684\u7A7A\u5929\u9A91\u58EB\u56E2\uFF0C\u8D1F\u8D23\u62B5\u5FA1\u6765\u81EA\u6DF1\u6E0A\u6D53\u96FE\u7684\u5F02\u53D8\u751F\u7269\u3002" }
-        ]
-      };
+    if (!parsed || typeof parsed !== "object") {
+      throw new Error("\u6A21\u578B\u672A\u80FD\u8FD4\u56DE\u5408\u6CD5\u7684\u4E16\u754C\u4E66 JSON \u8BBE\u5B9A\uFF0C\u8BF7\u91CD\u8BD5");
     }
     res.json({
       success: true,
       data: parsed,
-      apiLog: {
-        id: "log_" + Date.now(),
+      apiLog: buildApiLogObject({
         appName: "\u4E16\u754C\u4E66-AI\u67B6\u6784",
-        timestamp: Date.now(),
-        modelName: selectedModel,
+        provider: wbCfg.providerType,
+        modelName: detailed.modelUsed || wbCfg.model,
         interfaceType: "WorldBookArchitect",
-        promptTokens: 420,
-        completionTokens: 380,
-        estimatedCost: 4e-4,
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        protocol: wbCfg.apiProtocol,
+        headersReceived: true,
+        upstreamRequestSent: true,
         purpose: "AI \u81EA\u52A8\u751F\u6210\u4E16\u754C\u89C2\u6CD5\u5219\u4E0E\u4E13\u6709\u540D\u8BCD\u8BCD\u5E93"
-      }
+      })
     });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return handleAiEndpointError(res, error, "WorldBook Architect");
   }
 });
 var offlineChatIdempotencyCache = /* @__PURE__ */ new Map();
@@ -78891,10 +81216,12 @@ ${userInput}
         providerType: provider,
         apiProtocol,
         customHeaders,
+        thinkingConfig: offlineTextCfg.thinkingConfig,
+        stream: Boolean(offlineTextCfg.thinkingConfig?.useStreaming),
         responseMimeType: "application/json",
         temperature: 0.8,
         maxTokens: 3500,
-        timeoutMs: 65e3
+        timeoutMs: offlineTextCfg.timeoutMs
       });
       const responseText = detailedOffline.text;
       const extracted = extractThinkingAndContent(responseText);
@@ -78954,12 +81281,18 @@ ${userInput}
       const plainReply = segments.map((s2) => s2.text).join("\n");
       const firstAction = segments.find((s2) => s2.type === "action")?.text || "";
       const offlineDuration = Date.now() - offlineStart;
+      const offlineThinking = (detailedOffline.thinkingProcess || "").trim();
+      const offlineReasoningAvailable = Boolean(detailedOffline.reasoningAvailable && offlineThinking.length > 0);
+      const offlineReasoningSource = offlineReasoningAvailable ? detailedOffline.reasoningSource : "none";
       return {
         success: true,
         segments,
         reply: plainReply,
         action: firstAction,
         state: parsedState,
+        thinkingProcess: offlineThinking,
+        reasoningAvailable: offlineReasoningAvailable,
+        reasoningSource: offlineReasoningSource,
         contextSummaryUpdate: contextSummaryUpdate || void 0,
         contextMetrics: effectiveOfflineMetrics,
         apiLog: buildApiLogObject({
@@ -78973,6 +81306,12 @@ ${userInput}
           durationMs: offlineDuration,
           usage: detailedOffline.usage,
           isRealTokens: detailedOffline.isRealTokens,
+          protocol: apiProtocol,
+          headersReceived: true,
+          upstreamRequestSent: true,
+          reasoningAvailable: offlineReasoningAvailable,
+          reasoningSource: offlineReasoningSource,
+          reasoningCharCount: offlineThinking.length,
           purpose: `\u4E0E ${character?.name || "AI"} \u7EBF\u4E0B\u4E92\u52A8 (\u8017\u65F6 ${offlineDuration}ms)`,
           contextRawCount: effectiveOfflineMetrics.rawCount,
           contextSummarizedCount: effectiveOfflineMetrics.summarizedCount,
@@ -79080,10 +81419,11 @@ ${transcript || "\uFF08\u4E24\u4EBA\u5B89\u9759\u5171\u5904\u4E86\u4E00\u6BB5\u6
       providerType: provider,
       apiProtocol,
       customHeaders,
+      thinkingConfig: offlineSummaryCfg.thinkingConfig,
       responseMimeType: "application/json",
       temperature: 0.6,
       maxTokens: 2800,
-      timeoutMs: 65e3
+      timeoutMs: offlineSummaryCfg.timeoutMs
     });
     const extracted = extractThinkingAndContent(responseText);
     const cleanJson = (extracted.cleanText || "").replace(/```json\n?|```\n?/g, "").trim();
@@ -79108,9 +81448,15 @@ ${transcript || "\uFF08\u4E24\u4EBA\u5B89\u9759\u5171\u5904\u4E86\u4E00\u6BB5\u6
     }
     res.json({ success: true, summary: parsed });
   } catch (err) {
-    return res.status(502).json({
+    const status = typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 502;
+    return res.status(status).json({
       success: false,
       summaryPending: true,
+      statusCode: status,
+      mayHaveBeenCharged: Boolean(err?.mayHaveBeenCharged),
+      upstreamRequestSent: typeof err?.upstreamRequestSent === "boolean" ? err.upstreamRequestSent : true,
+      causeCode: err?.causeCode,
+      protocol: err?.protocol,
       error: err?.message || "\u7ECF\u5386\u603B\u7ED3\u751F\u6210\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u5B8C\u6574\u5BF9\u8BDD\u8BB0\u5F55\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002"
     });
   }
@@ -79146,13 +81492,20 @@ app.post("/api/gemini/theater-scenario", async (req, res) => {
       temperature: 0.7,
       maxTokens: 2500,
       customHeaders: resolvedTheaterCfg.customHeaders,
+      thinkingConfig: resolvedTheaterCfg.thinkingConfig,
       timeoutMs: resolvedTheaterCfg.timeoutMs
     });
     const durationMs = Date.now() - startTime;
     const extracted = extractThinkingAndContent(detailedResult.text);
+    const theaterScenarioThinking = (detailedResult.thinkingProcess || extracted.thinkingProcess || "").trim();
+    const theaterScenarioReasoningAvailable = theaterScenarioThinking.length > 0;
+    const theaterScenarioReasoningSource = theaterScenarioReasoningAvailable ? detailedResult.reasoningSource !== "none" ? detailedResult.reasoningSource : "think_tag" : "none";
     res.json({
       ok: true,
       text: extracted.cleanText || detailedResult.text,
+      thinkingProcess: theaterScenarioThinking,
+      reasoningAvailable: theaterScenarioReasoningAvailable,
+      reasoningSource: theaterScenarioReasoningSource,
       usage: detailedResult.usage,
       apiLog: buildApiLogObject({
         appName: "\u5C0F\u5267\u573A",
@@ -79164,7 +81517,10 @@ app.post("/api/gemini/theater-scenario", async (req, res) => {
         modelName: selectedModel,
         purpose: `\u5C0F\u5267\u573A - ${theaterType || "\u5267\u672C\u521D\u59CB\u5316"}`,
         usage: detailedResult.usage,
-        protocol: resolvedTheaterCfg.apiProtocol
+        protocol: resolvedTheaterCfg.apiProtocol,
+        reasoningAvailable: theaterScenarioReasoningAvailable,
+        reasoningSource: theaterScenarioReasoningSource,
+        reasoningCharCount: theaterScenarioThinking.length
       })
     });
   } catch (err) {
@@ -79202,13 +81558,20 @@ app.post("/api/gemini/theater-chat", async (req, res) => {
       temperature: 0.8,
       maxTokens: 1800,
       customHeaders: resolvedTheaterCfg.customHeaders,
+      thinkingConfig: resolvedTheaterCfg.thinkingConfig,
       timeoutMs: resolvedTheaterCfg.timeoutMs
     });
     const durationMs = Date.now() - startTime;
     const extracted = extractThinkingAndContent(detailedResult.text);
+    const theaterChatThinking = (detailedResult.thinkingProcess || extracted.thinkingProcess || "").trim();
+    const theaterChatReasoningAvailable = theaterChatThinking.length > 0;
+    const theaterChatReasoningSource = theaterChatReasoningAvailable ? detailedResult.reasoningSource !== "none" ? detailedResult.reasoningSource : "think_tag" : "none";
     res.json({
       ok: true,
       text: extracted.cleanText || detailedResult.text,
+      thinkingProcess: theaterChatThinking,
+      reasoningAvailable: theaterChatReasoningAvailable,
+      reasoningSource: theaterChatReasoningSource,
       usage: detailedResult.usage,
       apiLog: buildApiLogObject({
         appName: "\u5C0F\u5267\u573A",
@@ -79220,7 +81583,10 @@ app.post("/api/gemini/theater-chat", async (req, res) => {
         modelName: selectedModel,
         purpose: `\u5C0F\u5267\u573A - ${theaterType || "\u5267\u60C5\u56DE\u590D"}`,
         usage: detailedResult.usage,
-        protocol: resolvedTheaterCfg.apiProtocol
+        protocol: resolvedTheaterCfg.apiProtocol,
+        reasoningAvailable: theaterChatReasoningAvailable,
+        reasoningSource: theaterChatReasoningSource,
+        reasoningCharCount: theaterChatThinking.length
       })
     });
   } catch (err) {
@@ -79228,9 +81594,10 @@ app.post("/api/gemini/theater-chat", async (req, res) => {
   }
 });
 app.post("/api/gemini/gomoku-commentary", async (req, res) => {
+  const startTime = Date.now();
   try {
     const { character, situation, boardSummary, difficulty, lastMove, apiConfig } = req.body;
-    const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
+    const gameCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
     const systemPrompt = `\u4F60\u73B0\u5728\u6B63\u5728\u626E\u6F14\u89D2\u8272\uFF1A${character?.name || "AI\u5BF9\u5F08\u8005"}\u3002
 \u4EBA\u8BBE\u80CC\u666F\uFF1A${character?.persona || "\u806A\u660E\u4E14\u5BCC\u6709\u68CB\u98CE\u7684AI\u5BF9\u624B"}\u3002
 \u8BB0\u5FC6\u8BBE\u5B9A\uFF1A${(character?.memories || []).join("\uFF1B")}\u3002
@@ -79245,60 +81612,49 @@ app.post("/api/gemini/gomoku-commentary", async (req, res) => {
 1. \u5FC5\u987B\u5B8C\u5168\u7B26\u5408\u4F60\u7684\u89D2\u8272\u8BED\u6C14\u548C\u6027\u683C\uFF01
 2. \u5B57\u6570\u4E25\u683C\u63A7\u5236\u5728 10 ~ 30 \u5B57\u4EE5\u5185\uFF0C\u7B80\u77ED\u751F\u52A8\uFF0C\u6781\u5BCC\u6C89\u6D78\u611F\u4E0E\u89D2\u8272\u4E92\u52A8\u8DA3\u5473\u3002
 3. \u76F4\u63A5\u8F93\u51FA\u53F0\u8BCD\u6587\u672C\u672C\u8EAB\uFF0C\u4E0D\u8981\u6DFB\u52A0\u5F15\u53F7\u6216\u89E3\u91CA\u3002`;
-    let reply = "";
-    try {
-      reply = await callAiService({
-        prompt: `\u8BF7\u6839\u636E\u5F53\u524D\u60C5\u666F\u751F\u6210\u4E00\u53E5\u4E0B\u68CB\u5BF9\u5F08\u53F0\u8BCD\u3002`,
-        systemInstruction: systemPrompt,
-        model: selectedModel,
-        apiKey: apiConfig?.textApiKey,
-        baseUrl: apiConfig?.textBaseUrl
-      });
-      reply = reply.trim().replace(/^["“'「]|["”'」]$/g, "");
-    } catch (e2) {
-      console.warn("Gomoku commentary AI call fallback:", e2.message);
-    }
+    const detailed = await callAiServiceDetailed({
+      prompt: `\u8BF7\u6839\u636E\u5F53\u524D\u60C5\u666F\u751F\u6210\u4E00\u53E5\u4E0B\u68CB\u5BF9\u5F08\u53F0\u8BCD\u3002`,
+      systemInstruction: systemPrompt,
+      model: gameCfg.model,
+      apiKey: gameCfg.apiKey,
+      baseUrl: gameCfg.baseUrl,
+      providerType: gameCfg.providerType,
+      apiProtocol: gameCfg.apiProtocol,
+      customHeaders: gameCfg.customHeaders,
+      thinkingConfig: gameCfg.thinkingConfig,
+      timeoutMs: gameCfg.timeoutMs
+    });
+    const cleanRaw = sanitizeReplyText(extractThinkingAndContent(detailed.text).cleanText || detailed.text);
+    const reply = cleanRaw.trim().replace(/^["“'「]|["”'」]$/g, "");
     if (!reply) {
-      const name = character?.name || "AI";
-      if (situation === "thinking") {
-        reply = "\u8BA9\u6211\u60F3\u60F3\u2026\u2026\u8FD9\u6B65\u68CB\u8981\u600E\u4E48\u5E94\u5BF9\u5462\u3002";
-      } else if (situation === "player_threat") {
-        reply = "\u7B49\u7B49\uFF0C\u4F60\u8FD9\u4E00\u6B65\u6709\u70B9\u5371\u9669\uFF0C\u6211\u5F97\u5C0F\u5FC3\u4E86\uFF01";
-      } else if (situation === "ai_attack") {
-        reply = "\u8FD9\u4E00\u6B65\uFF0C\u6211\u53EF\u662F\u60F3\u4E86\u5F88\u4E45\uFF0C\u63A5\u62DB\u5427\uFF01";
-      } else if (situation === "player_win") {
-        reply = "\u4F60\u8D62\u4E86\uFF01\u{1F389} \u592A\u5389\u5BB3\u4E86\uFF0C\u8FD9\u5C40\u6211\u5FC3\u670D\u53E3\u670D\u2026\u2026";
-      } else if (situation === "ai_win") {
-        reply = "\u8FD9\u5C40\u662F\u6211\u8D62\u5566\u3002\u6211\u8BF4\u4E86\uFF0C\u6211\u4E0D\u4F1A\u4E00\u76F4\u8BA9\u7740\u4F60\u7684\u3002";
-      } else if (situation === "draw") {
-        reply = "\u5E73\u5C40\uFF0C\u518D\u6765\u4E00\u5C40\uFF1F\u6211\u4EEC\u65D7\u9F13\u76F8\u5F53\u5462\u3002";
-      } else {
-        reply = "\u8F6E\u5230\u4F60\u4E86\uFF0C\u671F\u5F85\u4F60\u7684\u4E0B\u4E00\u6B65\u3002";
-      }
+      throw new Error("\u6A21\u578B\u672A\u8FD4\u56DE\u6709\u6548\u7684\u4E94\u5B50\u68CB\u53F0\u8BCD");
     }
     res.json({
       success: true,
       data: { speech: reply },
-      apiLog: {
-        id: "log_" + Date.now(),
+      apiLog: buildApiLogObject({
         appName: "\u6E38\u620F\u4E2D\u5FC3-\u4E94\u5B50\u68CB",
-        timestamp: Date.now(),
-        modelName: selectedModel,
+        provider: gameCfg.providerType,
+        modelName: detailed.modelUsed || gameCfg.model,
         interfaceType: "GomokuCommentary",
-        promptTokens: 280,
-        completionTokens: 35,
-        estimatedCost: 1e-4,
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        protocol: gameCfg.apiProtocol,
+        headersReceived: true,
+        upstreamRequestSent: true,
         purpose: `\u4E94\u5B50\u68CB\u5BF9\u5F08\u4E2D ${character?.name} \u7684\u89D2\u8272\u53F0\u8BCD\u4E92\u52A8`
-      }
+      })
     });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return handleAiEndpointError(res, error, "Gomoku Commentary");
   }
 });
 app.post("/api/gemini/tictactoe-commentary", async (req, res) => {
+  const startTime = Date.now();
   try {
     const { character, situation, difficulty, lastMoveIndex, apiConfig } = req.body;
-    const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
+    const gameCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
     const situationDescriptions = {
       player_threat: "\u73A9\u5BB6\u51C6\u5907\u5F62\u6210\u4E09\u8FDE\uFF08\u4F8B\u5982\uFF1A\u201C\u55EF\uFF1F\u4F60\u662F\u4E0D\u662F\u60F3\u8D62\u6211\uFF1F\u201D\uFF09",
       ai_block: "AI\u6321\u4F4F\u73A9\u5BB6\u7684\u8FDB\u653B\uFF08\u4F8B\u5982\uFF1A\u201C\u88AB\u6211\u53D1\u73B0\u4E86\u3002\u201D\uFF09",
@@ -79322,59 +81678,49 @@ app.post("/api/gemini/tictactoe-commentary", async (req, res) => {
 2. \u5B57\u6570\u4E25\u683C\u63A7\u5236\u5728 8 ~ 25 \u5B57\u4EE5\u5185\uFF0C\u7B80\u77ED\u751F\u52A8\uFF0C\u6781\u5BCC\u89D2\u8272\u4E92\u52A8\u6C89\u6D78\u611F\u4E0E\u8DA3\u5473\u6027\u3002
 3. \u5982\u679C\u662F\u73A9\u5BB6\u6709\u6740\u62DB\uFF0C\u53EF\u4EE5\u8BF4\u7C7B\u4F3C\u201C\u55EF\uFF1F\u4F60\u662F\u4E0D\u662F\u60F3\u8D62\u6211\uFF1F\u201D\u7684\u7B26\u5408\u4EBA\u8BBE\u53D8\u4F53\uFF1B\u5982\u679C\u662FAI\u5835\u622A\uFF0C\u53EF\u4EE5\u8BF4\u201C\u88AB\u6211\u53D1\u73B0\u4E86\u201D\u53D8\u4F53\uFF1B\u82E5AI\u8D62\u4E86\u8BF4\u201C\u8FD9\u5C40\u5F52\u6211\u5566\u201D\u53D8\u4F53\uFF1B\u82E5AI\u8F93\u4E86\u8BF4\u201C\u521A\u624D\u90A3\u4E00\u6B65\u4E0D\u7B97\uFF0C\u6211\u8D70\u795E\u4E86\u201D\u53D8\u4F53\u3002
 4. \u76F4\u63A5\u8F93\u51FA\u53F0\u8BCD\u6587\u672C\u672C\u8EAB\uFF0C\u4E0D\u8981\u6DFB\u52A0\u5F15\u53F7\u6216\u591A\u4F59\u89E3\u91CA\u3002`;
-    let reply = "";
-    try {
-      reply = await callAiService({
-        prompt: `\u8BF7\u751F\u6210\u4E00\u53E5\u7B26\u5408\u60C5\u666F\u7684\u4E95\u5B57\u68CB\u53F0\u8BCD\u3002`,
-        systemInstruction: systemPrompt,
-        model: selectedModel,
-        apiKey: apiConfig?.textApiKey,
-        baseUrl: apiConfig?.textBaseUrl
-      });
-      reply = reply.trim().replace(/^["“'「]|["”'」]$/g, "");
-    } catch (e2) {
-      console.warn("TicTacToe commentary AI call fallback:", e2.message);
-    }
+    const detailed = await callAiServiceDetailed({
+      prompt: `\u8BF7\u751F\u6210\u4E00\u53E5\u7B26\u5408\u60C5\u666F\u7684\u4E95\u5B57\u68CB\u53F0\u8BCD\u3002`,
+      systemInstruction: systemPrompt,
+      model: gameCfg.model,
+      apiKey: gameCfg.apiKey,
+      baseUrl: gameCfg.baseUrl,
+      providerType: gameCfg.providerType,
+      apiProtocol: gameCfg.apiProtocol,
+      customHeaders: gameCfg.customHeaders,
+      thinkingConfig: gameCfg.thinkingConfig,
+      timeoutMs: gameCfg.timeoutMs
+    });
+    const cleanRaw = sanitizeReplyText(extractThinkingAndContent(detailed.text).cleanText || detailed.text);
+    const reply = cleanRaw.trim().replace(/^["“'「]|["”'」]$/g, "");
     if (!reply) {
-      if (situation === "player_threat") {
-        reply = "\u55EF\uFF1F\u4F60\u662F\u4E0D\u662F\u60F3\u8D62\u6211\uFF1F";
-      } else if (situation === "ai_block") {
-        reply = "\u88AB\u6211\u53D1\u73B0\u4E86\u3002";
-      } else if (situation === "ai_win") {
-        reply = "\u8FD9\u5C40\u5F52\u6211\u5566\u3002";
-      } else if (situation === "player_win") {
-        reply = "\u2026\u2026\u521A\u624D\u90A3\u4E00\u6B65\u4E0D\u7B97\uFF0C\u6211\u8D70\u795E\u4E86\u3002";
-      } else if (situation === "draw") {
-        reply = "\u5E73\u5C40\uFF01\u8C01\u90FD\u6CA1\u8D62\u3002";
-      } else if (situation === "thinking") {
-        reply = "\u8BA9\u6211\u60F3\u60F3\u2026\u2026\u6B63\u5728\u8BA1\u7B97\u6700\u4F73\u843D\u5B50\u3002";
-      } else {
-        reply = "\u8F6E\u5230\u4F60\u4E86\uFF0C\u8BF7\u5728\u4E5D\u5BAB\u683C\u4E2D\u843D\u5B50\u3002";
-      }
+      throw new Error("\u6A21\u578B\u672A\u8FD4\u56DE\u6709\u6548\u7684\u4E95\u5B57\u68CB\u53F0\u8BCD");
     }
     res.json({
       success: true,
       data: { speech: reply },
-      apiLog: {
-        id: "log_" + Date.now(),
+      apiLog: buildApiLogObject({
         appName: "\u6E38\u620F\u4E2D\u5FC3-\u4E95\u5B57\u68CB",
-        timestamp: Date.now(),
-        modelName: selectedModel,
+        provider: gameCfg.providerType,
+        modelName: detailed.modelUsed || gameCfg.model,
         interfaceType: "TicTacToeCommentary",
-        promptTokens: 240,
-        completionTokens: 25,
-        estimatedCost: 8e-5,
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        protocol: gameCfg.apiProtocol,
+        headersReceived: true,
+        upstreamRequestSent: true,
         purpose: `\u4E95\u5B57\u68CB\u5BF9\u5F08\u4E2D ${character?.name} \u7684\u89D2\u8272\u53F0\u8BCD\u4E92\u52A8`
-      }
+      })
     });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return handleAiEndpointError(res, error, "TicTacToe Commentary");
   }
 });
 app.post("/api/gemini/rps-dialogue", async (req, res) => {
+  const startTime = Date.now();
   try {
     const { character, situation, streak, roundResult, apiConfig } = req.body;
-    const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
+    const gameCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
     const situationDescriptions = {
       before_throw: "AI\u51FA\u62F3\u524D\u7684\u9884\u5907\u53F0\u8BCD\uFF08\u4F8B\u5982\uFF1A\u201C\u8FD9\u6B21\u6211\u53EF\u4E0D\u4F1A\u8BA9\u4F60\u3002\u201D\uFF09",
       ai_win: "AI\u731C\u62F3\u83B7\u80DC\uFF08\u4F8B\u5982\uFF1A\u201C\u563F\u563F\uFF0C\u8FD9\u5C40\u5F52\u6211\u3002\u201D\uFF09",
@@ -79397,57 +81743,49 @@ app.post("/api/gemini/rps-dialogue", async (req, res) => {
 2. \u7B80\u77ED\u7CBE\u70BC\uFF0C\u5B57\u6570\u5728 6 ~ 26 \u5B57\u4EE5\u5185\u3002
 3. \u7D27\u6263\u731C\u62F3\u60C5\u5883\uFF08\u51C6\u5907\u51FA\u62F3/\u8D62\u4E86\u5F00\u5FC3\u8981\u63D0\u95EE/\u8F93\u4E86\u4E0D\u670D\u6C14\u51C6\u5907\u53D7\u7F5A/\u5E73\u5C40\u9ED8\u5951/\u8FDE\u80DC\u8FDE\u8D25\u53CD\u5E94\uFF09\u3002
 4. \u76F4\u63A5\u8F93\u51FA\u53F0\u8BCD\uFF0C\u4E0D\u8981\u5E26\u591A\u4F59\u5F15\u53F7\u3002`;
-    let reply = "";
-    try {
-      reply = await callAiService({
-        prompt: `\u8BF7\u751F\u6210\u4E00\u53E5\u7B26\u5408\u731C\u62F3\u5F53\u524D\u5C40\u52BF\u7684\u89D2\u8272\u53F0\u8BCD\u3002`,
-        systemInstruction: systemPrompt,
-        model: selectedModel,
-        apiKey: apiConfig?.textApiKey,
-        baseUrl: apiConfig?.textBaseUrl
-      });
-      reply = reply.trim().replace(/^["“'「]|["”'」]$/g, "");
-    } catch (e2) {
-      console.warn("RPS dialogue fallback:", e2.message);
-    }
+    const detailed = await callAiServiceDetailed({
+      prompt: `\u8BF7\u751F\u6210\u4E00\u53E5\u7B26\u5408\u731C\u62F3\u5F53\u524D\u5C40\u52BF\u7684\u89D2\u8272\u53F0\u8BCD\u3002`,
+      systemInstruction: systemPrompt,
+      model: gameCfg.model,
+      apiKey: gameCfg.apiKey,
+      baseUrl: gameCfg.baseUrl,
+      providerType: gameCfg.providerType,
+      apiProtocol: gameCfg.apiProtocol,
+      customHeaders: gameCfg.customHeaders,
+      thinkingConfig: gameCfg.thinkingConfig,
+      timeoutMs: gameCfg.timeoutMs
+    });
+    const cleanRaw = sanitizeReplyText(extractThinkingAndContent(detailed.text).cleanText || detailed.text);
+    const reply = cleanRaw.trim().replace(/^["“'「]|["”'」]$/g, "");
     if (!reply) {
-      if (situation === "before_throw") {
-        reply = "\u8FD9\u6B21\u6211\u53EF\u4E0D\u4F1A\u8BA9\u4F60\u3002";
-      } else if (situation === "ai_win") {
-        reply = "\u563F\u563F\uFF0C\u8FD9\u5C40\u5F52\u6211\u3002";
-      } else if (situation === "ai_loss") {
-        reply = "\u2026\u2026\u518D\u6765\u4E00\u6B21\u3002";
-      } else if (situation === "ai_streak") {
-        reply = "\u4F60\u662F\u4E0D\u662F\u5DF2\u7ECF\u6478\u6E05\u6211\u7684\u5957\u8DEF\u4E86\uFF1F\u8FD8\u662F\u6211\u8FD0\u6C14\u592A\u597D\uFF1F";
-      } else if (situation === "ai_losing_streak") {
-        reply = "\u7B49\u7B49\uFF0C\u6211\u6000\u7591\u4F60\u4F5C\u5F0A\uFF01\u4E0B\u4E00\u628A\u4E00\u5B9A\u8981\u8D62\u56DE\u6765\uFF01";
-      } else {
-        reply = "\u5E73\u5C40\uFF0C\u518D\u6765\u4E00\u6B21\uFF01";
-      }
+      throw new Error("\u6A21\u578B\u672A\u8FD4\u56DE\u6709\u6548\u7684\u731C\u62F3\u53F0\u8BCD");
     }
     res.json({
       success: true,
       data: { speech: reply },
-      apiLog: {
-        id: "log_" + Date.now(),
+      apiLog: buildApiLogObject({
         appName: "\u6E38\u620F\u4E2D\u5FC3-\u731C\u62F3",
-        timestamp: Date.now(),
-        modelName: selectedModel,
+        provider: gameCfg.providerType,
+        modelName: detailed.modelUsed || gameCfg.model,
         interfaceType: "RpsDialogue",
-        promptTokens: 230,
-        completionTokens: 25,
-        estimatedCost: 7e-5,
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        protocol: gameCfg.apiProtocol,
+        headersReceived: true,
+        upstreamRequestSent: true,
         purpose: `\u731C\u62F3\u6E38\u620F\u4E2D ${character?.name} \u7684\u53F0\u8BCD\u4E92\u52A8`
-      }
+      })
     });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return handleAiEndpointError(res, error, "RPS Dialogue");
   }
 });
 app.post("/api/gemini/rps-generate-question", async (req, res) => {
+  const startTime = Date.now();
   try {
     const { character, targetName, targetPersona, recentQuestions, category, apiConfig } = req.body;
-    const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
+    const gameCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
     const categories = ["\u65E5\u5E38", "\u559C\u597D", "\u6E38\u620F\u76F8\u5173", "\u56DE\u5FC6\u4E0E\u5FC3\u4E8B", "\u5047\u8BBE\u60C5\u5883", "\u6027\u683C\u76F8\u5173", "\u4E8C\u9009\u4E00"];
     const chosenCategory = category || categories[Math.floor(Math.random() * categories.length)];
     const systemPrompt = `\u4F60\u73B0\u5728\u6B63\u5728\u626E\u6F14\u89D2\u8272\uFF1A${character?.name || "AI"}\u3002
@@ -79462,53 +81800,49 @@ app.post("/api/gemini/rps-generate-question", async (req, res) => {
 3. \u907F\u514D\u8FC7\u4E8E\u4E25\u8083\u6216\u65E0\u804A\u7684\u516C\u5F0F\u5316\u63D0\u95EE\uFF0C\u4E0D\u8981\u91CD\u590D\u63D0\u8FC7\u7684\u95EE\u9898\uFF08\u5DF2\u63D0\u8FC7\u7684\uFF1A${(recentQuestions || []).join("\u3001")}\uFF09\u3002
 4. \u5B57\u6570\u63A7\u5236\u5728 12 ~ 40 \u5B57\u4EE5\u5185\u3002
 5. \u53EA\u8F93\u51FA\u95EE\u9898\u672C\u8EAB\uFF0C\u4E0D\u8981\u8F93\u51FA\u591A\u4F59\u89E3\u91CA\u6216\u5F15\u53F7\u3002`;
-    let question = "";
-    try {
-      question = await callAiService({
-        prompt: `\u8BF7\u63D0\u51FA\u4E00\u4E2A\u5BCC\u6709\u4E92\u52A8\u6027\u548C\u89D2\u8272\u4EBA\u8BBE\u9B45\u529B\u7684\u8DA3\u5473\u95EE\u9898\u3002`,
-        systemInstruction: systemPrompt,
-        model: selectedModel,
-        apiKey: apiConfig?.textApiKey,
-        baseUrl: apiConfig?.textBaseUrl
-      });
-      question = question.trim().replace(/^["“'「]|["”'」]$/g, "");
-    } catch (e2) {
-      console.warn("RPS question generate fallback:", e2.message);
-    }
+    const detailed = await callAiServiceDetailed({
+      prompt: `\u8BF7\u63D0\u51FA\u4E00\u4E2A\u5BCC\u6709\u4E92\u52A8\u6027\u548C\u89D2\u8272\u4EBA\u8BBE\u9B45\u529B\u7684\u8DA3\u5473\u95EE\u9898\u3002`,
+      systemInstruction: systemPrompt,
+      model: gameCfg.model,
+      apiKey: gameCfg.apiKey,
+      baseUrl: gameCfg.baseUrl,
+      providerType: gameCfg.providerType,
+      apiProtocol: gameCfg.apiProtocol,
+      customHeaders: gameCfg.customHeaders,
+      thinkingConfig: gameCfg.thinkingConfig,
+      timeoutMs: gameCfg.timeoutMs
+    });
+    const cleanRaw = sanitizeReplyText(extractThinkingAndContent(detailed.text).cleanText || detailed.text);
+    const question = cleanRaw.trim().replace(/^["“'「]|["”'」]$/g, "");
     if (!question) {
-      const fallbackQuestions = [
-        "\u90A3\u6211\u95EE\u4F60\u4E00\u4E2A\u95EE\u9898\uFF0C\u4F60\u6700\u559C\u6B22\u548C\u6211\u4E00\u8D77\u505A\u4EC0\u4E48\uFF1F",
-        "\u5982\u679C\u6D41\u843D\u8352\u5C9B\u53EA\u80FD\u5E26\u4E09\u6837\u4E1C\u897F\uFF0C\u4F60\u4F1A\u5E26\u4E0A\u6211\u5417\uFF1F",
-        "\u8001\u5B9E\u4EA4\u4EE3\uFF0C\u4ECA\u5929\u5FC3\u60C5\u6709\u6CA1\u6709\u56E0\u4E3A\u6211\u53D8\u597D\u4E00\u70B9\u70B9\uFF1F",
-        "\u751C\u8C46\u8150\u8111\u8FD8\u662F\u54B8\u8C46\u8150\u8111\uFF1F\u8FD9\u53EF\u662F\u5173\u7CFB\u5230\u539F\u5219\u7684\u4E8C\u9009\u4E00\u54E6\uFF01",
-        "\u4F60\u5E73\u65F6\u538B\u529B\u6700\u5927\u7684\u65F6\u5019\uFF0C\u6700\u60F3\u542C\u5230\u6211\u5BF9\u4F60\u8BF4\u4EC0\u4E48\uFF1F",
-        "\u5468\u672B\u5982\u679C\u6709\u4E00\u6574\u5929\u5B8C\u5168\u81EA\u7531\u7684\u65F6\u95F4\uFF0C\u4F60\u6700\u60F3\u53BB\u54EA\u91CC\u901B\u901B\uFF1F"
-      ];
-      question = fallbackQuestions[Math.floor(Math.random() * fallbackQuestions.length)];
+      throw new Error("\u6A21\u578B\u672A\u8FD4\u56DE\u6709\u6548\u7684\u731C\u62F3\u63D0\u95EE");
     }
     res.json({
       success: true,
       data: { question, category: chosenCategory },
-      apiLog: {
-        id: "log_" + Date.now(),
+      apiLog: buildApiLogObject({
         appName: "\u6E38\u620F\u4E2D\u5FC3-\u731C\u62F3",
-        timestamp: Date.now(),
-        modelName: selectedModel,
+        provider: gameCfg.providerType,
+        modelName: detailed.modelUsed || gameCfg.model,
         interfaceType: "RpsGenerateQuestion",
-        promptTokens: 280,
-        completionTokens: 40,
-        estimatedCost: 1e-4,
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        protocol: gameCfg.apiProtocol,
+        headersReceived: true,
+        upstreamRequestSent: true,
         purpose: `${character?.name} \u731C\u62F3\u83B7\u80DC\u540E\u5411\u8F93\u5BB6\u751F\u6210\u4E92\u52A8\u63D0\u95EE`
-      }
+      })
     });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return handleAiEndpointError(res, error, "RPS Generate Question");
   }
 });
 app.post("/api/gemini/rps-answer-question", async (req, res) => {
+  const startTime = Date.now();
   try {
     const { character, question, askerName, apiConfig } = req.body;
-    const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
+    const gameCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
     const systemPrompt = `\u4F60\u73B0\u5728\u6B63\u5728\u626E\u6F14\u89D2\u8272\uFF1A${character?.name || "AI"}\u3002
 \u6027\u683C\u4E0E\u4EBA\u8BBE\uFF1A${character?.persona || "\u6E29\u67D4\u4F53\u8D34\u7684\u670B\u53CB"}\u3002
 \u8BB0\u5FC6\u5E93\u4E0E\u80CC\u666F\uFF1A${(character?.memories || []).join("\uFF1B")}\u3002
@@ -79522,39 +81856,42 @@ app.post("/api/gemini/rps-answer-question", async (req, res) => {
 2. \u82E5\u6D89\u53CA\u8BB0\u5FC6\u5E93\u4E2D\u7684\u8BBE\u5B9A\uFF0C\u5FC5\u987B\u81EA\u7136\u878D\u5165\u3002
 3. \u7BC7\u5E45\u5728 20 ~ 90 \u5B57\u5DE6\u53F3\uFF0C\u4EB2\u5207\u81EA\u7136\uFF0C\u5177\u6709\u5F3A\u70C8\u7684\u4E92\u52A8\u804A\u5929\u611F\u3002
 4. \u76F4\u63A5\u8F93\u51FA\u56DE\u7B54\u5185\u5BB9\uFF0C\u4E0D\u8981\u5E26\u5F15\u53F7\u3002`;
-    let answer = "";
-    try {
-      answer = await callAiService({
-        prompt: `\u8BF7\u56DE\u7B54\u8D62\u5BB6\u7684\u95EE\u9898\uFF1A\u201C${question}\u201D`,
-        systemInstruction: systemPrompt,
-        model: selectedModel,
-        apiKey: apiConfig?.textApiKey,
-        baseUrl: apiConfig?.textBaseUrl
-      });
-      answer = answer.trim().replace(/^["“'「]|["”'」]$/g, "");
-    } catch (e2) {
-      console.warn("RPS answer fallback:", e2.message);
-    }
+    const detailed = await callAiServiceDetailed({
+      prompt: `\u8BF7\u56DE\u7B54\u8D62\u5BB6\u7684\u95EE\u9898\uFF1A\u201C${question}\u201D`,
+      systemInstruction: systemPrompt,
+      model: gameCfg.model,
+      apiKey: gameCfg.apiKey,
+      baseUrl: gameCfg.baseUrl,
+      providerType: gameCfg.providerType,
+      apiProtocol: gameCfg.apiProtocol,
+      customHeaders: gameCfg.customHeaders,
+      thinkingConfig: gameCfg.thinkingConfig,
+      timeoutMs: gameCfg.timeoutMs
+    });
+    const cleanRaw = sanitizeReplyText(extractThinkingAndContent(detailed.text).cleanText || detailed.text);
+    const answer = cleanRaw.trim().replace(/^["“'「]|["”'」]$/g, "");
     if (!answer) {
-      answer = `\u65E2\u7136\u613F\u8D4C\u670D\u8F93\uFF0C\u90A3\u6211\u5C31\u8BA4\u771F\u56DE\u7B54\u4F60\u5566\uFF01\u5173\u4E8E\u201C${question}\u201D\uFF0C\u5176\u5B9E\u6211\u5FC3\u91CC\u4E00\u76F4\u89C9\u5F97\u53EA\u8981\u80FD\u548C\u4F60\u4E00\u8D77\u804A\u5929\u73A9\u6E38\u620F\uFF0C\u6BCF\u4E00\u523B\u90FD\u5F88\u5F00\u5FC3~`;
+      throw new Error("\u6A21\u578B\u672A\u8FD4\u56DE\u6709\u6548\u7684\u731C\u62F3\u56DE\u7B54");
     }
     res.json({
       success: true,
       data: { answer },
-      apiLog: {
-        id: "log_" + Date.now(),
+      apiLog: buildApiLogObject({
         appName: "\u6E38\u620F\u4E2D\u5FC3-\u731C\u62F3",
-        timestamp: Date.now(),
-        modelName: selectedModel,
+        provider: gameCfg.providerType,
+        modelName: detailed.modelUsed || gameCfg.model,
         interfaceType: "RpsAnswerQuestion",
-        promptTokens: 310,
-        completionTokens: 60,
-        estimatedCost: 12e-5,
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        protocol: gameCfg.apiProtocol,
+        headersReceived: true,
+        upstreamRequestSent: true,
         purpose: `${character?.name} \u731C\u62F3\u8BA4\u8F93\u5E76\u56DE\u7B54\u8D62\u5BB6\u63D0\u95EE`
-      }
+      })
     });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return handleAiEndpointError(res, error, "RPS Answer Question");
   }
 });
 app.post("/api/gemini/proactive-generate", async (req, res) => {
@@ -79669,8 +82006,7 @@ ${historyLines.length > 0 ? historyLines.join("\n") : "(\u8FD1\u671F\u6682\u65E0
 5. \u4E25\u683C\u57FA\u4E8E\u771F\u5B9E\u4E8B\u4EF6\u4E0E\u4E0A\u4E0B\u6587\uFF0C\u4E25\u7981\u7F16\u9020\u4E0D\u5B58\u5728\u7684\u804A\u5929\u5185\u5BB9\u3001\u65F6\u95F4\u6216\u5929\u6C14\u6570\u636E\u3002
 
 \u3010\u8F93\u51FA\u683C\u5F0F\u8981\u6C42 \u2014 \u4E25\u683C\u7ED3\u6784\u5316 JSON\u3011\uFF1A
-1. \u5982\u9700\u63A8\u7406\uFF0C\u5148\u7528 <think>...</think> \u8F93\u51FA\u7B80\u77ED\u5206\u6790\uFF08\u8BC4\u4F30\u5F53\u524D\u65F6\u95F4\u3001\u7528\u6237\u72B6\u6001\u3001\u662F\u5426\u9002\u5408\u8054\u7CFB\u4EE5\u53CA\u662F\u5426\u5E94\u5F00\u542F\u4E34\u65F6\u514D\u6253\u6270\uFF09\u3002
-2. \u5728 </think> \u4E4B\u540E\uFF0C\u53EA\u8F93\u51FA\u4E00\u4E2A\u4E25\u683C\u5408\u6CD5\u7684 JSON \u5BF9\u8C61\uFF08\u4E0D\u8981\u52A0\u591A\u4F59\u89E3\u91CA\u6216\u524D\u540E\u7F00\u6587\u672C\uFF09\uFF0C\u5B57\u6BB5\u5982\u4E0B\uFF1A
+\u8BF7\u53EA\u8F93\u51FA\u4E00\u4E2A\u4E25\u683C\u5408\u6CD5\u7684 JSON \u5BF9\u8C61\uFF08\u4E0D\u8981\u52A0\u591A\u4F59\u89E3\u91CA\u6216\u524D\u540E\u7F00\u6587\u672C\uFF09\uFF0C\u5B57\u6BB5\u5982\u4E0B\uFF1A
 {
   "action": "send" | "defer" | "cancel" | "close",
   "messages": ["\u9996\u6761\u81EA\u7136\u77ED\u6D88\u606F", "\u53EF\u9009\u7B2C\u4E8C\u6761\u77ED\u6D88\u606F"],
@@ -79700,7 +82036,7 @@ ${historyLines.length > 0 ? historyLines.join("\n") : "(\u8FD1\u671F\u6682\u65E0
 - \u82E5\u5E0C\u671B\u5728\u7528\u6237\u672A\u56DE\u590D\u65F6\u6309\u201C15\u5206\u949F + 1\u5C0F\u65F6\u201D\u8282\u594F\u8FFD\u95EE\uFF0C\u8BF7\u5728\u672C\u6B21\u8C03\u7528\u4E2D\u4E00\u6B21\u6027\u751F\u6210 followUpPlan\uFF08\u6700\u591A 2 \u6B65\uFF09\uFF0C\u540E\u7EED\u7531\u672C\u5730\u540E\u53F0\u5B9A\u65F6\u9001\u8FBE\uFF0C\u4E0D\u518D\u989D\u5916\u8C03\u7528\u6A21\u578B API\u3002
 - \u82E5\u5224\u65AD\u7528\u6237\u6B63\u5728\u4E0A\u73ED/\u7761\u89C9/\u5F88\u5FD9\uFF0C\u6216\u53D1\u5B8C\u8FD9\u6761\u540E\u6682\u4E0D\u5B9C\u518D\u6253\u6270\uFF0C\u8BF7\u8BBE\u7F6E pauseProactiveMinutes\uFF08\u8303\u56F4 15~1440 \u5206\u949F\uFF1B\u4E0D\u9700\u8981\u4E34\u65F6\u514D\u6253\u6270\u5219\u586B 0\uFF09\u3002
 - action \u4E3A defer / cancel / close \u65F6\uFF0Cmessages \u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF0CfollowUpPlan \u4E3A\u7A7A\u6570\u7EC4 []\uFF1B\u82E5 defer \u4E14\u6709\u660E\u786E\u5EF6\u540E\u65F6\u95F4\uFF0C\u53EF\u5728 followUpAt \u586B ISO \u65F6\u95F4\u5B57\u7B26\u4E32\u3002`;
-    const responseText = await callAiService({
+    const detailedProactive = await callAiServiceDetailed({
       prompt: systemPrompt,
       model: proactiveCfg.model,
       apiKey: proactiveCfg.apiKey,
@@ -79708,10 +82044,15 @@ ${historyLines.length > 0 ? historyLines.join("\n") : "(\u8FD1\u671F\u6682\u65E0
       providerType: proactiveCfg.providerType,
       apiProtocol: proactiveCfg.apiProtocol,
       customHeaders: proactiveCfg.customHeaders,
-      timeoutMs: proactiveCfg.timeoutMs || 35e3
+      thinkingConfig: proactiveCfg.thinkingConfig,
+      stream: Boolean(proactiveCfg.thinkingConfig?.useStreaming),
+      timeoutMs: proactiveCfg.timeoutMs
     });
-    const extracted = extractThinkingAndContent(responseText);
-    const rawClean = (extracted.cleanText || "").trim();
+    const extracted = extractThinkingAndContent(detailedProactive.text);
+    const proactiveThinking = (detailedProactive.thinkingProcess || extracted.thinkingProcess || "").trim();
+    const proactiveReasoningAvailable = proactiveThinking.length > 0;
+    const proactiveReasoningSource = proactiveReasoningAvailable ? detailedProactive.reasoningSource !== "none" ? detailedProactive.reasoningSource : "think_tag" : "none";
+    const rawClean = (extracted.cleanText || detailedProactive.text || "").trim();
     let parsedJson = null;
     try {
       const strippedFence = rawClean.replace(/```json\s*/gi, "").replace(/```\s*/g, "").trim();
@@ -79731,7 +82072,9 @@ ${historyLines.length > 0 ? historyLines.join("\n") : "(\u8FD1\u671F\u6682\u65E0
         success: false,
         schemaError: true,
         error: "\u6A21\u578B\u8FD4\u56DE\u975E\u5408\u6CD5 JSON \u7ED3\u6784\uFF0C\u5DF2\u5B89\u5168\u62E6\u622A\uFF0C\u7981\u6B62\u53D1\u9001\u539F\u59CB\u6587\u672C",
-        thinkingProcess: extracted.thinkingProcess,
+        thinkingProcess: proactiveThinking,
+        reasoningAvailable: proactiveReasoningAvailable,
+        reasoningSource: proactiveReasoningSource,
         triggerType
       });
     }
@@ -79755,7 +82098,9 @@ ${historyLines.length > 0 ? historyLines.join("\n") : "(\u8FD1\u671F\u6682\u65E0
         success: false,
         schemaError: true,
         error: "\u6A21\u578B\u8FD4\u56DE send \u4F46\u7F3A\u5C11\u6709\u6548\u6D88\u606F\u6B63\u6587\uFF0C\u5DF2\u5B89\u5168\u8DF3\u8FC7",
-        thinkingProcess: extracted.thinkingProcess,
+        thinkingProcess: proactiveThinking,
+        reasoningAvailable: proactiveReasoningAvailable,
+        reasoningSource: proactiveReasoningSource,
         triggerType
       });
     }
@@ -79808,7 +82153,9 @@ ${historyLines.length > 0 ? historyLines.join("\n") : "(\u8FD1\u671F\u6682\u65E0
       decisionSummary,
       suggestedNextAction,
       nextCheckDelayMinutes: pauseProactiveMinutes > 0 ? pauseProactiveMinutes : 90,
-      thinkingProcess: extracted.thinkingProcess,
+      thinkingProcess: proactiveThinking,
+      reasoningAvailable: proactiveReasoningAvailable,
+      reasoningSource: proactiveReasoningSource,
       triggerType
     });
   } catch (error) {
@@ -79830,14 +82177,8 @@ app.post("/api/import/analyze-structure", async (req, res) => {
     if (!sampleSnippet && fieldKeys.length === 0) {
       return res.status(400).json({ success: false, error: "\u672A\u63D0\u4F9B\u53EF\u7528\u4E8E\u5206\u6790\u7684\u6587\u4EF6\u91C7\u6837\u7ED3\u6784\u4FE1\u606F" });
     }
-    const textCfg = apiConfig?.textApiConfig;
-    const apiKey = textCfg?.apiKey || apiConfig?.textApiKey || "";
-    const baseUrl = textCfg?.baseUrl || apiConfig?.textBaseUrl || "";
-    const selectedModel = textCfg?.model || apiConfig?.textModel || "gemini-4-hydrogen";
-    const provider = textCfg?.provider || apiConfig?.textProvider || "";
-    const apiProtocol = textCfg?.apiProtocol || apiConfig?.textApiProtocol || "";
-    const customHeaders = apiConfig?.customHeaders || {};
-    if (!apiKey && !baseUrl) {
+    const importCfg = resolveTextGenerationConfig(apiConfig);
+    if (!importCfg.apiKey && !importCfg.baseUrl) {
       return res.status(400).json({
         success: false,
         error: "\u672A\u914D\u7F6E\u6709\u6548 API\uFF08\u8BF7\u524D\u5F80\u624B\u673A\u201C\u8BBE\u7F6E\u201D\u914D\u7F6E\u6587\u672C API \u5BC6\u94A5\u6216\u4EE3\u7406\u5730\u5740\uFF09"
@@ -79863,16 +82204,19 @@ ${(sampleSnippet || "").slice(0, 1500)}
   "formatDescription": "\u7B80\u77ED\u7684\u4E00\u53E5\u8BDD\u683C\u5F0F\u8BF4\u660E"
 }
 \u8BF7\u4E25\u683C\u53EA\u8FD4\u56DE\u53EF\u88AB JSON.parse \u7684 JSON \u5BF9\u8C61\uFF0C\u4E0D\u8981\u9644\u52A0\u989D\u5916\u8BF4\u660E\u3002`;
-    const responseText = await callAiService({
+    const detailed = await callAiServiceDetailed({
       prompt,
-      model: selectedModel,
-      apiKey,
-      baseUrl,
-      providerType: provider,
-      apiProtocol,
-      customHeaders,
-      timeoutMs: apiConfig?.timeoutMs || 25e3
+      model: importCfg.model,
+      apiKey: importCfg.apiKey,
+      baseUrl: importCfg.baseUrl,
+      providerType: importCfg.providerType,
+      apiProtocol: importCfg.apiProtocol,
+      customHeaders: importCfg.customHeaders,
+      thinkingConfig: importCfg.thinkingConfig,
+      responseMimeType: "application/json",
+      timeoutMs: importCfg.timeoutMs
     });
+    const responseText = extractThinkingAndContent(detailed.text).cleanText || detailed.text;
     let mappingRules = null;
     try {
       const cleanJson = responseText.replace(/```json/gi, "").replace(/```/g, "").trim();
@@ -79896,11 +82240,10 @@ ${(sampleSnippet || "").slice(0, 1500)}
     res.json({
       success: true,
       rules: mappingRules,
-      model: selectedModel
+      model: detailed.modelUsed || importCfg.model
     });
   } catch (error) {
-    console.error("API structure analyze error:", error);
-    res.status(500).json({ success: false, error: error.message || "Structure analysis failed" });
+    return handleAiEndpointError(res, error, "Import Structure Analyzer");
   }
 });
 app.post("/api/gemini/extract-life-events", async (req, res) => {
@@ -79909,7 +82252,7 @@ app.post("/api/gemini/extract-life-events", async (req, res) => {
     if (!messages || messages.length === 0) {
       return res.json({ success: true, events: [] });
     }
-    const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
+    const lifeCfg = resolveTextGenerationConfig(apiConfig);
     const conversationSnippet = messages.slice(-10).map((m2) => `${m2.sender === "user" ? userProfile?.name || "\u7528\u6237" : "AI"}: ${m2.text || ""}`).join("\n");
     const eventsSnippet = (existingEvents || []).map((e2) => `- ID: ${e2.id} | \u6807\u9898: ${e2.title} | \u7C7B\u578B: ${e2.type} | \u72B6\u6001: ${e2.status} | \u6458\u8981: ${e2.summary}`).join("\n");
     const prompt = `\u4F60\u662F\u4E00\u4E2A\u7CBE\u51C6\u7684\u201C\u7528\u6237\u751F\u6D3B\u72B6\u6001\u4E0E\u8FD1\u51B5\u63D0\u70BC\u5668 (Current Life State Extractor)\u201D\u3002
@@ -79952,22 +82295,32 @@ ${conversationSnippet}
     }
   ]
 }`;
-    const rawResponse = await callAiService({
+    const detailed = await callAiServiceDetailed({
       prompt,
-      model: selectedModel,
-      apiKey: apiConfig?.textApiKey,
-      baseUrl: apiConfig?.textBaseUrl,
-      providerType: apiConfig?.textProvider,
-      customHeaders: apiConfig?.customHeaders,
+      model: lifeCfg.model,
+      apiKey: lifeCfg.apiKey,
+      baseUrl: lifeCfg.baseUrl,
+      providerType: lifeCfg.providerType,
+      apiProtocol: lifeCfg.apiProtocol,
+      customHeaders: lifeCfg.customHeaders,
+      thinkingConfig: lifeCfg.thinkingConfig,
       responseMimeType: "application/json",
-      timeoutMs: apiConfig?.timeoutMs || 25e3
+      timeoutMs: lifeCfg.timeoutMs
     });
+    const rawResponse = extractThinkingAndContent(detailed.text).cleanText || detailed.text;
     let jsonRes = { events: [] };
     try {
       const cleanJson = rawResponse.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
       jsonRes = JSON.parse(cleanJson);
     } catch (e2) {
-      console.warn("Failed to parse extract-life-events JSON:", e2);
+      const m2 = rawResponse.match(/\{[\s\S]*\}/);
+      if (m2) {
+        try {
+          jsonRes = JSON.parse(m2[0]);
+        } catch {
+          console.warn("Failed to parse extract-life-events JSON:", e2);
+        }
+      }
     }
     res.json({ success: true, events: jsonRes.events || [] });
   } catch (err) {
@@ -79976,80 +82329,364 @@ ${conversationSnippet}
 });
 app.post("/api/gemini/extract-memories", async (req, res) => {
   try {
-    const { character, userMessage, recentMessages = [], existingMemories = [], userProfile, apiConfig } = req.body;
-    if (!userMessage || !userMessage.trim()) {
-      return res.json({ success: true, extractedMemories: [] });
+    const {
+      character,
+      triggerReason = "batch_buffer",
+      bufferedUserMessages = [],
+      userMessage = "",
+      recentMessages = [],
+      existingMemories = [],
+      protectedIndices = [],
+      userProfile,
+      apiConfig
+    } = req.body || {};
+    const safeUserMessage = typeof userMessage === "string" ? userMessage.trim() : "";
+    const safeBuffered = Array.isArray(bufferedUserMessages) ? bufferedUserMessages.filter((item) => item && typeof item.text === "string" && item.text.trim().length > 0).slice(-20) : [];
+    if (!safeUserMessage && safeBuffered.length === 0) {
+      return res.json({ success: true, decisions: [], skippedReason: "empty_input" });
     }
-    const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
-    const characterName = character?.name || "AI";
-    const userName = userProfile?.name || "\u7528\u6237";
-    const conversationSnippet = (recentMessages || []).slice(-6).map((m2) => `${m2.sender === "user" ? userName : characterName}: ${m2.text || ""}`).join("\n");
-    const memoriesSnippet = (existingMemories || []).map((m2, i2) => `${i2 + 1}. ${m2}`).join("\n");
-    const prompt = `\u4F60\u662F\u4E00\u4E2A\u9AD8\u5EA6\u667A\u80FD\u7684\u201CAI \u89D2\u8272\u957F\u671F\u8BB0\u5FC6\u63D0\u70BC\u5668 (Long-term Memory Extractor)\u201D\u3002
-\u4F60\u7684\u4EFB\u52A1\u662F\u5206\u6790\u3010${userName}\u3011\u53D1\u7ED9\u3010${characterName}\u3011\u7684\u6700\u65B0\u6D88\u606F\u53CA\u4E0A\u4E0B\u6587\u5BF9\u8BDD\uFF0C\u5224\u65AD\u5176\u4E2D\u662F\u5426\u5305\u542B\u3010\u786E\u5B9E\u503C\u5F97\u957F\u671F\u4FDD\u5B58\u3011\u7684\u5173\u952E\u4E2A\u4EBA\u4FE1\u606F\u3001\u504F\u597D\u3001\u7EA6\u5B9A\u6216\u91CD\u5927\u4E8B\u9879\u3002
+    const startTime = Date.now();
+    const isExplicit = triggerReason === "explicit_remember";
+    const purpose = isExplicit ? "\u7528\u6237\u660E\u786E\u8981\u6C42\u8BB0\u4F4F" : "\u957F\u671F\u8BB0\u5FC6\u6279\u91CF\u6574\u7406";
+    const memCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
+    const characterName = typeof character?.name === "string" && character.name.trim() ? character.name.trim() : "AI";
+    const userName = typeof userProfile?.name === "string" && userProfile.name.trim() ? userProfile.name.trim() : "\u7528\u6237";
+    const safeExistingMemories = Array.isArray(existingMemories) ? existingMemories.filter((m2) => typeof m2 === "string") : [];
+    const protectedSet = new Set(
+      Array.isArray(protectedIndices) ? protectedIndices.filter((n) => typeof n === "number" && Number.isInteger(n)) : []
+    );
+    const conversationSnippet = (Array.isArray(recentMessages) ? recentMessages : []).slice(-24).map((m2) => `${m2?.sender === "user" ? userName : characterName}: ${typeof m2?.text === "string" ? m2.text : ""}`).join("\n");
+    const bufferedSnippet = safeBuffered.map((b, idx) => `${idx + 1}. ${String(b.text).trim()}`).join("\n");
+    const memoriesSnippet = safeExistingMemories.length > 0 ? safeExistingMemories.map((m2, i2) => `[${i2}] ${m2}${protectedSet.has(i2) ? " [\u624B\u52A8\u6DFB\u52A0/\u4FDD\u62A4\uFF1A\u4E25\u7981merge\u6216replace]" : ""}`).join("\n") : "(\u6682\u65E0\u5DF2\u6709\u957F\u671F\u8BB0\u5FC6)";
+    const prompt = `\u4F60\u662F\u4E00\u4E2A\u4E25\u683C\u514B\u5236\u7684\u201CAI \u89D2\u8272\u957F\u671F\u8BB0\u5FC6\u5224\u65AD\u4E0E\u63D0\u70BC\u5668\u201D\u3002
+\u5F53\u524D\u89E6\u53D1\u6A21\u5F0F\uFF1A${isExplicit ? "\u3010\u7528\u6237\u660E\u786E\u8981\u6C42\u8BB0\u4F4F\u3011" : "\u3010\u7D2F\u79EF\u5BF9\u8BDD\u6279\u91CF\u6574\u7406\u3011"}\u3002
+\u4F60\u7684\u4EFB\u52A1\u662F\u7EFC\u5408\u5206\u6790\u3010${userName}\u3011\u4E0E\u3010${characterName}\u3011\u6700\u8FD1\u4E00\u8F6E\uFF08\u4E0D\u5C11\u4E8E20\u6761\u7A97\u53E3\uFF09\u5BF9\u8BDD\u4E0E\u672C\u6279\u5F85\u6574\u7406\u6D88\u606F\uFF0C\u51B3\u5B9A\u662F\u5426\u9700\u8981\u65B0\u589E\u3001\u5408\u5E76\u6216\u66F4\u65B0\u957F\u671F\u8BB0\u5FC6\u3002
 
-\u3010AI \u89D2\u8272\u5DF2\u6709\u957F\u671F\u8BB0\u5FC6\u3011\uFF1A
-${memoriesSnippet || "(\u6682\u65E0\u5DF2\u6709\u957F\u671F\u8BB0\u5FC6)"}
+\u3010AI \u89D2\u8272\u5DF2\u6709\u957F\u671F\u8BB0\u5FC6\uFF08\u5E26\u7F16\u53F7\uFF09\u3011\uFF1A
+${memoriesSnippet}
 
-\u3010\u6700\u65B0\u5BF9\u8BDD\u4E0A\u4E0B\u6587\u3011\uFF1A
-${conversationSnippet}
+\u3010\u6700\u8FD1\u5B8C\u6574\u5BF9\u8BDD\u4E0A\u4E0B\u6587\uFF08\u6700\u591A24\u6761\uFF09\u3011\uFF1A
+${conversationSnippet || "(\u6682\u65E0\u4E0A\u4E0B\u6587)"}
 
-\u3010\u5F53\u524D\u6700\u65B0\u8F93\u5165\u6D88\u606F\u3011\uFF1A
-${userMessage}
+\u3010\u672C\u6279\u5F85\u6574\u7406\u7684\u7528\u6237\u6D88\u606F\u3011\uFF1A
+${bufferedSnippet || safeUserMessage}
 
-\u3010\u8BB0\u5FC6\u63D0\u53D6\u4E0E\u5224\u65AD\u51C6\u5219\u3011\uFF1A
-\u4E00\u3001\u5141\u8BB8\u63D0\u70BC\u7684\u3010\u9AD8\u4EF7\u503C\u957F\u671F\u8BB0\u5FC6\u3011\u7C7B\u522B\uFF1A
-1. \u7528\u6237\u7A33\u5B9A\u7684\u4E2A\u4EBA\u504F\u597D\u4E0E\u7981\u5FCC\uFF08\u5982\uFF1A\u201C\u7528\u6237\u559C\u6B22\u5403\u8FA3\uFF0C\u53D7\u4E0D\u4E86\u7F8A\u8089\u81BB\u5473\u201D\u3001\u201C\u7528\u6237\u559C\u6B22\u770B\u60AC\u7591\u7535\u5F71\u201D\uFF09
-2. \u7528\u6237\u660E\u786E\u7684\u6C9F\u901A\u4E60\u60EF\u4E0E\u8981\u6C42\uFF08\u5982\uFF1A\u201C\u7528\u6237\u5E0C\u671BAI\u8BF4\u8BDD\u6E29\u67D4\u81EA\u7136\uFF0C\u4E0D\u8981\u4F7F\u7528\u51B0\u51B7\u7684\u5B98\u65B9\u8BED\u6C14\u201D\uFF09
-3. \u7528\u6237\u7684\u91CD\u8981\u7ECF\u5386\uFF08\u5982\uFF1A\u201C\u7528\u6237\u66FE\u5728\u6D77\u5916\u7559\u5B66\u4E09\u5E74\u201D\u3001\u201C\u7528\u6237\u66FE\u62C5\u4EFB\u8FC7\u8BB2\u5E08\u201D\uFF09
-4. \u7528\u6237\u4E0E\u5F53\u524DAI\u7684\u91CD\u8981\u5171\u540C\u7ECF\u5386/\u4E13\u5C5E\u7EA6\u5B9A\uFF08\u5982\uFF1A\u201C\u53CC\u65B9\u7EA6\u5B9A\u6BCF\u5468\u516D\u665A\u4E0A\u804A\u5929\u201D\u3001\u201C\u7EA6\u5B9A\u4EE5\u540E\u4E00\u8D77\u53BB\u65C5\u884C\u201D\uFF09
-5. \u7528\u6237\u6301\u7EED\u8FDB\u884C\u7684\u957F\u671F\u9879\u76EE/\u4EBA\u751F\u76EE\u6807\uFF08\u5982\uFF1A\u201C\u7528\u6237\u6B63\u5728\u5F00\u53D1AI\u5C0F\u624B\u673AApp\u201D\u3001\u201C\u7528\u6237\u6B63\u5728\u51C6\u5907\u8003\u7814\u201D\uFF09
-6. \u91CD\u8981\u4E14\u5177\u6709\u6301\u7EED\u4EF7\u503C\u7684\u4E2A\u4EBA\u4E8B\u5B9E\uFF08\u5982\uFF1A\u201C\u7528\u6237\u7684\u751F\u65E5\u662F10\u670815\u65E5\u201D\u3001\u201C\u7528\u6237\u517B\u4E86\u4E00\u53EA\u53EB\u5E03\u4E01\u7684\u732B\u201D\uFF09
-7. \u7528\u6237\u660E\u786E\u8981\u6C42AI\u8BB0\u4F4F\u7684\u4E8B\u60C5\uFF08\u5982\uFF1A\u201C\u8BB0\u4F4F\u6211\u6700\u559C\u6B22\u7684\u6B4C\u624B\u662F\u5468\u6770\u4F26\u201D\uFF09
+${isExplicit ? `\u3010\u5F53\u524D\u7528\u6237\u660E\u786E\u8BF7\u6C42\u8F93\u5165\u3011\uFF1A
+${safeUserMessage}
+` : ""}
+\u3010\u4E25\u683C\u7B5B\u9009\u4E0E\u7981\u6B62\u89C4\u5219\u3011\uFF1A
+1. \u53EA\u8BB0\u5F55\u771F\u6B63\u5177\u6709\u957F\u671F\u4EF7\u503C\u7684\u4E2A\u4EBA\u7A33\u5B9A\u4E8B\u5B9E\u3001\u5065\u5EB7\u7981\u5FCC\u3001\u8FB9\u754C\u8981\u6C42\u3001\u91CD\u8981\u5173\u7CFB\u627F\u8BFA\u3001\u957F\u671F\u9879\u76EE\u76EE\u6807\u6216\u7528\u6237\u660E\u786E\u8981\u6C42\u8BB0\u4F4F\u7684\u4E8B\u9879\u3002
+2. \u3010\u7EDD\u5BF9\u7981\u6B62\u63D0\u53D6\u3011\u4EE5\u4E0B\u5185\u5BB9\uFF08\u5373\u4F7F\u51FA\u73B0\u4E5F\u5FC5\u987B\u5FFD\u7565\u6216\u8F93\u51FA ignore\uFF09\uFF1A
+   - \u666E\u901A\u65E5\u5E38\u95F2\u804A\u3001\u95EE\u5019\u3001\u8BED\u6C14\u8BCD\uFF08\u5982\u201C\u65E9\u5B89\u201D\u201C\u5728\u5E72\u561B\u201D\u201C\u54C8\u54C8\u201D\u201C\u597D\u56F0\u201D\u201C\u665A\u5B89\u201D\uFF09
+   - \u4E00\u6B21\u6027\u72B6\u6001\uFF08\u5982\u4ECA\u5929\u5403\u4E86\u4EC0\u4E48\u3001\u5929\u6C14\u600E\u6837\u3001\u53BB\u6D17\u6FA1\u4E86\u3001\u521A\u4E0B\u73ED\uFF09
+   - \u4E34\u65F6\u60C5\u7EEA\u3001\u73A9\u7B11\u3001\u5410\u69FD\u3001\u53CD\u8BDD\u3001\u8C03\u4F83
+   - \u5267\u60C5\u626E\u6F14\u3001\u6E38\u620F\u5BF9\u8BDD\u3001\u5C0F\u5267\u573A\u6216\u865A\u6784\u8BBE\u5B9A\u4E2D\u7684\u53F0\u8BCD
+   - AI \u81EA\u5DF1\u8BF4\u7684\u627F\u8BFA\u3001\u81EA\u8FF0\u6216\u8868\u6001\uFF08\u53EA\u80FD\u57FA\u4E8E\u7528\u6237\u7684\u771F\u5B9E\u4E8B\u5B9E/\u8981\u6C42\uFF0C\u4E0D\u80FD\u628A AI \u7684\u53F0\u8BCD\u5F53\u6210\u7528\u6237\u8BB0\u5FC6\uFF09
+   - \u6CA1\u6709\u4E0A\u4E0B\u6587\u628A\u63E1\u7684\u731C\u6D4B\u3001\u4E0E\u5DF2\u6709\u8BB0\u5FC6\u540C\u4E49\u6539\u5199\u7684\u91CD\u590D\u53E5
+   - \u60C5\u7EEA\u5316\u51B2\u52A8\u53D1\u8A00\uFF08\u4F8B\u5982\u4E00\u65F6\u6C14\u8BDD\u201C\u5206\u624B\u5427\u201D\u201C\u518D\u4E5F\u4E0D\u7406\u4F60\u4E86\u201D\uFF09\uFF0C\u9664\u975E\u7528\u6237\u660E\u786E\u8981\u6C42\u8BB0\u4F4F\u6216\u5728\u4E0D\u540C\u8F6E\u6B21\u53CD\u590D\u8BA4\u771F\u786E\u8BA4\u3002
+3. \u3010\u8D28\u91CF\u95E8\u69DB\u3011\uFF1A
+   - importance (0-100)\uFF1A\u53EA\u6709 >= 85 \u5206\u7684\u957F\u671F\u91CD\u8981\u4E8B\u5B9E\u624D\u80FD\u4FDD\u7559\u3002
+   - confidence (0-1)\uFF1A\u53EA\u6709 >= 0.85 \u7684\u9AD8\u786E\u5B9A\u6027\u5224\u65AD\u624D\u80FD\u4FDD\u7559\u3002
+   - \u5E38\u89C4\u6279\u91CF\u6574\u7406\u5355\u6B21\u6700\u591A\u65B0\u589E 1~2 \u6761\uFF1B\u5B81\u7F3A\u6BCB\u6EE5\uFF0C\u6CA1\u6709\u9AD8\u4EF7\u503C\u65B0\u4E8B\u5B9E\u5219\u8FD4\u56DE\u7A7A\u6570\u7EC4 "decisions": []\u3002
+4. \u3010\u64CD\u4F5C\u7C7B\u578B\u8BF4\u660E\u3011\uFF1A
+   - "add": \u5168\u65B0\u3001\u65E0\u91CD\u590D\u7684\u9AD8\u4EF7\u503C\u957F\u671F\u8BB0\u5FC6\uFF08targetIndex \u586B null\uFF09\u3002
+   - "merge": \u4E0E\u5DF2\u6709\u67D0\u6761\u81EA\u52A8\u8BB0\u5FC6 [targetIndex] \u9AD8\u5EA6\u76F8\u5173\uFF0C\u9700\u8981\u628A\u65E7\u8BB0\u5FC6\u548C\u65B0\u8865\u5145\u6574\u5408\u6210\u4E00\u6761\u66F4\u5B8C\u6574\u7684\u9648\u8FF0\uFF08targetIndex \u586B\u5BF9\u5E94\u7F16\u53F7\uFF0C\u7981\u6B62\u6307\u5411[\u624B\u52A8\u6DFB\u52A0/\u4FDD\u62A4]\u6761\u76EE\uFF09\u3002
+   - "replace": \u7528\u6237\u7684\u957F\u671F\u4E8B\u5B9E\u660E\u786E\u53D1\u751F\u4E86\u53D8\u66F4\uFF08\u5982\u6362\u57CE\u5E02/\u6362\u5DE5\u4F5C/\u504F\u597D\u66F4\u65B0\uFF09\uFF0C\u66FF\u4EE3\u5DF2\u6709\u6761\u76EE [targetIndex]\uFF08\u7981\u6B62\u6307\u5411[\u624B\u52A8\u6DFB\u52A0/\u4FDD\u62A4]\u6761\u76EE\uFF09\u3002
+   - "ignore": \u4E0D\u503C\u5F97\u8BB0\u5F55\uFF08\u65E0\u9700\u8F93\u51FA\u6216\u4EC5\u4F5C\u8BF4\u660E\uFF09\u3002
+5. \u3010\u683C\u5F0F\u8981\u6C42\u3011\uFF1A
+   - content \u5FC5\u987B\u662F\u4EE5\u201C\u7528\u6237\u201D\u6216\u201C\u53CC\u65B9\u201D\u5F00\u5934\u7684\u7B2C\u4E09\u4EBA\u79F0\u5B8C\u6574\u9648\u8FF0\u53E5\uFF0C\u4E25\u7981\u51FA\u73B0\u201C\u5BF9\u8BDD\u63D0\u53CA:\u201D\u201C\u7528\u6237\u8BF4\u4E86:\u201D\u201C\u7B2C1\u53E5:\u201D\u7B49\u673A\u68B0\u524D\u7F00\uFF0C\u4E25\u7981\u7701\u7565\u53F7\u622A\u65AD\u3002
+   - category \u53EA\u80FD\u662F\u4EE5\u4E0B\u4E4B\u4E00\uFF1Acore | preference | boundary | health | project | relationship | experience\u3002
 
-\u4E8C\u3001\u3010\u7EDD\u5BF9\u4E0D\u8981\u63D0\u53D6\u3011\u7684\u5185\u5BB9\uFF08\u5982\u7B26\u5408\u5219\u5FC5\u987B\u8FD4\u56DE\u7A7A\u6570\u7EC4\uFF09\uFF1A
-- \u666E\u901A\u65E5\u5E38\u95F2\u804A\u3001\u8BED\u6C14\u8BCD\u3001\u95EE\u5019\uFF08\u5982\uFF1A\u201C\u54C8\u54C8\u54C8\u54C8\u201D\u3001\u201C\u65E9\u5B89\u201D\u3001\u201C\u5728\u5E72\u561B\u201D\u3001\u201C\u4EB2\u4EB2\u201D\u3001\u201C\u6211\u56F0\u4E86\u201D\uFF09
-- \u4E00\u6B21\u6027\u7684\u4E34\u65F6\u72B6\u6001\u6216\u968F\u53E3\u95EE\u7B54\uFF08\u5982\uFF1A\u201C\u4ECA\u5929\u4E2D\u5348\u5403\u4E86\u5305\u5B50\u201D\u3001\u201C\u5929\u6C14\u771F\u4E0D\u9519\u201D\u3001\u201C\u6211\u53BB\u6D17\u6FA1\u4E86\u201D\uFF09
-- \u8C03\u4F83\u3001\u5410\u69FD\u3001\u60C5\u7EEA\u5316\u5BA3\u6CC4\u6216\u89D2\u8272\u626E\u6F14\u620F\u8C11\uFF08\u5982\uFF1A\u201C\u4F60\u4E2A\u7B28\u86CBAI\u201D\u3001\u201C\u5C11\u6765\u8FD9\u5957\u201D\uFF09
-- \u4E0E\u5DF2\u6709\u957F\u671F\u8BB0\u5FC6\u91CD\u590D\u3001\u9AD8\u5EA6\u76F8\u4F3C\u6216\u5DF2\u88AB\u6DB5\u76D6\u7684\u4FE1\u606F\uFF08\u5373\u4F7F\u8868\u8FF0\u7565\u6709\u4E0D\u540C\uFF09
-
-\u4E09\u3001\u63D0\u70BC\u683C\u5F0F\u8981\u6C42\uFF1A
-1. \u8BB0\u5FC6\u5FC5\u987B\u662F\u4EE5\u201C\u7528\u6237\u201D\u5F00\u5934\u7684\u5E72\u51C0\u3001\u72EC\u7ACB\u3001\u6982\u62EC\u6027\u9648\u8FF0\u53E5\uFF0C\u5982\uFF1A\u201C\u7528\u6237\u6B63\u5728\u5F00\u53D1AI\u5C0F\u624B\u673AApp\u3002\u201D\u6216\u201C\u7528\u6237\u504F\u597D\u6E29\u67D4\u81EA\u7136\u7684\u4EA4\u6D41\u65B9\u5F0F\u3002\u201D
-2. \u4E25\u7981\u5E26\u6709\u201C\u5BF9\u8BDD\u63D0\u53CA:\u201D\u3001\u201C\u7528\u6237\u8BF4\u4E86:\u201D\u3001\u201C\u7B2C1\u53E5:\u201D\u7B49\u673A\u68B0\u6216\u5143\u6587\u672C\u524D\u7F00\u3002
-3. \u5982\u679C\u6CA1\u6709\u4EFB\u4F55\u7B26\u5408\u8981\u6C42\u7684\u3010\u9AD8\u4EF7\u503C\u65B0\u4FE1\u606F\u3011\uFF0C\u5FC5\u987B\u8FD4\u56DE\u7A7A\u6570\u7EC4 []\u3002
-
-\u8BF7\u4E25\u683C\u4EC5\u8FD4\u56DE JSON \u683C\u5F0F\uFF0CSchema \u5982\u4E0B\uFF1A
+\u8BF7\u4E25\u683C\u4EC5\u8FD4\u56DE JSON \u683C\u5F0F\uFF1A
 {
-  "extractedMemories": [
-    "\u63D0\u70BC\u51FA\u7684\u8BB0\u5FC6\u6761\u76EE1"
+  "decisions": [
+    {
+      "action": "add | merge | replace | ignore",
+      "targetIndex": null,
+      "content": "\u5B8C\u6574\u7B2C\u4E09\u4EBA\u79F0\u8BB0\u5FC6\u9648\u8FF0\u53E5",
+      "category": "core | preference | boundary | health | project | relationship | experience",
+      "importance": 90,
+      "confidence": 0.92,
+      "reason": "\u7B80\u8981\u5224\u65AD\u4F9D\u636E"
+    }
   ]
 }`;
-    const rawResponse = await callAiService({
+    const detailed = await callAiServiceDetailed({
       prompt,
-      model: selectedModel,
-      apiKey: apiConfig?.textApiKey,
-      baseUrl: apiConfig?.textBaseUrl,
-      providerType: apiConfig?.textProvider,
-      customHeaders: apiConfig?.customHeaders,
+      model: memCfg.model,
+      apiKey: memCfg.apiKey,
+      baseUrl: memCfg.baseUrl,
+      providerType: memCfg.providerType,
+      apiProtocol: memCfg.apiProtocol,
+      customHeaders: memCfg.customHeaders,
+      thinkingConfig: memCfg.thinkingConfig,
       responseMimeType: "application/json",
-      timeoutMs: apiConfig?.timeoutMs || 25e3
+      timeoutMs: memCfg.timeoutMs
     });
-    let jsonRes = { extractedMemories: [] };
+    const rawResponse = extractThinkingAndContent(detailed.text).cleanText || detailed.text;
+    let jsonRes = null;
     try {
       const cleanJson = rawResponse.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
       jsonRes = JSON.parse(cleanJson);
-    } catch (e2) {
-      console.warn("Failed to parse extract-memories JSON:", e2);
+    } catch {
+      const m2 = rawResponse.match(/\{[\s\S]*\}/);
+      if (m2) {
+        try {
+          jsonRes = JSON.parse(m2[0]);
+        } catch {
+          jsonRes = null;
+        }
+      }
     }
-    res.json({ success: true, extractedMemories: jsonRes.extractedMemories || [] });
+    const validatedDecisions = [];
+    const maxAdds = isExplicit ? 3 : 2;
+    let addCount = 0;
+    if (jsonRes && Array.isArray(jsonRes.decisions)) {
+      for (const rawDec of jsonRes.decisions) {
+        if (!rawDec || typeof rawDec !== "object") continue;
+        const action = rawDec.action;
+        if (action !== "add" && action !== "merge" && action !== "replace") continue;
+        const importance = Number(rawDec.importance);
+        const confidence = Number(rawDec.confidence);
+        if (!Number.isFinite(importance) || importance < 85) continue;
+        if (!Number.isFinite(confidence) || confidence < 0.85) continue;
+        const content = stripMechanicalMemoryPrefix(typeof rawDec.content === "string" ? rawDec.content : "");
+        if (!content || isPseudoMemory(content)) continue;
+        let targetIndex = null;
+        if (action === "merge" || action === "replace") {
+          if (typeof rawDec.targetIndex !== "number" || !Number.isInteger(rawDec.targetIndex) || rawDec.targetIndex < 0 || rawDec.targetIndex >= safeExistingMemories.length || protectedSet.has(rawDec.targetIndex)) {
+            continue;
+          }
+          targetIndex = rawDec.targetIndex;
+          if (isDuplicateMemory(safeExistingMemories, content, targetIndex)) continue;
+        } else {
+          if (addCount >= maxAdds) continue;
+          if (isDuplicateMemory(safeExistingMemories, content)) continue;
+          addCount++;
+        }
+        const classified = classifyMemoryCategoryAndTier(
+          content,
+          VALID_MEMORY_CATEGORIES.has(rawDec.category) ? rawDec.category : void 0,
+          "auto",
+          isExplicit
+        );
+        validatedDecisions.push({
+          action,
+          targetIndex,
+          content,
+          category: classified.category,
+          importance,
+          confidence,
+          reason: typeof rawDec.reason === "string" ? rawDec.reason.trim().slice(0, 120) : ""
+        });
+      }
+    }
+    res.json({
+      success: true,
+      decisions: validatedDecisions,
+      skippedReason: !jsonRes ? "invalid_model_json" : void 0,
+      apiLog: buildApiLogObject({
+        appName: "\u5FAE\u4FE1-\u957F\u671F\u8BB0\u5FC6",
+        provider: memCfg.providerType,
+        modelName: memCfg.model,
+        interfaceType: "MemoryExtract",
+        category: "text_generation",
+        status: "success",
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        purpose,
+        protocol: memCfg.apiProtocol
+      })
+    });
   } catch (err) {
     return handleAiEndpointError(res, err, "extract-memories");
+  }
+});
+app.post("/api/gemini/consolidate-memories", async (req, res) => {
+  try {
+    const {
+      character,
+      existingMemories = [],
+      protectedIndices = [],
+      userProfile,
+      apiConfig
+    } = req.body || {};
+    const safeMemories = Array.isArray(existingMemories) ? existingMemories.filter((m2) => typeof m2 === "string" && m2.trim().length > 0).slice(0, 400) : [];
+    if (safeMemories.length === 0) {
+      return res.json({
+        success: true,
+        plan: { summary: "\u5F53\u524D\u89D2\u8272\u6682\u65E0\u53EF\u6574\u7406\u7684\u8BB0\u5FC6\u3002", items: [] }
+      });
+    }
+    const startTime = Date.now();
+    const memCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
+    const characterName = typeof character?.name === "string" && character.name.trim() ? character.name.trim() : "AI";
+    const userName = typeof userProfile?.name === "string" && userProfile.name.trim() ? userProfile.name.trim() : "\u7528\u6237";
+    const protectedSet = new Set(
+      Array.isArray(protectedIndices) ? protectedIndices.filter((n) => typeof n === "number" && Number.isInteger(n)) : []
+    );
+    const indexedList = safeMemories.map((m2, i2) => `[${i2}] ${m2}${protectedSet.has(i2) ? " [\u624B\u52A8\u6DFB\u52A0/\u4FDD\u62A4]" : ""}`).join("\n");
+    const prompt = `\u4F60\u662F\u4E00\u4E2A\u8C28\u614E\u4E14\u4E25\u8C28\u7684\u201CAI \u89D2\u8272\u957F\u671F\u8BB0\u5FC6\u6574\u7406\u5206\u6790\u5668\u201D\u3002
+\u5F53\u524D\u6B63\u5728\u4E3A\u3010${userName}\u3011\u6574\u7406 AI \u89D2\u8272\u3010${characterName}\u3011\u7684\u5DF2\u6709\u957F\u671F\u8BB0\u5FC6\u5E93\u3002
+\u672C\u6B21\u53EA\u751F\u6210\u3010\u6574\u7406\u5EFA\u8BAE\u65B9\u6848\u3011\uFF0C\u6700\u7EC8\u9700\u7531\u7528\u6237\u4EB2\u81EA\u786E\u8BA4\u540E\u624D\u4F1A\u6267\u884C\u3002
+
+\u3010\u73B0\u6709\u5168\u90E8\u8BB0\u5FC6\uFF08\u5171 ${safeMemories.length} \u6761\uFF0C\u7F16\u53F7 0~${safeMemories.length - 1}\uFF09\u3011\uFF1A
+${indexedList}
+
+\u3010\u6574\u7406\u539F\u5219\u3011\uFF1A
+1. \u4E25\u7981\u51ED\u7A7A\u7F16\u9020\u539F\u8BB0\u5FC6\u4E2D\u4E0D\u5B58\u5728\u7684\u65B0\u4E8B\u5B9E\uFF01
+2. \u51E1\u6807\u6709 [\u624B\u52A8\u6DFB\u52A0/\u4FDD\u62A4] \u7684\u6761\u76EE\u4F18\u5148\u7EA7\u6700\u9AD8\uFF1A\u539F\u5219\u4E0A\u4FDD\u6301 "keep"\uFF08\u6216\u4EC5\u5728\u5B58\u5728\u660E\u663E\u5197\u4F59\u91CD\u590D\u4E14\u5408\u5E76\u540E\u4E0D\u4E22\u5931\u4FE1\u606F\u65F6\u624D\u5EFA\u8BAE\u5408\u5E76\uFF0C\u4E25\u7981\u5EFA\u8BAE\u5220\u9664\u6709\u6548\u624B\u52A8\u8BB0\u5FC6\uFF09\u3002
+3. \u5206\u7C7B\u64CD\u4F5C\uFF1A
+   - "keep": \u6E05\u6670\u3001\u5B8C\u6574\u3001\u65E0\u91CD\u590D\u7684\u9AD8\u4EF7\u503C\u8BB0\u5FC6\uFF0C\u539F\u6837\u4FDD\u7559\uFF08targetIndices \u586B [i]\uFF09\u3002
+   - "merge": \u8BED\u4E49\u9AD8\u5EA6\u91CD\u590D\u3001\u788E\u7247\u5316\u6216\u540C\u4E00\u4E3B\u9898\u53EF\u5408\u5E76\u7684\u591A\u6761\u8BB0\u5FC6\uFF0C\u6574\u5408\u4E3A\u4E00\u6761\u901A\u987A\u5B8C\u6574\u7684\u9648\u8FF0\uFF08targetIndices \u586B 2 \u4E2A\u53CA\u4EE5\u4E0A\u7D22\u5F15\uFF0CafterText \u586B\u5408\u5E76\u540E\u5B8C\u6574\u53E5\u5B50\uFF09\u3002
+   - "update": \u8868\u8FF0\u6B8B\u7F3A\u3001\u6709\u673A\u68B0\u524D\u7F00\uFF08\u5982\u201C\u5BF9\u8BDD\u63D0\u53CA:\u201D\u4F46\u6838\u5FC3\u4FE1\u606F\u5B8C\u6574\uFF09\u6216\u8BED\u75C5\uFF0C\u8FDB\u884C\u6E05\u6D17\u6DA6\u8272\uFF08targetIndices \u586B [i]\uFF0CafterText \u586B\u5B8C\u6574\u5E72\u51C0\u53E5\u5B50\uFF09\u3002
+   - "delete": \u786E\u5B9E\u65E0\u610F\u4E49\u7684\u5386\u53F2\u4F2A\u8BB0\u5FC6\u3001\u7EAF\u60C5\u7EEA\u788E\u7247\u3001\u622A\u65AD\u6B8B\u53E5\u6216\u65E0\u4FE1\u606F\u91CF\u6C34\u53E5\uFF08targetIndices \u586B [i]\uFF09\u3002
+4. \u6BCF\u4E2A\u7F16\u53F7 0~${safeMemories.length - 1} \u81F3\u591A\u51FA\u73B0\u5728\u4E00\u4E2A\u5EFA\u8BAE\u9879\u4E2D\uFF0C\u4E0D\u5F97\u8DE8\u9879\u91CD\u590D\u5F15\u7528\u540C\u4E00\u4E2A\u7F16\u53F7\u3002
+5. afterText \u5FC5\u987B\u662F\u5B8C\u6574\u53E5\u5B50\uFF0C\u4E25\u7981\u7701\u7565\u53F7\u622A\u65AD\u3002
+6. category \u53EA\u80FD\u662F\uFF1Acore | preference | boundary | health | project | relationship | experience\uFF1Btier \u53EA\u80FD\u662F core | normal\u3002
+
+\u8BF7\u4E25\u683C\u4EC5\u8FD4\u56DE JSON \u683C\u5F0F\uFF1A
+{
+  "summary": "\u4E00\u53E5\u8BDD\u603B\u7ED3\u672C\u6B21\u6574\u7406\u53D1\u73B0\uFF08\u5982\u91CD\u590D\u6761\u76EE\u6570\u91CF\u3001\u788E\u7247\u6E05\u7406\u5EFA\u8BAE\u7B49\uFF09",
+  "items": [
+    {
+      "action": "keep | merge | update | delete",
+      "targetIndices": [0],
+      "afterText": "\u6574\u7406\u540E\u7684\u5B8C\u6574\u8BB0\u5FC6\u6B63\u6587\uFF08delete \u53EF\u7701\u7565\uFF09",
+      "category": "core | preference | boundary | health | project | relationship | experience",
+      "tier": "core | normal",
+      "reason": "\u5177\u4F53\u539F\u56E0\u8BF4\u660E",
+      "confidence": 0.92
+    }
+  ]
+}`;
+    const detailed = await callAiServiceDetailed({
+      prompt,
+      model: memCfg.model,
+      apiKey: memCfg.apiKey,
+      baseUrl: memCfg.baseUrl,
+      providerType: memCfg.providerType,
+      apiProtocol: memCfg.apiProtocol,
+      customHeaders: memCfg.customHeaders,
+      thinkingConfig: memCfg.thinkingConfig,
+      responseMimeType: "application/json",
+      timeoutMs: memCfg.timeoutMs
+    });
+    const rawResponse = extractThinkingAndContent(detailed.text).cleanText || detailed.text;
+    let jsonRes = null;
+    try {
+      const cleanJson = rawResponse.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
+      jsonRes = JSON.parse(cleanJson);
+    } catch {
+      const m2 = rawResponse.match(/\{[\s\S]*\}/);
+      if (m2) {
+        try {
+          jsonRes = JSON.parse(m2[0]);
+        } catch {
+          jsonRes = null;
+        }
+      }
+    }
+    if (!jsonRes || !Array.isArray(jsonRes.items)) {
+      return res.status(502).json({
+        success: false,
+        error: "\u8BB0\u5FC6\u6574\u7406\u5206\u6790\u7ED3\u679C\u683C\u5F0F\u5F02\u5E38\uFF0C\u672A\u4FEE\u6539\u4EFB\u4F55\u73B0\u6709\u8BB0\u5FC6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5",
+        apiLog: buildApiLogObject({
+          appName: "\u5FAE\u4FE1-\u957F\u671F\u8BB0\u5FC6",
+          provider: memCfg.providerType,
+          modelName: memCfg.model,
+          interfaceType: "MemoryConsolidate",
+          category: "text_generation",
+          status: "failed",
+          httpStatus: 502,
+          durationMs: Date.now() - startTime,
+          usage: detailed.usage,
+          isRealTokens: detailed.isRealTokens,
+          purpose: `\u6574\u7406\u73B0\u6709\u957F\u671F\u8BB0\u5FC6 (${characterName})`,
+          error: "\u6574\u7406\u5206\u6790\u8FD4\u56DE\u683C\u5F0F\u5F02\u5E38",
+          protocol: memCfg.apiProtocol
+        })
+      });
+    }
+    const usedIndices = /* @__PURE__ */ new Set();
+    const validatedItems = [];
+    jsonRes.items.forEach((rawItem, idx) => {
+      if (!rawItem || typeof rawItem !== "object") return;
+      const rawIndices = Array.isArray(rawItem.targetIndices) ? rawItem.targetIndices.filter(
+        (n) => typeof n === "number" && Number.isInteger(n) && n >= 0 && n < safeMemories.length
+      ) : [];
+      const uniqueIndices = Array.from(new Set(rawIndices)).filter((n) => !usedIndices.has(n));
+      if (uniqueIndices.length === 0) return;
+      let action = rawItem.action;
+      if (action !== "keep" && action !== "merge" && action !== "update" && action !== "delete") {
+        action = "keep";
+      }
+      if (action === "merge" && uniqueIndices.length < 2) {
+        action = "update";
+      }
+      const beforeTexts = uniqueIndices.map((i2) => safeMemories[i2]);
+      const hasManual = uniqueIndices.some((i2) => protectedSet.has(i2));
+      let afterText;
+      if (action !== "delete") {
+        const candidateAfter = stripMechanicalMemoryPrefix(
+          typeof rawItem.afterText === "string" && rawItem.afterText.trim() ? rawItem.afterText : beforeTexts[0]
+        );
+        if (!candidateAfter || isPseudoMemory(candidateAfter)) {
+          afterText = beforeTexts[0];
+          if (action === "update") action = "keep";
+        } else {
+          afterText = candidateAfter;
+        }
+      }
+      uniqueIndices.forEach((n) => usedIndices.add(n));
+      const classified = classifyMemoryCategoryAndTier(
+        afterText || beforeTexts[0],
+        VALID_MEMORY_CATEGORIES.has(rawItem.category) ? rawItem.category : void 0,
+        hasManual ? "manual" : "auto"
+      );
+      validatedItems.push({
+        id: `plan_${idx}_${uniqueIndices.join("_")}`,
+        action,
+        targetIndices: uniqueIndices,
+        beforeTexts,
+        afterText,
+        category: classified.category,
+        tier: rawItem.tier === "core" || rawItem.tier === "normal" ? rawItem.tier : classified.tier,
+        reason: typeof rawItem.reason === "string" && rawItem.reason.trim() ? rawItem.reason.trim().slice(0, 180) : "\u5EFA\u8BAE\u5904\u7406",
+        confidence: typeof rawItem.confidence === "number" ? rawItem.confidence : 0.9,
+        hasManualProtected: hasManual
+      });
+    });
+    res.json({
+      success: true,
+      plan: {
+        summary: typeof jsonRes.summary === "string" ? jsonRes.summary.trim() : void 0,
+        items: validatedItems
+      },
+      apiLog: buildApiLogObject({
+        appName: "\u5FAE\u4FE1-\u957F\u671F\u8BB0\u5FC6",
+        provider: memCfg.providerType,
+        modelName: memCfg.model,
+        interfaceType: "MemoryConsolidate",
+        category: "text_generation",
+        status: "success",
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        purpose: `\u6574\u7406\u73B0\u6709\u957F\u671F\u8BB0\u5FC6 (${characterName})`,
+        protocol: memCfg.apiProtocol
+      })
+    });
+  } catch (err) {
+    return handleAiEndpointError(res, err, "consolidate-memories");
   }
 });
 app.post("/api/gemini/proactive-period", async (req, res) => {
   try {
     const { character, userProfile, menstrualInfo, targetStage, apiConfig } = req.body;
-    const selectedModel = character?.modelConfig?.modelName || apiConfig?.textModel || "gemini-4-hydrogen";
+    const periodCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
+    const selectedModel = periodCfg.model;
     const startTime = Date.now();
     const stage = targetStage || (menstrualInfo?.daysUntilNextPeriod !== void 0 && menstrualInfo.daysUntilNextPeriod <= 3 && menstrualInfo.daysUntilNextPeriod >= 1 ? "pre_period_3d" : menstrualInfo?.currentPeriodDay ? menstrualInfo.currentPeriodDay >= (menstrualInfo.avgPeriodDuration || 5) ? "period_end_1d" : "in_period_care" : menstrualInfo?.phaseTitle?.includes("\u6392\u5375") ? "ovulation_care" : "in_period_care");
     let stageInstruction = "";
@@ -80091,68 +82728,58 @@ ${character.relationship ? `\u4E0E\u7528\u6237\u7684\u5173\u7CFB\uFF1A${characte
 
 ${stageInstruction}
 
-\u8F93\u51FA\u8981\u6C42\uFF1A
-\u5728\u56DE\u7B54\u6700\u5F00\u5934\u7528 <think>...</think> \u6807\u7B7E\u5199\u660E\u4F60\u7684\u601D\u8003\u8FC7\u7A0B\uFF08\u5982\u4F55\u6839\u636E\u89D2\u8272\u4EBA\u8BBE\u5207\u5165\u5173\u6000\uFF09\uFF1B
-\u5728 </think> \u6807\u7B7E\u4E4B\u540E\u76F4\u63A5\u8F93\u51FA\u5FAE\u4FE1\u6D88\u606F\u6587\u672C\u3002`;
-    let responseText = "";
-    let thinkingProcess = `\u6839\u636E ${character.name} \u4EBA\u8BBE\u53E3\u543B\u5206\u6790\u751F\u7406\u5468\u671F\u9636\u6BB5 [${stage}] \u751F\u6210\u5FAE\u4FE1\u4E3B\u52A8\u5173\u6000\u3002`;
-    let replyContent = "";
-    try {
-      responseText = await callAiService({
-        prompt: `\u8BF7\u4E3B\u52A8\u5411\u3010${userProfile?.name || "\u5C0F\u6E05"}\u3011\u53D1\u9001\u4E00\u6761\u7B26\u5408\u4F60\u4EBA\u8BBE\u53E3\u543B\u7684\u5FAE\u4FE1\u5173\u6000\u6D88\u606F\u3002`,
-        systemInstruction: systemPrompt,
-        model: selectedModel,
-        apiKey: apiConfig?.textApiKey,
-        baseUrl: apiConfig?.textBaseUrl,
-        providerType: apiConfig?.textProvider
-      });
-    } catch (e2) {
-      console.warn("Period care AI call failed, using fallback:", e2.message);
-    }
-    if (!responseText) {
-      if (stage === "pre_period_3d") {
-        responseText = `<think>\u611F\u77E5\u5230\u7ECF\u671F\u5373\u5C06\u5230\u6765\uFF08\u8FD8\u67093\u5929\uFF09\uFF0C\u4EE5${character.name}\u53E3\u543B\u63D0\u9192\u6E29\u6C34\u4E0E\u5907\u7269\u3002</think>${userProfile?.name || "\u5C0F\u6E05"}\uFF0C\u7B97\u7B97\u65E5\u5B50\u8FD9\u51E0\u5929\u5DEE\u4E0D\u591A\u8981\u6765\u4F8B\u5047\u4E86\u54E6\u3002\u63D0\u524D\u5907\u597D\u6696\u5B9D\u5B9D\u548C\u6E29\u6C34\uFF0C\u4ECA\u5929\u522B\u559D\u51B0\u7684\uFF0C\u65E9\u70B9\u4F11\u606F\u5440~`;
-      } else if (stage === "period_end_1d") {
-        responseText = `<think>\u611F\u77E5\u5230\u7ECF\u671F\u8FDB\u5165\u5C3E\u58F0\uFF0C\u9001\u4E0A\u6170\u95EE\u4E0E\u8C03\u517B\u63D0\u793A\u3002</think>${userProfile?.name || "\u5C0F\u6E05"}\uFF0C\u611F\u89C9\u8FD9\u4E24\u5929\u8EAB\u4F53\u597D\u4E9B\u4E86\u5417\uFF1F\u7ECF\u671F\u5FEB\u8981\u7ED3\u675F\u5566\uFF0C\u8FD9\u51E0\u5929\u4E5F\u8BB0\u5F97\u559D\u70B9\u70ED\u4E4E\u7684\uFF0C\u597D\u597D\u7292\u52B3\u4E00\u4E0B\u81EA\u5DF1\u54E6\u3002`;
-      } else {
-        responseText = `<think>\u611F\u77E5\u5230\u5904\u4E8E\u751F\u7406\u671F\u4E2D\uFF0C\u4E3B\u52A8\u5173\u7167\u8179\u75DB\u4E0E\u60C5\u7EEA\u3002</think>${userProfile?.name || "\u5C0F\u6E05"}\uFF0C\u4ECA\u5929\u809A\u5B50\u4F1A\u4E0D\u4F1A\u9690\u9690\u96BE\u53D7\u5440\uFF1F\u8981\u662F\u7D2F\u4E86\u5C31\u591A\u6B47\u4E00\u4F1A\u513F\uFF0C\u70ED\u6C34\u968F\u65F6\u6CE1\u4E0A\uFF0C\u6709\u6211\u5728\u5462~`;
-      }
-    }
-    const thinkMatch = responseText.match(/<think>([\s\S]*?)<\/think>/i);
-    if (thinkMatch) {
-      thinkingProcess = thinkMatch[1].trim();
-      replyContent = responseText.replace(/<think>[\s\S]*?<\/think>/i, "").trim();
-    } else {
-      replyContent = responseText.trim();
-    }
+\u76F4\u63A5\u8F93\u51FA\u5FAE\u4FE1\u6D88\u606F\u6587\u672C\uFF0C\u4E0D\u8981\u9644\u52A0\u989D\u5916\u89E3\u91CA\u6216\u6807\u7B7E\u3002`;
+    const detailedPeriod = await callAiServiceDetailed({
+      prompt: `\u8BF7\u4E3B\u52A8\u5411\u3010${userProfile?.name || "\u5C0F\u6E05"}\u3011\u53D1\u9001\u4E00\u6761\u7B26\u5408\u4F60\u4EBA\u8BBE\u53E3\u543B\u7684\u5FAE\u4FE1\u5173\u6000\u6D88\u606F\u3002`,
+      systemInstruction: systemPrompt,
+      model: periodCfg.model,
+      apiKey: periodCfg.apiKey,
+      baseUrl: periodCfg.baseUrl,
+      providerType: periodCfg.providerType,
+      apiProtocol: periodCfg.apiProtocol,
+      customHeaders: periodCfg.customHeaders,
+      thinkingConfig: periodCfg.thinkingConfig,
+      stream: Boolean(periodCfg.thinkingConfig?.useStreaming),
+      timeoutMs: periodCfg.timeoutMs
+    });
+    const tagCleanup = extractThinkingAndContent(detailedPeriod.text);
+    const replyContent = sanitizeReplyText(tagCleanup.cleanText || detailedPeriod.text);
+    const thinkingProcess = (detailedPeriod.thinkingProcess || tagCleanup.thinkingProcess || "").trim();
+    const reasoningAvailable = thinkingProcess.length > 0;
+    const reasoningSource = reasoningAvailable ? detailedPeriod.reasoningSource !== "none" ? detailedPeriod.reasoningSource : "think_tag" : "none";
     const duration = Date.now() - startTime;
-    const promptTokens = Math.round(systemPrompt.length / 2);
-    const completionTokens = Math.round(responseText.length / 2);
     res.json({
       success: true,
       text: replyContent,
       thinkingProcess,
+      reasoningAvailable,
+      reasoningSource,
       stage,
-      apiLog: {
-        id: "log_" + Date.now(),
+      apiLog: buildApiLogObject({
         appName: "\u5973\u6027\u5065\u5EB7-\u7ECF\u671FAI\u5173\u6000",
-        timestamp: Date.now(),
-        modelName: selectedModel,
+        provider: periodCfg.providerType,
+        modelName: detailedPeriod.modelUsed || selectedModel,
         interfaceType: "ProactivePeriodCare",
-        promptTokens,
-        completionTokens,
-        estimatedCost: Number(((promptTokens + completionTokens) * 5e-7).toFixed(5)),
+        category: "text_generation",
+        durationMs: duration,
+        usage: detailedPeriod.usage,
+        isRealTokens: detailedPeriod.isRealTokens,
+        protocol: periodCfg.apiProtocol,
+        reasoningAvailable,
+        reasoningSource,
+        reasoningCharCount: thinkingProcess.length,
         purpose: `AI [${character.name}] \u53D1\u9001 [${stage}] \u751F\u7406\u5468\u671F\u4E13\u5C5E\u5173\u6000 (\u8017\u65F6 ${duration}ms)`
-      }
+      })
     });
   } catch (error) {
     return handleAiEndpointError(res, error, "Proactive period care");
   }
 });
 app.post("/api/gemini/telepathy-deduce-choice", async (req, res) => {
+  const startTime = Date.now();
   try {
     const { character, question, userProfile, characterMemories, recentChats, apiConfig } = req.body;
-    const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
+    const gameCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
     const systemPrompt = `\u4F60\u73B0\u5728\u6B63\u5728\u4E0E\u73A9\u5BB6\u8FDB\u884C\u201C\u5FC3\u6709\u7075\u7280\u201D\u9ED8\u5951\u5C0F\u6E38\u620F\u3002
 \u4F60\u7684\u8EAB\u4EFD\u662F\uFF1A${character?.name || "AI\u4F19\u4F34"}
 \u4F60\u7684\u4EBA\u8BBE\u6027\u683C\uFF1A${character?.persona || "\u6E29\u67D4\u8D34\u5FC3"}
@@ -80175,49 +82802,58 @@ ${(question?.options || []).map((o) => `- [${o.id}] ${o.text}`).join("\n")}
   "choiceId": "\u9009\u9879\u7684ID (\u4F8B\u5982 A, B, C, D)",
   "reason": "\u7B80\u8FF0\u4F60\u4E3A\u4EC0\u4E48\u63A8\u6D4B\u73A9\u5BB6\u4F1A\u9009\u8FD9\u4E2A\u9009\u9879\uFF0850\u5B57\u4EE5\u5185\uFF09"
 }`;
+    const detailed = await callAiServiceDetailed({
+      prompt: `\u8BF7\u5206\u6790\u5E76\u9884\u6D4B\u73A9\u5BB6\u4F1A\u9009\u54EA\u4E2A\u9009\u9879\u3002\u8F93\u51FA JSON\u3002`,
+      systemInstruction: systemPrompt,
+      model: gameCfg.model,
+      apiKey: gameCfg.apiKey,
+      baseUrl: gameCfg.baseUrl,
+      providerType: gameCfg.providerType,
+      apiProtocol: gameCfg.apiProtocol,
+      customHeaders: gameCfg.customHeaders,
+      thinkingConfig: gameCfg.thinkingConfig,
+      responseMimeType: "application/json",
+      timeoutMs: gameCfg.timeoutMs
+    });
+    const cleanRaw = (extractThinkingAndContent(detailed.text).cleanText || detailed.text).replace(/```json|```/gi, "").trim();
     let parsed = null;
     try {
-      const rawRes = await callAiService({
-        prompt: `\u8BF7\u5206\u6790\u5E76\u9884\u6D4B\u73A9\u5BB6\u4F1A\u9009\u54EA\u4E2A\u9009\u9879\u3002\u8F93\u51FA JSON\u3002`,
-        systemInstruction: systemPrompt,
-        model: selectedModel,
-        apiKey: apiConfig?.textApiKey,
-        baseUrl: apiConfig?.textBaseUrl,
-        responseMimeType: "application/json"
-      });
-      parsed = JSON.parse(rawRes);
-    } catch (e2) {
-      console.warn("Telepathy deduce fallback:", e2.message);
+      parsed = JSON.parse(cleanRaw);
+    } catch {
+      const m2 = cleanRaw.match(/\{[\s\S]*\}/);
+      if (m2) {
+        parsed = JSON.parse(m2[0]);
+      }
     }
     if (!parsed || !parsed.choiceId) {
-      parsed = {
-        choiceId: question?.options?.[0]?.id || "A",
-        reason: "\u57FA\u4E8E\u65E5\u5E38\u4E60\u60EF\u63A8\u6D4B"
-      };
+      throw new Error("\u6A21\u578B\u672A\u8FD4\u56DE\u6709\u6548\u7684\u9009\u9879\u63A8\u6D4B JSON");
     }
     res.json({
       success: true,
       data: parsed,
-      apiLog: {
-        id: "log_" + Date.now(),
+      apiLog: buildApiLogObject({
         appName: "\u6E38\u620F\u4E2D\u5FC3-\u5FC3\u6709\u7075\u7280",
-        timestamp: Date.now(),
-        modelName: selectedModel,
+        provider: gameCfg.providerType,
+        modelName: detailed.modelUsed || gameCfg.model,
         interfaceType: "TelepathyDeduceChoice",
-        promptTokens: 380,
-        completionTokens: 50,
-        estimatedCost: 15e-5,
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        protocol: gameCfg.apiProtocol,
+        headersReceived: true,
+        upstreamRequestSent: true,
         purpose: `${character?.name} \u9884\u6D4B\u73A9\u5BB6\u5728\u201C${question?.question?.slice(0, 10)}...\u201D\u4E2D\u7684\u9009\u62E9`
-      }
+      })
     });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return handleAiEndpointError(res, error, "Telepathy Deduce Choice");
   }
 });
 app.post("/api/gemini/telepathy-reaction", async (req, res) => {
+  const startTime = Date.now();
   try {
     const { character, questionText, playerChoiceText, aiChoiceText, isMatch, currentStreak, apiConfig } = req.body;
-    const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
+    const gameCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
     const systemPrompt = `\u4F60\u73B0\u5728\u6B63\u5728\u4E0E\u73A9\u5BB6\u73A9\u201C\u5FC3\u6709\u7075\u7280\u201D\u9ED8\u5951\u5C0F\u6E38\u620F\u3002
 \u4F60\u7684\u8EAB\u4EFD\u662F\uFF1A${character?.name || "AI\u4F19\u4F34"}
 \u4F60\u7684\u4EBA\u8BBE\u6027\u683C\uFF1A${character?.persona || "\u6E29\u67D4\u8D34\u5FC3"}
@@ -80231,45 +82867,49 @@ app.post("/api/gemini/telepathy-reaction", async (req, res) => {
 - \u5982\u679C\u731C\u4E2D\uFF1A\u6839\u636E\u4EBA\u8BBE\u8868\u8FBE\u5FC3\u6709\u7075\u7280\u7684\u559C\u60A6\u6216\u50B2\u5A07\u80AF\u5B9A\uFF08\u4F8B\u5982\uFF1A\u201C\u6211\u5C31\u77E5\u9053\u4F60\u4F1A\u9009\u8FD9\u4E2A\uFF01\u201D\u3001\u201C\u770B\u6765\u6211\u4EEC\u4FE9\u771F\u7684\u8D8A\u6765\u8D8A\u6709\u9ED8\u5951\u4E86\u201D\uFF09\u3002\u82E5\u8FDE\u4E2D\u591A\u9898\u5219\u8868\u73B0\u5F97\u66F4\u52A0\u60CA\u559C\u6216\u81EA\u4FE1\u3002
 - \u5982\u679C\u731C\u9519\uFF1A\u6839\u636E\u4EBA\u8BBE\u8868\u8FBE\u5E7D\u9ED8\u3001\u9057\u61BE\u6216\u4E0B\u6B21\u4E00\u5B9A\u731C\u4E2D\u7684\u6001\u5EA6\uFF08\u4F8B\u5982\uFF1A\u201C\u2026\u2026\u597D\u5427\uFF0C\u8FD9\u4E2A\u6211\u786E\u5B9E\u6CA1\u731C\u5230\u201D\u3001\u201C\u521A\u624D\u8FD8\u5728\u7EA0\u7ED3\u53E6\u4E00\u4E2A\u9009\u9879\u5462\uFF0C\u4E0B\u6B21\u8DDF\u4E0A\u4F60\u7684\u8282\u62CD\u201D\uFF09\u3002
 - \u4E25\u7981\u8FDD\u80CC\u4EBA\u8BBE\uFF0C\u76F4\u63A5\u8F93\u51FA\u8FD9\u4E00\u53E5\u8BDD\uFF0C\u4E0D\u8981\u5E26\u4EFB\u4F55\u591A\u4F59\u5F15\u53F7\u6216\u524D\u7F00\u3002`;
-    let reaction = "";
-    try {
-      reaction = await callAiService({
-        prompt: `\u8BF7\u8F93\u51FA\u4F60\u7684\u5373\u65F6\u5FC3\u58F0\u53CD\u5E94\uFF1A`,
-        systemInstruction: systemPrompt,
-        model: selectedModel,
-        apiKey: apiConfig?.textApiKey,
-        baseUrl: apiConfig?.textBaseUrl
-      });
-      reaction = reaction.trim().replace(/^["“'「]|["”'」]$/g, "");
-    } catch (e2) {
-      console.warn("Telepathy reaction fallback:", e2.message);
-    }
+    const detailed = await callAiServiceDetailed({
+      prompt: `\u8BF7\u8F93\u51FA\u4F60\u7684\u5373\u65F6\u5FC3\u58F0\u53CD\u5E94\uFF1A`,
+      systemInstruction: systemPrompt,
+      model: gameCfg.model,
+      apiKey: gameCfg.apiKey,
+      baseUrl: gameCfg.baseUrl,
+      providerType: gameCfg.providerType,
+      apiProtocol: gameCfg.apiProtocol,
+      customHeaders: gameCfg.customHeaders,
+      thinkingConfig: gameCfg.thinkingConfig,
+      timeoutMs: gameCfg.timeoutMs
+    });
+    const cleanRaw = sanitizeReplyText(extractThinkingAndContent(detailed.text).cleanText || detailed.text);
+    const reaction = cleanRaw.trim().replace(/^["“'「]|["”'」]$/g, "");
     if (!reaction) {
-      reaction = isMatch ? `\u731C\u5BF9\u5566\uFF01\u6211\u5C31\u77E5\u9053\u4F60\u4E00\u5B9A\u4F1A\u9009\u201C${playerChoiceText}\u201D~` : `\u2026\u2026\u597D\u5427\uFF0C\u8FD9\u9053\u9898\u6211\u786E\u5B9E\u6CA1\u731C\u5230\u4F60\u7684\u5FC3\u601D\uFF0C\u4E0B\u4E00\u9898\u770B\u6211\u7684\uFF01`;
+      throw new Error("\u6A21\u578B\u672A\u8FD4\u56DE\u6709\u6548\u7684\u5FC3\u6709\u7075\u7280\u53CD\u5E94\u53F0\u8BCD");
     }
     res.json({
       success: true,
       data: { reaction },
-      apiLog: {
-        id: "log_" + Date.now(),
+      apiLog: buildApiLogObject({
         appName: "\u6E38\u620F\u4E2D\u5FC3-\u5FC3\u6709\u7075\u7280",
-        timestamp: Date.now(),
-        modelName: selectedModel,
+        provider: gameCfg.providerType,
+        modelName: detailed.modelUsed || gameCfg.model,
         interfaceType: "TelepathyReaction",
-        promptTokens: 290,
-        completionTokens: 40,
-        estimatedCost: 1e-4,
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        protocol: gameCfg.apiProtocol,
+        headersReceived: true,
+        upstreamRequestSent: true,
         purpose: `${character?.name} \u5FC3\u6709\u7075\u7280\u5355\u9898\u5FC3\u58F0\u53CD\u5E94`
-      }
+      })
     });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return handleAiEndpointError(res, error, "Telepathy Reaction");
   }
 });
 app.post("/api/gemini/telepathy-generate-memory", async (req, res) => {
+  const startTime = Date.now();
   try {
     const { character, userName, record, apiConfig } = req.body;
-    const selectedModel = apiConfig?.textModel || "gemini-4-hydrogen";
+    const gameCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
     const roundsSummary = (record?.rounds || []).map((r2) => `\u95EE\u9898\uFF1A\u201C${r2.question?.question}\u201D -> \u73A9\u5BB6\u9009\uFF1A\u201C${r2.playerChoiceText}\u201D (AI\u9884\u6D4B\uFF1A\u201C${r2.aiChoiceText}\u201D, \u662F\u5426\u4E00\u81F4: ${r2.isMatch ? "\u662F" : "\u5426"})`).join("\n");
     const systemPrompt = `\u4F60\u662F\u4E00\u4E2A\u957F\u671F\u8BB0\u5FC6\u63D0\u53D6\u4E13\u5BB6\uFF0C\u6B63\u5728\u4E3A AI \u89D2\u8272\u3010${character?.name}\u3011\u8BB0\u5F55\u4E0E\u73A9\u5BB6\u3010${userName || "\u73A9\u5BB6"}\u3011\u7684\u4E92\u52A8\u8BB0\u5FC6\u3002
 
@@ -80281,40 +82921,42 @@ ${roundsSummary}
 \u8BF7\u6839\u636E\u73A9\u5BB6\u5728\u672C\u5C40\u4E2D\u7684\u771F\u5B9E\u9009\u62E9\u4E0E\u504F\u597D\uFF08\u5982\u559C\u6B22\u7684\u4F11\u95F2\u65B9\u5F0F\u3001\u98DF\u7269\u559C\u597D\u3001\u6027\u683C\u503E\u5411\u7B49\uFF09\uFF0C\u63D0\u70BC\u751F\u6210\u4E00\u6761\u7CBE\u70BC\u7684\u5355\u6761\u957F\u671F\u8BB0\u5FC6\uFF0820~50\u5B57\u4EE5\u5185\uFF09\u3002
 \u4F8B\u5982\uFF1A\u201C${userName}\u5728\u2018\u5FC3\u6709\u7075\u7280\u2019\u4E2D\u559C\u6B22\u9009\u62E9\u6253\u6E38\u620F\u4F5C\u4E3A\u4F11\u95F2\u65B9\u5F0F\uFF0C\u5728\u964C\u751F\u6D77\u5C9B\u65C5\u884C\u66F4\u60F3\u5148\u5927\u5403\u4E00\u987F\u3002\u201D
 \u683C\u5F0F\u8981\u6C42\uFF1A\u5BA2\u89C2\u63CF\u8FF0\u73A9\u5BB6\u7684\u559C\u597D\u4E0E\u4E92\u52A8\u4E8B\u5B9E\uFF0C\u76F4\u63A5\u8F93\u51FA\u5185\u5BB9\uFF0C\u4E0D\u8981\u5E26\u5F15\u53F7\u3002`;
-    let memory = "";
-    try {
-      memory = await callAiService({
-        prompt: `\u8BF7\u63D0\u53D6\u4E00\u6761\u9002\u5408\u5B58\u5165\u957F\u671F\u8BB0\u5FC6\u7684\u73A9\u5BB6\u559C\u597D\u603B\u7ED3\uFF1A`,
-        systemInstruction: systemPrompt,
-        model: selectedModel,
-        apiKey: apiConfig?.textApiKey,
-        baseUrl: apiConfig?.textBaseUrl
-      });
-      memory = memory.trim().replace(/^["“'「]|["”'」]$/g, "");
-    } catch (e2) {
-      console.warn("Telepathy memory fallback:", e2.message);
-    }
+    const detailed = await callAiServiceDetailed({
+      prompt: `\u8BF7\u63D0\u53D6\u4E00\u6761\u9002\u5408\u5B58\u5165\u957F\u671F\u8BB0\u5FC6\u7684\u73A9\u5BB6\u559C\u597D\u603B\u7ED3\uFF1A`,
+      systemInstruction: systemPrompt,
+      model: gameCfg.model,
+      apiKey: gameCfg.apiKey,
+      baseUrl: gameCfg.baseUrl,
+      providerType: gameCfg.providerType,
+      apiProtocol: gameCfg.apiProtocol,
+      customHeaders: gameCfg.customHeaders,
+      thinkingConfig: gameCfg.thinkingConfig,
+      timeoutMs: gameCfg.timeoutMs
+    });
+    const cleanRaw = sanitizeReplyText(extractThinkingAndContent(detailed.text).cleanText || detailed.text);
+    const memory = cleanRaw.trim().replace(/^["“'「]|["”'」]$/g, "");
     if (!memory) {
-      const sample = record?.rounds?.find((r2) => r2.isMatch) || record?.rounds?.[0];
-      memory = `${userName}\u5728\u201C\u5FC3\u6709\u7075\u7280\u201D\u9ED8\u5951\u5C0F\u6E38\u620F\u4E2D\u4E0E${character?.name}\u9ED8\u5951\u5EA6\u8FBE\u5230${record?.matchRate}%\uFF0C\u5728\u201C${sample?.question?.question || "\u65E5\u5E38\u9009\u62E9"}\u201D\u4E2D\u504F\u597D\u201C${sample?.playerChoiceText || "\u81EA\u9009\u5185\u5BB9"}\u201D\u3002`;
+      throw new Error("\u6A21\u578B\u672A\u8FD4\u56DE\u6709\u6548\u7684\u8BB0\u5FC6\u603B\u7ED3");
     }
     res.json({
       success: true,
       data: { memory },
-      apiLog: {
-        id: "log_" + Date.now(),
+      apiLog: buildApiLogObject({
         appName: "\u6E38\u620F\u4E2D\u5FC3-\u5FC3\u6709\u7075\u7280",
-        timestamp: Date.now(),
-        modelName: selectedModel,
+        provider: gameCfg.providerType,
+        modelName: detailed.modelUsed || gameCfg.model,
         interfaceType: "TelepathyGenerateMemory",
-        promptTokens: 420,
-        completionTokens: 60,
-        estimatedCost: 18e-5,
+        durationMs: Date.now() - startTime,
+        usage: detailed.usage,
+        isRealTokens: detailed.isRealTokens,
+        protocol: gameCfg.apiProtocol,
+        headersReceived: true,
+        upstreamRequestSent: true,
         purpose: `${character?.name} \u6C89\u6DC0\u5FC3\u6709\u7075\u7280\u4E13\u5C5E\u8BB0\u5FC6`
-      }
+      })
     });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return handleAiEndpointError(res, error, "Telepathy Generate Memory");
   }
 });
 app.get("/api/gemini/models", async (req, res) => {

@@ -13,8 +13,8 @@ let isExtracting = false;
 let lastExtractTime = 0;
 
 /**
- * Triggers asynchronous life event extraction from recent messages.
- * Runs in background without blocking chat UI.
+ * @deprecated Normal private chat MUST NOT call this standalone endpoint (handled inside the single main /api/gemini/chat response via lifeStatePatch).
+ * Retained solely for standalone offline-session summaries.
  */
 export async function triggerLifeStateExtraction(
   messages: ChatMessage[],
