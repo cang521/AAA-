@@ -283,8 +283,22 @@ export async function applyLifeStatePatchFromReply(
 
     const patch: LifeStatePatch = sanitizeLifeStatePatch(rawPatch);
     const { characterId, sourceMessageIds } = options;
+    const incomingSourceIds = Array.isArray(sourceMessageIds)
+      ? sourceMessageIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [];
 
     const allEvents = loadLifeEventsSync();
+    if (incomingSourceIds.length > 0) {
+      const alreadyAppliedForSource = allEvents.some(
+        (evt) =>
+          Array.isArray(evt.sourceMessageIds) &&
+          evt.sourceMessageIds.some((sid) => incomingSourceIds.includes(sid))
+      );
+      if (alreadyAppliedForSource) {
+        return { applied: false };
+      }
+    }
+
     const canTouchEvent = (evt: LifeEvent) =>
       !evt.allowedCharacterIds ||
       evt.allowedCharacterIds.length === 0 ||
@@ -294,6 +308,10 @@ export async function applyLifeStatePatchFromReply(
       const target = allEvents.find((e) => e.id === patch.id && canTouchEvent(e));
       if (target) {
         await resolveLifeEvent(target.id, patch.resolutionSummary || patch.latestProgress);
+        if (incomingSourceIds.length > 0) {
+          const mergedIds = Array.from(new Set([...(target.sourceMessageIds || []), ...incomingSourceIds])).slice(-20);
+          await updateLifeEvent(target.id, { sourceMessageIds: mergedIds });
+        }
         return { applied: true };
       }
     }
@@ -310,6 +328,11 @@ export async function applyLifeStatePatchFromReply(
         if (typeof patch.importance === 'number') updates.importance = patch.importance;
 
         if (Object.keys(updates).length > 0) {
+          if (incomingSourceIds.length > 0) {
+            updates.sourceMessageIds = Array.from(
+              new Set([...(target.sourceMessageIds || []), ...incomingSourceIds])
+            ).slice(-20);
+          }
           await updateLifeEvent(target.id, updates);
           return { applied: true };
         }

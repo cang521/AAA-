@@ -888,6 +888,9 @@ function deriveRequestMeta(init?: RequestInit): {
 }
 
 function derivePurpose(path: string, init?: RequestInit): string {
+  if (path.includes('offline-chat')) {
+    return '线下模式回复（包含生活状态判断）';
+  }
   const meta = deriveRequestMeta(init);
   if (meta.purposeHint) return meta.purposeHint;
   return '系统模型接口交互';

@@ -75061,7 +75061,23 @@ var VALID_STATUSES = /* @__PURE__ */ new Set([
   "completed",
   "cancelled"
 ]);
-var TRIVIAL_NOOP_VALUES = /* @__PURE__ */ new Set(["\u65E0", "\u65E0\u53D8\u5316", "\u6CA1\u6709", "\u6682\u65E0", "\u6B63\u5E38", "none", "null", "n/a", "na", "-"]);
+var TRIVIAL_NOOP_VALUES = /* @__PURE__ */ new Set([
+  "\u65E0",
+  "\u65E0\u53D8\u5316",
+  "\u6682\u65E0\u53D8\u5316",
+  "\u65E0\u660E\u663E\u53D8\u5316",
+  "\u6CA1\u6709",
+  "\u6CA1\u6709\u53D8\u5316",
+  "\u4FDD\u6301\u4E0D\u53D8",
+  "\u6682\u65E0",
+  "\u6B63\u5E38",
+  "none",
+  "null",
+  "n/a",
+  "na",
+  "unchanged",
+  "-"
+]);
 function cleanPatchString(raw, maxLen) {
   if (typeof raw !== "string") return void 0;
   const trimmed = raw.trim();
@@ -81052,20 +81068,25 @@ app.post("/api/gemini/offline-chat", async (req, res) => {
       recentMessages = [],
       recalledMemories,
       lifeStateContext,
+      activeLifeEvents,
+      includeLifeStateExtraction = true,
+      isRegenerate = false,
       worldBookContext,
       previousState,
       userInput,
       apiConfig
     } = req.body;
-    if (typeof requestId === "string" && requestId.trim()) {
-      const existing = offlineChatIdempotencyCache.get(requestId.trim());
+    const reqKey = typeof requestId === "string" && requestId.trim() ? requestId.trim() : "";
+    const allowLifeStateInOfflineReply = includeLifeStateExtraction !== false && !isRegenerate;
+    if (reqKey) {
+      const existing = offlineChatIdempotencyCache.get(reqKey);
       if (existing) {
         if (existing.payload) {
-          return res.json(existing.payload);
+          return res.json({ ...existing.payload, fromCache: true });
         }
         if (existing.pending) {
           const resolved = await existing.pending;
-          return res.json(resolved);
+          return res.json({ ...resolved, fromCache: true });
         }
       }
     }
@@ -81092,6 +81113,15 @@ app.post("/api/gemini/offline-chat", async (req, res) => {
       const realNowStr = currentTime || formatFullDateTime(Date.now());
       const sessionStartStr = startedAtStr || realNowStr;
       const tzStr = timezone || "Asia/Shanghai";
+      const lifeStatePatchRule = allowLifeStateInOfflineReply ? `\u3010\u73B0\u5B9E\u751F\u6D3B\u72B6\u6001\u53D8\u5316 "lifeStatePatch" \u4E25\u683C\u9694\u79BB\u89C4\u5219\uFF08\u6781\u91CD\u8981\uFF09\u3011:
+1. "state" \u4E0E "lifeStatePatch" \u5FC5\u987B\u4E25\u683C\u5206\u79BB\uFF1A
+   - "state" \u4EC5\u8BB0\u5F55\u5F53\u524D\u7EBF\u4E0B\u89D2\u8272\u626E\u6F14\u5267\u60C5\u5185\u90E8\u7684\u6570\u503C/\u573A\u666F\u751F\u7406\u4E0E\u60C5\u7EEA\u72B6\u6001\uFF08heartRate\u3001breathing\u3001bodyTemp\u3001blush\u3001tension\u3001emotion\u3001energy\u3001physicalState\u3001behavior\u3001intimateState\uFF09\u3002
+   - "lifeStatePatch" \u53EA\u80FD\u8BB0\u5F55\u201C\u771F\u5B9E\u7528\u6237\u7684\u73B0\u5B9E\u4E16\u754C\u751F\u6D3B\u72B6\u6001\u53D8\u5316\u201D\uFF08\u5982\u7528\u6237\u660E\u786E\u900F\u9732\u7684\u73B0\u5B9E\u8BA1\u5212\u3001\u73B0\u5B9E\u5065\u5EB7/\u5C31\u533B\u3001\u771F\u5B9E\u957F\u671F\u60C5\u7EEA\u56F0\u6270\u3001\u7B49\u5F85\u73B0\u5B9E\u7ED3\u679C\u3001\u9636\u6BB5\u6027\u73B0\u5B9E\u76EE\u6807\uFF09\uFF1B\u65E0\u660E\u786E\u53EF\u9760\u53D8\u5316\u65F6\u5FC5\u987B\u8F93\u51FA {}\uFF01
+2. \u4E25\u7981\u5267\u60C5\u6C61\u67D3\u73B0\u5B9E\uFF1A\u7EBF\u4E0B\u89D2\u8272\u626E\u6F14\u5267\u60C5\u91CC\u7684\u53D7\u4F24\u3001\u751F\u75C5\u3001\u5DE5\u4F5C\u6865\u6BB5\u3001\u7761\u7720\u4F11\u606F\u3001\u4EB2\u5BC6\u4E92\u52A8\u3001\u620F\u5267\u5316\u60C5\u7EEA\u8D77\u4F0F\u4E0E\u573A\u666F\u52A8\u4F5C\uFF0C\u53EA\u80FD\u4F53\u73B0\u5728 "segments" \u548C "state" \u4E2D\uFF0C\u7EDD\u5BF9\u7981\u6B62\u5199\u5165 "lifeStatePatch"\uFF01
+3. \u5141\u8BB8\u5B57\u6BB5\u767D\u540D\u5355\uFF08\u4EC5\u9650\u4EE5\u4E0B\u952E\u540D\uFF09\uFF1A
+   action("create"|"update"|"resolve"|"none")\u3001id(\u66F4\u65B0\u6216\u5B8C\u7ED3\u4E0A\u65B9\u5DF2\u6709\u6D3B\u8DC3\u4E8B\u4EF6\u65F6\u586B\u5BF9\u5E94id)\u3001type("future_plan"|"waiting_result"|"ongoing_issue"|"recent_emotion"|"health_status"|"temporary_goal"|"custom")\u3001title\u3001summary\u3001status("pending"|"ongoing"|"waiting"|"completed"|"cancelled")\u3001importance(1~5\u6574\u6570)\u3001latestProgress\u3001resolutionSummary\u3001dueHours(1~72\u6570\u503C)\u3001mood\u3001health\u3001plan\u3001activity\u3002
+4. \u4E25\u7981\u586B\u5199\u201C\u65E0\u201D\u201C\u6B63\u5E38\u201D\u201C\u6682\u65E0\u201D\u201C\u65E0\u53D8\u5316\u201D\u7B49\u5360\u4F4D\u503C\uFF1B\u6CA1\u6709\u4EFB\u4F55\u660E\u786E\u771F\u5B9E\u7684\u73B0\u5B9E\u751F\u6D3B\u72B6\u6001\u53D8\u5316\u65F6\u5FC5\u987B\u8F93\u51FA "lifeStatePatch": {}\u3002` : `\u3010\u73B0\u5B9E\u751F\u6D3B\u72B6\u6001\u53D8\u5316 "lifeStatePatch" \u89C4\u5219\u3011:
+- \u5F53\u524D\u5DF2\u5173\u95ED\u81EA\u52A8\u63D0\u53D6\u6216\u6B63\u5904\u4E8E\u91CD\u7B54\u6D41\u7A0B\uFF0C"lifeStatePatch" \u5FC5\u987B\u56FA\u5B9A\u8F93\u51FA {}\u3002`;
       const systemInstruction = `\u30101. \u7CFB\u7EDF\u89C4\u5219\uFF08\u7EBF\u4E0B\u6A21\u5F0F \xB7 \u7EDF\u4E00\u8FDE\u7EED\u65F6\u95F4\u7EBF\uFF09\u3011
 \u4F60\u6B63\u5904\u4E8E\u4E0E\u7528\u6237\u540C\u4E00\u6761\u8FDE\u7EED\u73B0\u5B9E\u65F6\u95F4\u7EBF\u4E2D\u7684\u201C\u7EBF\u4E0B\u9762\u5BF9\u9762\u76F8\u5904\u201D\u72B6\u6001\uFF0C\u8FD9\u4E0D\u662F\u5B64\u7ACB\u5C0F\u6E38\u620F\uFF0C\u800C\u662F\u4F60\u4E0E\u7528\u6237\u771F\u5B9E\u5171\u540C\u7ECF\u5386\u7684\u4E00\u90E8\u5206\u3002
 ${awarenessRulesBlock}${firstTurnBlock}
@@ -81102,11 +81132,13 @@ ${awarenessRulesBlock}${firstTurnBlock}
 2. \u52A8\u4F5C\u4E0E\u8BED\u8A00\u5FC5\u987B\u4E25\u683C\u5206\u79BB\u3001\u81EA\u7136\u4EA4\u66FF\uFF08\u4F8B\u5982 action -> dialogue -> action -> dialogue\uFF09\uFF0C\u603B\u7BC7\u5E45\u4E30\u5BCC\u751F\u52A8\uFF08\u7EA6 180~550 \u4E2D\u6587\u5B57\uFF09\u3002
 3. \u4E25\u7981\u66FF\u7528\u6237\u51B3\u5B9A\u52A8\u4F5C\u3001\u53F0\u8BCD\u3001\u60C5\u7EEA\u6216\u5185\u5FC3\u60F3\u6CD5\uFF1B\u4E25\u7981\u51FA\u73B0\u201C\u52A8\u4F5C\uFF1A\u201D\u201C\u8BED\u8A00\uFF1A\u201D\u201C\u73AF\u5883\uFF1A\u201D\u7B49\u680F\u76EE\u6807\u9898\u3002
 
-\u3010\u8EAB\u4F53\u4E0E\u60C5\u7EEA\u72B6\u6001\u89C4\u5219\u3011:
+\u3010\u8EAB\u4F53\u4E0E\u60C5\u7EEA\u72B6\u6001\u89C4\u5219\uFF08\u4EC5\u9650\u7EBF\u4E0B\u5267\u60C5\u5185\u90E8 "state"\uFF09\u3011:
 - \u5E38\u89C4\u72B6\u6001\u5FC5\u987B\u6BCF\u8F6E\u6839\u636E\u5267\u60C5\u8FDE\u7EED\u3001\u5E73\u6ED1\u66F4\u65B0\uFF08\u4E0D\u53EF\u7A81\u5140\u4E71\u8DF3\uFF09\uFF1AheartRate(55~175)\u3001breathing\u3001bodyTemp(36.0~38.5\u4F53\u6E29)\u3001blush(0~100)\u3001tension(0~100)\u3001emotion(1~3\u8BCD\u6570\u7EC4)\u3001energy(0~100)\u3001physicalState\u3001behavior\u3002
 - \u79C1\u5BC6\u72B6\u6001 intimateState \u4E25\u683C\u95E8\u63A7\uFF1A
   - \u666E\u901A\u804A\u5929\u3001\u5403\u996D\u3001\u6563\u6B65\u3001\u65E5\u5E38\u4E92\u52A8\u3001\u4E89\u5435\u65F6\uFF0CintimateState \u5FC5\u987B\u4E3A { "active": false }\uFF01
   - \u53EA\u6709\u5F53\u5267\u60C5\u786E\u5B9E\u81EA\u7136\u8FDB\u5165\u4EB2\u5BC6\u60C5\u5883\u4E14\u72B6\u6001\u53D1\u751F\u771F\u5B9E\u53D8\u5316\u65F6\uFF0C\u624D\u5141\u8BB8\u8FD4\u56DE { "active": true, "arousal": 0-100, "sensitivity": 0-100, "physiologicalState": "\u514B\u5236\u81EA\u7136\u7684\u72B6\u6001\u63CF\u5199", "notes": "\u53EF\u9009\u7B80\u77ED\u8865\u5145" }\uFF0C\u5E76\u4FDD\u8BC1\u8FDE\u7EED\u53D8\u5316\u3002
+
+${lifeStatePatchRule}
 
 \u30102. \u5B8C\u6574\u89D2\u8272\u4EBA\u8BBE\u3011:
 - \u59D3\u540D: ${character?.name || "AI"}
@@ -81149,7 +81181,9 @@ ${character.memories.slice(-25).map((m2) => `  \xB7 ${m2}`).join("\n")}
     "physicalState": "\u8EAB\u4F53\u5FAE\u5FAE\u653E\u677E",
     "behavior": "\u76EE\u5149\u67D4\u548C\u5730\u770B\u7740\u4F60",
     "intimateState": { "active": false }
-  }${needsSummaryUpdate ? ',\n  "contextSummaryUpdate": "\u8BF7\u7528100~180\u5B57\u7CBE\u70BC\u66F4\u65B0\u672C\u573A\u7EBF\u4E0B\u81F3\u4ECA\u7684\u524D\u60C5\u6458\u8981\uFF0C\u627F\u63A5\u8F83\u65E9\u5267\u60C5\u8981\u70B9"' : ""}
+  },
+  "contextSummaryUpdate": "${needsSummaryUpdate ? "\u8BF7\u7528100~180\u5B57\u7CBE\u70BC\u66F4\u65B0\u672C\u573A\u7EBF\u4E0B\u81F3\u4ECA\u7684\u524D\u60C5\u6458\u8981\uFF0C\u627F\u63A5\u8F83\u65E9\u5267\u60C5\u8981\u70B9" : ""}",
+  "lifeStatePatch": {}
 }`;
       const prevTemp = typeof previousState?.bodyTemp === "number" ? previousState.bodyTemp.toFixed(1) : "36.5";
       const prevIntimateLine = previousState?.intimateState?.active ? `- \u4E0A\u8F6E\u79C1\u5BC6\u72B6\u6001(\u5DF2\u6FC0\u6D3B): \u5524\u8D77=${previousState.intimateState.arousal ?? 30}%, \u654F\u611F=${previousState.intimateState.sensitivity ?? 30}%, \u72B6\u6001=${previousState.intimateState.physiologicalState || "\u6E29\u70ED"}` : `- \u4E0A\u8F6E\u79C1\u5BC6\u72B6\u6001: \u672A\u6FC0\u6D3B (active: false)`;
@@ -81197,14 +81231,20 @@ ${formattedHistoryLines.length > 0 ? formattedHistoryLines.join("\n\n") : "\uFF0
 - \u80A2\u4F53\u72B6\u6001: ${previousState?.physicalState || "\u72B6\u6001\u81EA\u7136\u653E\u677E"}
 - \u4E3E\u6B62\u795E\u6001: ${previousState?.behavior || "\u5E73\u9759\u6CE8\u89C6"}
 ${prevIntimateLine}`);
-      const memSections = [recalledMemories, lifeStateContext, worldBookContext].filter(Boolean).join("\n\n");
+      const offlineLifeStateBlock = Array.isArray(activeLifeEvents) && activeLifeEvents.length > 0 ? `\u3010\u771F\u5B9E\u7528\u6237\u5F53\u524D\u6D3B\u8DC3\u751F\u6D3B\u72B6\u6001\uFF08\u4EC5\u4F9B\u73B0\u5B9E\u751F\u6D3B\u72B6\u6001\u5EF6\u7EED\u4E0E lifeStatePatch \u66F4\u65B0/\u5B8C\u7ED3\u53C2\u8003\uFF0C\u5207\u52FF\u4E0E\u5267\u60C5\u6DF7\u4E3A\u4E00\u8C08\uFF09\u3011:
+${activeLifeEvents.slice(0, 6).map((evt) => {
+        const idPart = evt.id ? `id="${evt.id}"` : "";
+        const progressPart = evt.latestProgress ? ` | \u6700\u65B0\u8FDB\u5C55: ${evt.latestProgress}` : "";
+        return `- [${idPart}, ${evt.type || "custom"}, ${evt.status || "ongoing"}] ${evt.title}: ${evt.summary || ""}${progressPart}`;
+      }).join("\n")}` : lifeStateContext;
+      const memSections = [recalledMemories, offlineLifeStateBlock, worldBookContext].filter(Boolean).join("\n\n");
       promptParts.push(`\u30109. \u76F8\u5173\u957F\u671F\u8BB0\u5FC6\u3001\u4E16\u754C\u4E66\u3001\u751F\u6D3B\u72B6\u6001\u4E0E\u5386\u53F2\u7EBF\u4E0B\u7ECF\u5386\u3011:
 ${memSections || "\uFF08\u5F53\u524D\u65E0\u989D\u5916\u8C03\u9605\u9879\uFF09"}`);
       promptParts.push(
         `\u3010\u7528\u6237\u6B64\u523B\u7684\u52A8\u4F5C\u6216\u8BDD\u8BED\uFF08${realNowStr}\uFF09\u3011:
 ${userInput}
 
-\u8BF7\u4E25\u683C\u6309\u7167 segments\uFF08\u52A8\u4F5C\u4E0E\u8BED\u8A00\u5206\u6BB5\uFF09\u4E0E state \u683C\u5F0F\u8F93\u51FA JSON\uFF1A`
+\u8BF7\u4E25\u683C\u6309\u7167 segments\uFF08\u52A8\u4F5C\u4E0E\u8BED\u8A00\u5206\u6BB5\uFF09\u3001state\u3001contextSummaryUpdate \u4E0E lifeStatePatch\uFF08\u65E0\u660E\u786E\u771F\u5B9E\u53D8\u5316\u65F6\u4E3A {}\uFF09\u683C\u5F0F\u8F93\u51FA JSON\uFF1A`
       );
       const offlineStart = Date.now();
       const detailedOffline = await callAiServiceDetailed({
@@ -81231,6 +81271,7 @@ ${userInput}
       let parsedAction = "";
       let parsedState = previousState || {};
       let contextSummaryUpdate = "";
+      let rawLifeStatePatch = void 0;
       try {
         const parsed = JSON.parse(cleanJson);
         rawSegments = Array.isArray(parsed.segments) ? parsed.segments : null;
@@ -81238,6 +81279,7 @@ ${userInput}
         parsedAction = typeof parsed.action === "string" ? parsed.action : "";
         parsedState = parsed.state || previousState || {};
         contextSummaryUpdate = typeof parsed.contextSummaryUpdate === "string" ? parsed.contextSummaryUpdate.trim() : "";
+        rawLifeStatePatch = parsed.lifeStatePatch;
       } catch {
         const jsonObjMatch = cleanJson.match(/\{[\s\S]*\}/);
         let recovered = false;
@@ -81249,6 +81291,7 @@ ${userInput}
             parsedAction = typeof parsed2.action === "string" ? parsed2.action : "";
             parsedState = parsed2.state || previousState || {};
             contextSummaryUpdate = typeof parsed2.contextSummaryUpdate === "string" ? parsed2.contextSummaryUpdate.trim() : "";
+            rawLifeStatePatch = parsed2.lifeStatePatch;
             recovered = true;
           } catch {
           }
@@ -81274,6 +81317,8 @@ ${userInput}
           }
         }
       }
+      const validatedLifeStatePatch = allowLifeStateInOfflineReply ? sanitizeLifeStatePatch(rawLifeStatePatch) : {};
+      const hasOfflineLifePatch = !isEmptyLifeStatePatch(validatedLifeStatePatch);
       const segments = normalizeServerOfflineSegments(rawSegments, parsedReply, parsedAction);
       if (segments.length === 0) {
         throw new Error("AI \u6A21\u578B\u672A\u80FD\u8F93\u51FA\u6709\u6548\u7684\u5206\u6BB5\u56DE\u590D\u5185\u5BB9");
@@ -81284,16 +81329,19 @@ ${userInput}
       const offlineThinking = (detailedOffline.thinkingProcess || "").trim();
       const offlineReasoningAvailable = Boolean(detailedOffline.reasoningAvailable && offlineThinking.length > 0);
       const offlineReasoningSource = offlineReasoningAvailable ? detailedOffline.reasoningSource : "none";
+      const offlinePurpose = isRegenerate ? `\u7EBF\u4E0B\u6A21\u5F0F\u91CD\u65B0\u751F\u6210\u56DE\u590D - ${character?.name || "AI"} (\u8017\u65F6 ${offlineDuration}ms)` : `\u7EBF\u4E0B\u6A21\u5F0F\u56DE\u590D\uFF08\u5305\u542B\u751F\u6D3B\u72B6\u6001\u5224\u65AD\uFF09 - ${character?.name || "AI"} (\u8017\u65F6 ${offlineDuration}ms)`;
       return {
         success: true,
+        requestId: reqKey || void 0,
         segments,
         reply: plainReply,
         action: firstAction,
         state: parsedState,
+        lifeStatePatch: validatedLifeStatePatch,
         thinkingProcess: offlineThinking,
         reasoningAvailable: offlineReasoningAvailable,
         reasoningSource: offlineReasoningSource,
-        contextSummaryUpdate: contextSummaryUpdate || void 0,
+        contextSummaryUpdate: contextSummaryUpdate || "",
         contextMetrics: effectiveOfflineMetrics,
         apiLog: buildApiLogObject({
           appName: "\u7EBF\u4E0B\u6A21\u5F0F-AI",
@@ -81303,16 +81351,19 @@ ${userInput}
           category: "text_generation",
           status: "success",
           httpStatus: 200,
+          requestId: reqKey || void 0,
           durationMs: offlineDuration,
           usage: detailedOffline.usage,
           isRealTokens: detailedOffline.isRealTokens,
           protocol: apiProtocol,
+          endpointType: apiProtocol === "openai_compatible" ? "chat_completions" : "generate_content",
           headersReceived: true,
           upstreamRequestSent: true,
           reasoningAvailable: offlineReasoningAvailable,
           reasoningSource: offlineReasoningSource,
           reasoningCharCount: offlineThinking.length,
-          purpose: `\u4E0E ${character?.name || "AI"} \u7EBF\u4E0B\u4E92\u52A8 (\u8017\u65F6 ${offlineDuration}ms)`,
+          hasLifeStatePatch: hasOfflineLifePatch,
+          purpose: offlinePurpose,
           contextRawCount: effectiveOfflineMetrics.rawCount,
           contextSummarizedCount: effectiveOfflineMetrics.summarizedCount,
           contextEstimatedTokens: effectiveOfflineMetrics.estimatedTokens,
@@ -81320,7 +81371,6 @@ ${userInput}
         })
       };
     };
-    const reqKey = typeof requestId === "string" && requestId.trim() ? requestId.trim() : "";
     if (reqKey) {
       const pending = executeGeneration();
       offlineChatIdempotencyCache.set(reqKey, { expiresAt: Date.now() + 5 * 60 * 1e3, pending });

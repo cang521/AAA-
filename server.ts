@@ -7126,22 +7126,28 @@ app.post('/api/gemini/offline-chat', async (req, res) => {
       recentMessages = [],
       recalledMemories,
       lifeStateContext,
+      activeLifeEvents,
+      includeLifeStateExtraction = true,
+      isRegenerate = false,
       worldBookContext,
       previousState,
       userInput,
       apiConfig,
     } = req.body;
 
+    const reqKey = typeof requestId === 'string' && requestId.trim() ? requestId.trim() : '';
+    const allowLifeStateInOfflineReply = includeLifeStateExtraction !== false && !isRegenerate;
+
     // Server-side requestId idempotency guard (prevents duplicate model calls on retry/double-click)
-    if (typeof requestId === 'string' && requestId.trim()) {
-      const existing = offlineChatIdempotencyCache.get(requestId.trim());
+    if (reqKey) {
+      const existing = offlineChatIdempotencyCache.get(reqKey);
       if (existing) {
         if (existing.payload) {
-          return res.json(existing.payload);
+          return res.json({ ...existing.payload, fromCache: true });
         }
         if (existing.pending) {
           const resolved = await existing.pending;
-          return res.json(resolved);
+          return res.json({ ...resolved, fromCache: true });
         }
       }
     }
@@ -7175,6 +7181,18 @@ app.post('/api/gemini/offline-chat', async (req, res) => {
       const sessionStartStr = startedAtStr || realNowStr;
       const tzStr = timezone || 'Asia/Shanghai';
 
+      const lifeStatePatchRule = allowLifeStateInOfflineReply
+        ? `【现实生活状态变化 "lifeStatePatch" 严格隔离规则（极重要）】:
+1. "state" 与 "lifeStatePatch" 必须严格分离：
+   - "state" 仅记录当前线下角色扮演剧情内部的数值/场景生理与情绪状态（heartRate、breathing、bodyTemp、blush、tension、emotion、energy、physicalState、behavior、intimateState）。
+   - "lifeStatePatch" 只能记录“真实用户的现实世界生活状态变化”（如用户明确透露的现实计划、现实健康/就医、真实长期情绪困扰、等待现实结果、阶段性现实目标）；无明确可靠变化时必须输出 {}！
+2. 严禁剧情污染现实：线下角色扮演剧情里的受伤、生病、工作桥段、睡眠休息、亲密互动、戏剧化情绪起伏与场景动作，只能体现在 "segments" 和 "state" 中，绝对禁止写入 "lifeStatePatch"！
+3. 允许字段白名单（仅限以下键名）：
+   action("create"|"update"|"resolve"|"none")、id(更新或完结上方已有活跃事件时填对应id)、type("future_plan"|"waiting_result"|"ongoing_issue"|"recent_emotion"|"health_status"|"temporary_goal"|"custom")、title、summary、status("pending"|"ongoing"|"waiting"|"completed"|"cancelled")、importance(1~5整数)、latestProgress、resolutionSummary、dueHours(1~72数值)、mood、health、plan、activity。
+4. 严禁填写“无”“正常”“暂无”“无变化”等占位值；没有任何明确真实的现实生活状态变化时必须输出 "lifeStatePatch": {}。`
+        : `【现实生活状态变化 "lifeStatePatch" 规则】:
+- 当前已关闭自动提取或正处于重答流程，"lifeStatePatch" 必须固定输出 {}。`;
+
       // Strict 9-block prompt ordering (Requirement Section I.6)
       // Block 1: System Rules
       const systemInstruction = `【1. 系统规则（线下模式 · 统一连续时间线）】
@@ -7187,11 +7205,13 @@ ${awarenessRulesBlock}${firstTurnBlock}
 2. 动作与语言必须严格分离、自然交替（例如 action -> dialogue -> action -> dialogue），总篇幅丰富生动（约 180~550 中文字）。
 3. 严禁替用户决定动作、台词、情绪或内心想法；严禁出现“动作：”“语言：”“环境：”等栏目标题。
 
-【身体与情绪状态规则】:
+【身体与情绪状态规则（仅限线下剧情内部 "state"）】:
 - 常规状态必须每轮根据剧情连续、平滑更新（不可突兀乱跳）：heartRate(55~175)、breathing、bodyTemp(36.0~38.5体温)、blush(0~100)、tension(0~100)、emotion(1~3词数组)、energy(0~100)、physicalState、behavior。
 - 私密状态 intimateState 严格门控：
   - 普通聊天、吃饭、散步、日常互动、争吵时，intimateState 必须为 { "active": false }！
   - 只有当剧情确实自然进入亲密情境且状态发生真实变化时，才允许返回 { "active": true, "arousal": 0-100, "sensitivity": 0-100, "physiologicalState": "克制自然的状态描写", "notes": "可选简短补充" }，并保证连续变化。
+
+${lifeStatePatchRule}
 
 【2. 完整角色人设】:
 - 姓名: ${character?.name || 'AI'}
@@ -7236,7 +7256,9 @@ ${
     "physicalState": "身体微微放松",
     "behavior": "目光柔和地看着你",
     "intimateState": { "active": false }
-  }${needsSummaryUpdate ? ',\n  "contextSummaryUpdate": "请用100~180字精炼更新本场线下至今的前情摘要，承接较早剧情要点"' : ''}
+  },
+  "contextSummaryUpdate": "${needsSummaryUpdate ? '请用100~180字精炼更新本场线下至今的前情摘要，承接较早剧情要点' : ''}",
+  "lifeStatePatch": {}
 }`;
 
       // Blocks 6, 7, 8, 9 in exact required order
@@ -7303,11 +7325,22 @@ ${
 - 举止神态: ${previousState?.behavior || '平静注视'}
 ${prevIntimateLine}`);
       // Block 9: Relevant long-term memories, WorldBooks, life state, historical offline experiences
-      const memSections = [recalledMemories, lifeStateContext, worldBookContext].filter(Boolean).join('\n\n');
+      const offlineLifeStateBlock =
+        Array.isArray(activeLifeEvents) && activeLifeEvents.length > 0
+          ? `【真实用户当前活跃生活状态（仅供现实生活状态延续与 lifeStatePatch 更新/完结参考，切勿与剧情混为一谈）】:\n${activeLifeEvents
+              .slice(0, 6)
+              .map((evt: any) => {
+                const idPart = evt.id ? `id="${evt.id}"` : '';
+                const progressPart = evt.latestProgress ? ` | 最新进展: ${evt.latestProgress}` : '';
+                return `- [${idPart}, ${evt.type || 'custom'}, ${evt.status || 'ongoing'}] ${evt.title}: ${evt.summary || ''}${progressPart}`;
+              })
+              .join('\n')}`
+          : lifeStateContext;
+      const memSections = [recalledMemories, offlineLifeStateBlock, worldBookContext].filter(Boolean).join('\n\n');
       promptParts.push(`【9. 相关长期记忆、世界书、生活状态与历史线下经历】:\n${memSections || '（当前无额外调阅项）'}`);
 
       promptParts.push(
-        `【用户此刻的动作或话语（${realNowStr}）】:\n${userInput}\n\n请严格按照 segments（动作与语言分段）与 state 格式输出 JSON：`
+        `【用户此刻的动作或话语（${realNowStr}）】:\n${userInput}\n\n请严格按照 segments（动作与语言分段）、state、contextSummaryUpdate 与 lifeStatePatch（无明确真实变化时为 {}）格式输出 JSON：`
       );
 
       const offlineStart = Date.now();
@@ -7337,6 +7370,7 @@ ${prevIntimateLine}`);
       let parsedAction = '';
       let parsedState = previousState || {};
       let contextSummaryUpdate = '';
+      let rawLifeStatePatch: unknown = undefined;
 
       try {
         const parsed = JSON.parse(cleanJson);
@@ -7346,6 +7380,7 @@ ${prevIntimateLine}`);
         parsedState = parsed.state || previousState || {};
         contextSummaryUpdate =
           typeof parsed.contextSummaryUpdate === 'string' ? parsed.contextSummaryUpdate.trim() : '';
+        rawLifeStatePatch = parsed.lifeStatePatch;
       } catch {
         // Attempt resilient extraction if reverse proxy returned slightly malformed JSON
         const jsonObjMatch = cleanJson.match(/\{[\s\S]*\}/);
@@ -7359,6 +7394,7 @@ ${prevIntimateLine}`);
             parsedState = parsed2.state || previousState || {};
             contextSummaryUpdate =
               typeof parsed2.contextSummaryUpdate === 'string' ? parsed2.contextSummaryUpdate.trim() : '';
+            rawLifeStatePatch = parsed2.lifeStatePatch;
             recovered = true;
           } catch {}
         }
@@ -7384,6 +7420,11 @@ ${prevIntimateLine}`);
         }
       }
 
+      const validatedLifeStatePatch = allowLifeStateInOfflineReply
+        ? sanitizeLifeStatePatch(rawLifeStatePatch)
+        : {};
+      const hasOfflineLifePatch = !isEmptyLifeStatePatch(validatedLifeStatePatch);
+
       const segments = normalizeServerOfflineSegments(rawSegments, parsedReply, parsedAction);
       if (segments.length === 0) {
         throw new Error('AI 模型未能输出有效的分段回复内容');
@@ -7399,16 +7440,22 @@ ${prevIntimateLine}`);
         ? detailedOffline.reasoningSource
         : 'none';
 
+      const offlinePurpose = isRegenerate
+        ? `线下模式重新生成回复 - ${character?.name || 'AI'} (耗时 ${offlineDuration}ms)`
+        : `线下模式回复（包含生活状态判断） - ${character?.name || 'AI'} (耗时 ${offlineDuration}ms)`;
+
       return {
         success: true,
+        requestId: reqKey || undefined,
         segments,
         reply: plainReply,
         action: firstAction,
         state: parsedState,
+        lifeStatePatch: validatedLifeStatePatch,
         thinkingProcess: offlineThinking,
         reasoningAvailable: offlineReasoningAvailable,
         reasoningSource: offlineReasoningSource,
-        contextSummaryUpdate: contextSummaryUpdate || undefined,
+        contextSummaryUpdate: contextSummaryUpdate || '',
         contextMetrics: effectiveOfflineMetrics,
         apiLog: buildApiLogObject({
           appName: '线下模式-AI',
@@ -7418,16 +7465,19 @@ ${prevIntimateLine}`);
           category: 'text_generation',
           status: 'success',
           httpStatus: 200,
+          requestId: reqKey || undefined,
           durationMs: offlineDuration,
           usage: detailedOffline.usage,
           isRealTokens: detailedOffline.isRealTokens,
           protocol: apiProtocol,
+          endpointType: apiProtocol === 'openai_compatible' ? 'chat_completions' : 'generate_content',
           headersReceived: true,
           upstreamRequestSent: true,
           reasoningAvailable: offlineReasoningAvailable,
           reasoningSource: offlineReasoningSource,
           reasoningCharCount: offlineThinking.length,
-          purpose: `与 ${character?.name || 'AI'} 线下互动 (耗时 ${offlineDuration}ms)`,
+          hasLifeStatePatch: hasOfflineLifePatch,
+          purpose: offlinePurpose,
           contextRawCount: effectiveOfflineMetrics.rawCount,
           contextSummarizedCount: effectiveOfflineMetrics.summarizedCount,
           contextEstimatedTokens: effectiveOfflineMetrics.estimatedTokens,
@@ -7436,7 +7486,6 @@ ${prevIntimateLine}`);
       };
     };
 
-    const reqKey = typeof requestId === 'string' && requestId.trim() ? requestId.trim() : '';
     if (reqKey) {
       const pending = executeGeneration();
       offlineChatIdempotencyCache.set(reqKey, { expiresAt: Date.now() + 5 * 60 * 1000, pending });

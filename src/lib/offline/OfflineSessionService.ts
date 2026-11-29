@@ -47,10 +47,16 @@ import {
 import { recallCharacterMemories } from '../chatDb';
 import { searchAiMemoryChunks } from '../aiMemoryVaultDb';
 import { getAiArchiveConfig } from '../chatArchiveDb';
-import { getLifeContextForPrompt } from '../lifeState/lifeStateStore';
-import { triggerLifeStateExtraction } from '../lifeState/lifeStateExtractor';
+import {
+  applyLifeStatePatchFromReply,
+  getCompactActiveLifeEventsForPrompt,
+  getLifeContextForPrompt,
+} from '../lifeState/lifeStateStore';
+import { loadProactiveSettings } from '../proactive/proactiveStore';
 import { loadWorldBooks, loadPermissions } from '../storage';
 import { evaluateWorldBookContext } from '../aiReply/contextEvaluator';
+
+const appliedOfflineLifeStateRequestIds = new Set<string>();
 
 export interface SendOfflineMessageOptions {
   messageId?: string;
@@ -279,7 +285,18 @@ export class OfflineSessionService {
           : Promise.resolve(''),
       ]);
 
+      let autoExtractLifeState = true;
+      try {
+        const proactiveSettings = loadProactiveSettings();
+        autoExtractLifeState =
+          proactiveSettings.lifeState?.enabled !== false &&
+          proactiveSettings.lifeState?.autoExtractFromChat !== false;
+      } catch {
+        autoExtractLifeState = true;
+      }
+
       const lifeStateContext = getLifeContextForPrompt(character.id);
+      const activeLifeEvents = getCompactActiveLifeEventsForPrompt(character.id, 5);
       const timezone = session.timezone || getDeviceTimeZone();
       const currentTime = formatOfflinePromptDateTime(Date.now());
       const startedAtStr = formatOfflinePromptDateTime(session.startedAt);
@@ -308,6 +325,8 @@ export class OfflineSessionService {
           .filter(Boolean)
           .join('\n\n'),
         lifeStateContext,
+        activeLifeEvents,
+        includeLifeStateExtraction: autoExtractLifeState,
         worldBookContext: worldBookEval?.promptText,
         previousState: lastState,
         userInput: userText,
@@ -388,13 +407,23 @@ export class OfflineSessionService {
       };
       await saveOfflineSession(updatedSession);
 
-      // 8. Background trigger for Life State Event extraction
-      triggerLifeStateExtraction(
-        [persistedUserMsg, aiMsg].map(
-          (m) => ({ id: m.id, sender: m.sender, text: m.text, timestamp: m.timestamp } as any)
-        ),
-        character.id
-      ).catch(() => {});
+      // 8. Locally validate & apply lifeStatePatch returned by the single offline-chat response (0 extra API calls)
+      if (
+        autoExtractLifeState &&
+        data.lifeStatePatch &&
+        !appliedOfflineLifeStateRequestIds.has(requestId)
+      ) {
+        appliedOfflineLifeStateRequestIds.add(requestId);
+        if (appliedOfflineLifeStateRequestIds.size > 200) {
+          const oldest = appliedOfflineLifeStateRequestIds.values().next().value;
+          if (oldest) appliedOfflineLifeStateRequestIds.delete(oldest);
+        }
+        await applyLifeStatePatchFromReply(data.lifeStatePatch, {
+          characterId: character.id,
+          sourceMessageIds: [persistedUserMsg.id, aiMsg.id],
+          autoExtractEnabled: autoExtractLifeState,
+        }).catch(() => {});
+      }
 
       return {
         userMessage: persistedUserMsg,
@@ -524,6 +553,8 @@ export class OfflineSessionService {
         .filter(Boolean)
         .join('\n\n'),
       lifeStateContext: getLifeContextForPrompt(character.id),
+      includeLifeStateExtraction: false,
+      isRegenerate: true,
       worldBookContext: worldBookEval?.promptText,
       previousState,
       userInput,

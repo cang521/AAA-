@@ -35,7 +35,23 @@ const VALID_STATUSES = new Set<LifeEventStatus>([
   'cancelled',
 ]);
 
-const TRIVIAL_NOOP_VALUES = new Set(['无', '无变化', '没有', '暂无', '正常', 'none', 'null', 'n/a', 'na', '-']);
+const TRIVIAL_NOOP_VALUES = new Set([
+  '无',
+  '无变化',
+  '暂无变化',
+  '无明显变化',
+  '没有',
+  '没有变化',
+  '保持不变',
+  '暂无',
+  '正常',
+  'none',
+  'null',
+  'n/a',
+  'na',
+  'unchanged',
+  '-',
+]);
 
 function cleanPatchString(raw: unknown, maxLen: number): string | undefined {
   if (typeof raw !== 'string') return undefined;

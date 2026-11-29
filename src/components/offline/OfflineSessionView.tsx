@@ -258,7 +258,8 @@ export const OfflineSessionView: React.FC<OfflineSessionViewProps> = ({
       retryTargetMsg?.clientMessageId ||
       retryTargetMsg?.id ||
       `offmsg_u_${now}_${Math.random().toString(36).substring(2, 7)}`;
-    const requestId = `offreq_${now}_${Math.random().toString(36).substring(2, 7)}`;
+    const requestId =
+      retryTargetMsg?.requestId || `offreq_${now}_${Math.random().toString(36).substring(2, 7)}`;
 
     const optimisticUserMsg: OfflineMessage = {
       id: retryTargetMsg?.id || stableClientMessageId,
