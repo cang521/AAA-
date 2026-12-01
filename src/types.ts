@@ -1763,6 +1763,30 @@ export interface TheaterPreset {
   categoryName?: string;
 }
 
+export interface TheaterDrawRole {
+  name: string;
+  description: string;
+  secretTemplate?: string;
+}
+
+export interface TheaterDrawResult {
+  presetId: string;
+  index?: number;
+  title: string;
+  summary?: string;
+  background: string;
+  worldSetting?: string;
+  initialScene?: string;
+  initialTime?: string;
+  initialLocation?: string;
+  tags?: string[];
+  category?: string;
+  categoryName?: string;
+  roleA: TheaterDrawRole;
+  roleB: TheaterDrawRole;
+  userRoleKey?: 'A' | 'B';
+}
+
 export interface TheaterMessage {
   id: string;
   sender: 'user' | 'ai' | 'system' | 'narrator';
@@ -1798,6 +1822,12 @@ export interface TheaterSession {
   chapter: string;
   userRole: TheaterRole;
   aiRole: TheaterRole;
+  roleA?: TheaterDrawRole;
+  roleB?: TheaterDrawRole;
+  userRoleKey?: 'A' | 'B';
+  resolvedUserRole?: TheaterRole;
+  resolvedAiRole?: TheaterRole;
+  selectedAiId?: string;
   messages: TheaterMessage[];
   tasks: TheaterTask[];
   inventory: TheaterItem[];

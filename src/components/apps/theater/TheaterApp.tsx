@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { AiCharacter, TheaterPreset, TheaterSession } from '../../../types';
+import { AiCharacter, TheaterDrawResult, TheaterPreset, TheaterSession } from '../../../types';
 import { loadCharactersFromStorage } from '../../../lib/characterPersistence';
 import { loadTheaterSessionsFromDb, saveTheaterSessionToDb } from '../../../lib/theater/theaterDb';
 import { generateInitialTheaterScenario } from '../../../lib/theater/theaterEngine';
+import { normalizeTheaterSession } from '../../../lib/theater/theaterDrawHelpers';
 import { TheaterDrawModal } from './TheaterDrawModal';
 import { TheaterCustomSelectModal } from './TheaterCustomSelectModal';
 import { TheaterCreateCustomModal } from './TheaterCreateCustomModal';
@@ -32,11 +33,15 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
     const chars = loadCharactersFromStorage();
     setCharacters(chars);
     loadTheaterSessionsFromDb().then(list => {
-      setRecentSessions(list.filter(s => s.status === 'playing'));
+      setRecentSessions(list.filter(s => s.status === 'playing').map(normalizeTheaterSession));
     });
   }, []);
 
-  const handleStartSession = async (character: AiCharacter, preset: TheaterPreset) => {
+  const handleStartSession = async (
+    character: AiCharacter,
+    preset: TheaterPreset,
+    drawResult?: TheaterDrawResult
+  ) => {
     setShowDrawModal(false);
     setShowCustomModal(false);
     setShowCreateModal(false);
@@ -45,8 +50,14 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
     setInitError(null);
 
     try {
-      const scenario = await generateInitialTheaterScenario(character, preset, userNickname);
-      
+      const scenario = await generateInitialTheaterScenario(
+        character,
+        preset,
+        userNickname,
+        undefined,
+        drawResult
+      );
+
       const newSession: TheaterSession = {
         id: 'session_' + Date.now(),
         characterId: character.id,
@@ -60,6 +71,16 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
         chapter: scenario.chapter,
         userRole: scenario.userRole,
         aiRole: scenario.aiRole,
+        ...(drawResult
+          ? {
+              roleA: drawResult.roleA,
+              roleB: drawResult.roleB,
+              userRoleKey: drawResult.userRoleKey,
+              resolvedUserRole: scenario.userRole,
+              resolvedAiRole: scenario.aiRole,
+              selectedAiId: character.id,
+            }
+          : {}),
         messages: [scenario.openingMessage],
         tasks: [],
         inventory: [],
@@ -70,9 +91,9 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
       };
 
       await saveTheaterSessionToDb(newSession);
-      setActiveSession(newSession);
+      setActiveSession(normalizeTheaterSession(newSession));
     } catch (e: any) {
-      console.error('Failed to initialize session', e);
+      console.warn('Failed to initialize session:', e);
       setInitError(e?.message || '剧场生成失败，请检查API配置或稍后重试。');
     } finally {
       setIsInitializing(false);
@@ -87,7 +108,7 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
         onBack={() => {
           setActiveSession(null);
           loadTheaterSessionsFromDb().then(list => {
-            setRecentSessions(list.filter(s => s.status === 'playing'));
+            setRecentSessions(list.filter(s => s.status === 'playing').map(normalizeTheaterSession));
           });
         }}
         onUpdateSession={(updated) => setActiveSession(updated)}
@@ -159,7 +180,7 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
                 return (
                   <div
                     key={session.id}
-                    onClick={() => setActiveSession(session)}
+                    onClick={() => setActiveSession(normalizeTheaterSession(session))}
                     className="p-4 rounded-2xl bg-white dark:bg-zinc-900 border border-[#CFE8F7] dark:border-zinc-800 hover:border-[#3182CE] transition cursor-pointer flex items-center justify-between shadow-[0_4px_16px_rgba(99,179,237,0.08)] active:scale-[0.99] group"
                   >
                     <div className="space-y-1 min-w-0 pr-3">
@@ -304,7 +325,7 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
           onClose={() => setShowArchives(false)}
           onSelectSession={(session) => {
             setShowArchives(false);
-            setActiveSession(session);
+            setActiveSession(normalizeTheaterSession(session));
           }}
         />
       )}

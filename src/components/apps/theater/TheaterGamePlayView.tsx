@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { TheaterSession, TheaterMessage, AiCharacter } from '../../../types';
 import { sendTheaterChatMessage, generateTheaterMemoirSummary } from '../../../lib/theater/theaterEngine';
 import { saveTheaterSessionToDb } from '../../../lib/theater/theaterDb';
+import { getResolvedSessionRoles } from '../../../lib/theater/theaterDrawHelpers';
 import {
   ArrowLeft, Send, Shield, Sparkles, MapPin, Clock, Heart, Dice5,
   AlertCircle, RefreshCw, LogOut, X, Check
@@ -36,7 +37,9 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   const [saveToMemory, setSaveToMemory] = useState<boolean>(true);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const aiChar = characters.find(c => c.id === session.characterId) || characters[0];
+  const { userRole: resolvedUserRole, aiRole: resolvedAiRole } = getResolvedSessionRoles(session);
+  const targetAiId = session.selectedAiId || session.characterId;
+  const aiChar = characters.find(c => c.id === targetAiId) || characters[0];
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -308,7 +311,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
 
           const isUser = msg.sender === 'user';
           const avatar = isUser ? '' : aiChar?.avatar;
-          const name = isUser ? session.userRole.name : session.aiRole.name;
+          const name = isUser ? resolvedUserRole.name : resolvedAiRole.name;
 
           return (
             <div key={msg.id} className={`flex items-start gap-3 ${isUser ? 'flex-row-reverse' : ''}`}>
@@ -360,7 +363,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
             />
             <div className="p-4 rounded-3xl bg-white dark:bg-zinc-900 border border-[#CFE8F7] dark:border-zinc-800 text-[#6F8798] dark:text-zinc-400 text-xs flex items-center gap-2 shadow-sm">
               <RefreshCw className="w-4 h-4 animate-spin text-[#3182CE]" />
-              <span>{session.aiRole.name} 正在结合秘密与人设构思回应...</span>
+              <span>{resolvedAiRole.name} 正在结合秘密与人设构思回应...</span>
             </div>
           </div>
         )}
@@ -414,7 +417,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
           <div className="flex items-center gap-2">
             <input
               type="text"
-              placeholder={`对 ${session.aiRole.name} 说点什么...`}
+              placeholder={`对 ${resolvedAiRole.name} 说点什么...`}
               value={inputText}
               onChange={e => setInputText(e.target.value)}
               className="flex-1 px-4 py-2.5 rounded-xl bg-[#F6FBFF] dark:bg-zinc-950 border border-[#CFE8F7] dark:border-zinc-800 text-sm text-[#24445C] dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-sky-400/40 placeholder-[#8CA0AE]"
@@ -449,25 +452,25 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
             <div className="space-y-3">
               <div className="p-4 rounded-2xl bg-[#F6FBFF] dark:bg-zinc-950 border border-[#CFE8F7] dark:border-zinc-800 space-y-1.5">
                 <div className="text-xs font-bold text-[#2B6CB0] dark:text-sky-400 uppercase tracking-wider">
-                  你的角色：{session.userRole.name}
+                  你的角色：{resolvedUserRole.name}
                 </div>
                 <div className="text-xs text-[#24445C] dark:text-zinc-300">
-                  <strong>身份：</strong>{session.userRole.identity}
+                  <strong>身份：</strong>{resolvedUserRole.identity}
                 </div>
                 <div className="text-xs text-[#6F8798] dark:text-zinc-400 leading-relaxed">
-                  <strong>你的隐藏秘密：</strong>{session.userRole.secret}
+                  <strong>你的隐藏秘密：</strong>{resolvedUserRole.secret}
                 </div>
               </div>
 
               <div className="p-4 rounded-2xl bg-[#F6FBFF] dark:bg-zinc-950 border border-[#CFE8F7] dark:border-zinc-800 space-y-1.5">
                 <div className="text-xs font-bold text-[#2B6CB0] dark:text-sky-400 uppercase tracking-wider">
-                  {aiChar?.name} 的剧场角色：{session.aiRole.name}
+                  {aiChar?.name} 的剧场角色：{resolvedAiRole.name}
                 </div>
                 <div className="text-xs text-[#24445C] dark:text-zinc-300">
-                  <strong>身份：</strong>{session.aiRole.identity}
+                  <strong>身份：</strong>{resolvedAiRole.identity}
                 </div>
                 <div className="text-xs text-[#6F8798] dark:text-zinc-400 leading-relaxed">
-                  <strong>AI 隐秘动机：</strong>{session.aiRole.secret}
+                  <strong>AI 隐秘动机：</strong>{resolvedAiRole.secret}
                 </div>
               </div>
             </div>

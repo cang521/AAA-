@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { TheaterSession } from '../../../types';
 import { loadTheaterSessionsFromDb, deleteTheaterSessionFromDb } from '../../../lib/theater/theaterDb';
+import { getResolvedSessionRoles, normalizeTheaterSession } from '../../../lib/theater/theaterDrawHelpers';
 import { FolderArchive, Play, Trash2, Clock, Sparkles, BookOpen, Heart, X } from 'lucide-react';
 
 interface TheaterArchivesViewProps {
@@ -66,10 +67,11 @@ export const TheaterArchivesView: React.FC<TheaterArchivesViewProps> = ({
           ) : (
             sessions.map(session => {
               const isEnded = session.status === 'ended';
+              const { userRole, aiRole } = getResolvedSessionRoles(session);
               return (
                 <div
                   key={session.id}
-                  onClick={() => onSelectSession(session)}
+                  onClick={() => onSelectSession(normalizeTheaterSession(session))}
                   className="p-4 rounded-2xl border border-sky-100 dark:border-zinc-800 bg-white dark:bg-zinc-900/80 hover:border-sky-300 transition cursor-pointer flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 group shadow-sm active:scale-[0.99]"
                 >
                   <div className="space-y-1.5 flex-1 min-w-0">
@@ -92,7 +94,7 @@ export const TheaterArchivesView: React.FC<TheaterArchivesViewProps> = ({
                     </h3>
 
                     <div className="text-xs text-slate-500 dark:text-zinc-400 flex items-center gap-2">
-                      <span>角色：{session.userRole.name} & {session.aiRole.name}</span>
+                      <span>角色：{userRole.name} & {aiRole.name}</span>
                       <span>• {session.chapter}</span>
                       <span>• {session.currentLocation}</span>
                     </div>
@@ -108,7 +110,10 @@ export const TheaterArchivesView: React.FC<TheaterArchivesViewProps> = ({
                       </button>
                     )}
                     <button
-                      onClick={() => onSelectSession(session)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectSession(normalizeTheaterSession(session));
+                      }}
                       className="px-3.5 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-600 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
                     >
                       <Play className="w-3.5 h-3.5 fill-white" /> {isEnded ? '回顾' : '继续'}

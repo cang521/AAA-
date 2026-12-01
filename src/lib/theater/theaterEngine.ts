@@ -1,10 +1,16 @@
-import { AiCharacter, TheaterPreset, TheaterRole, TheaterSession, TheaterMessage } from '../../types';
+import { AiCharacter, TheaterPreset, TheaterRole, TheaterSession, TheaterMessage, TheaterDrawResult } from '../../types';
 import { BUILTIN_THEATER_PRESETS } from './theaterPresets';
 import { getRecentDrawIdsFromDb, addRecentDrawIdToDb } from './theaterDb';
 import { getApiConfigForEngine } from '../apiConfigStore';
 import { apiFetch, ensureBackendReady } from '../localBackend';
 import { loadWorldBooks } from '../storage';
 import { evaluateWorldBookContext } from '../aiReply/contextEvaluator';
+import {
+  buildDrawnScenarioPrompt,
+  createDrawResultFromPreset,
+  getResolvedSessionRoles,
+  resolveDrawnRoleAssignment,
+} from './theaterDrawHelpers';
 
 /**
  * 官方抽签池只读取内置 70 条。
@@ -115,26 +121,16 @@ export function resolveRoleAssignment(
 }
 
 /**
- * 随机抽取剧场预设（自动过滤并适配AI性别，避免近期重复）
+ * 随机抽取剧场预设（不进行任何性别筛选或性别限制，仅避免近期重复）
  */
 export async function getRandomTheaterPreset(
-  aiCharacter?: AiCharacter,
-  userGender?: string
+  _aiCharacter?: AiCharacter,
+  _userGender?: string
 ): Promise<TheaterPreset> {
   const all = await getAllAvailablePresets();
   const recentIds = await getRecentDrawIdsFromDb();
 
-  // 若提供了 AI 角色，优先筛选性别兼容的预设
-  let candidates = aiCharacter ? all.filter(p => validateGenderCompatibility(aiCharacter, p)) : all;
-  if (candidates.length === 0) {
-    candidates = all; // 备用兜底
-  }
-
-  // 优先排除近期已抽取的预设
-  let pool = candidates.filter(p => !recentIds.includes(p.id));
-  if (pool.length === 0) {
-    pool = candidates;
-  }
+  let pool = all.filter(p => !recentIds.includes(p.id));
   if (pool.length === 0) {
     pool = all;
   }
@@ -142,6 +138,21 @@ export async function getRandomTheaterPreset(
   const selected = pool[Math.floor(Math.random() * pool.length)];
   await addRecentDrawIdToDb(selected.id);
   return selected;
+}
+
+/**
+ * 随机抽取抽签剧场结果：只抽出同一条预设的剧场主题/背景与中立角色A/角色B，
+ * 不提前分配用户与AI角色，不按男女匹配或限制。
+ */
+export async function drawRandomTheaterResult(): Promise<{
+  preset: TheaterPreset;
+  drawResult: TheaterDrawResult;
+}> {
+  const preset = await getRandomTheaterPreset();
+  return {
+    preset,
+    drawResult: createDrawResultFromPreset(preset),
+  };
 }
 
 /**
@@ -187,7 +198,8 @@ export async function generateInitialTheaterScenario(
   character: AiCharacter,
   preset: TheaterPreset,
   userNickname: string,
-  userGender?: string
+  userGender?: string,
+  drawResult?: TheaterDrawResult
 ): Promise<{
   title: string;
   worldBackground: string;
@@ -199,15 +211,10 @@ export async function generateInitialTheaterScenario(
   aiRole: TheaterRole;
   openingMessage: TheaterMessage;
 }> {
-  const { textApiConfig } = getApiConfigForEngine();
-  if (!textApiConfig?.apiKey && !textApiConfig?.baseUrl) {
-    throw new Error('未配置语言模型API，请前往「系统设置 → API设置」配置文本生成API。');
-  }
+  const apiConfig = getApiConfigForEngine();
+  const { textApiConfig } = apiConfig;
 
   await ensureBackendReady('theater-initial-scenario');
-
-  // 计算角色双向分配
-  const { userRole, aiRole } = resolveRoleAssignment(character, userNickname, preset, userGender);
 
   // 尝试注入该角色相关的世界书词条或性格设定
   let worldBookPrompt = '';
@@ -219,7 +226,28 @@ export async function generateInitialTheaterScenario(
     }
   } catch {}
 
-  const prompt = `你正在主持名为「小剧场」的沉浸式双人互动角色扮演游戏。
+  let userRole: TheaterRole;
+  let aiRole: TheaterRole;
+  let prompt: string;
+
+  if (drawResult) {
+    const resolved = resolveDrawnRoleAssignment(character, userNickname, drawResult);
+    userRole = resolved.userRole;
+    aiRole = resolved.aiRole;
+    prompt = buildDrawnScenarioPrompt({
+      aiCharacter: character,
+      drawResult,
+      resolvedUserRole: userRole,
+      resolvedAiRole: aiRole,
+      selectedUserConfig: resolved.selectedUserConfig,
+      selectedAiConfig: resolved.selectedAiConfig,
+      worldBookPrompt,
+    });
+  } else {
+    const legacyResolved = resolveRoleAssignment(character, userNickname, preset, userGender);
+    userRole = legacyResolved.userRole;
+    aiRole = legacyResolved.aiRole;
+    prompt = `你正在主持名为「小剧场」的沉浸式双人互动角色扮演游戏。
 请根据以下预设、双方角色分配与人设，生成专属开局剧本设定与双方秘密。
 
 【预设标题】${preset.title}
@@ -258,6 +286,7 @@ ${worldBookPrompt}
     "thoughts": "AI角色此时内心的隐秘思绪（对自己秘密的盘算或对用户的暗中观察）"
   }
 }`;
+  }
 
   let res: Response;
   try {
@@ -266,6 +295,7 @@ ${worldBookPrompt}
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         prompt,
+        apiConfig,
         textApiConfig,
         theaterType: 'scenario',
       }),
@@ -354,12 +384,12 @@ export async function sendTheaterChatMessage(
   updatedChapter?: string;
   intimacyDelta?: number;
 }> {
-  const { textApiConfig } = getApiConfigForEngine();
-  if (!textApiConfig?.apiKey && !textApiConfig?.baseUrl) {
-    throw new Error('未配置语言模型API，请前往「系统设置 → API设置」配置API密钥。');
-  }
+  const apiConfig = getApiConfigForEngine();
+  const { textApiConfig } = apiConfig;
 
   await ensureBackendReady('theater-chat');
+
+  const { userRole: resolvedUserRole, aiRole: resolvedAiRole } = getResolvedSessionRoles(session);
 
   // 上下文扩展至当前会话最近 60 条消息，保留最近 30 条原文细节
   const allHistory = session.messages || [];
@@ -369,7 +399,7 @@ export async function sendTheaterChatMessage(
   const formattedHistory = recentMessages.map((m, idx) => {
     const isAi = m.sender === 'ai';
     const isUser = m.sender === 'user';
-    const roleName = isUser ? session.userRole.name : isAi ? session.aiRole.name : '【系统/命运】';
+    const roleName = isUser ? resolvedUserRole.name : isAi ? resolvedAiRole.name : '【系统/命运】';
     const actionPart = m.action ? ` [动作/神态: ${m.action}]` : '';
     const thoughtsPart = isAi && m.thoughts ? ` [隐秘心声: ${m.thoughts}]` : '';
     return `${idx + 1}. ${roleName}${actionPart}: ${m.text}${thoughtsPart}`;
@@ -385,7 +415,7 @@ export async function sendTheaterChatMessage(
     }
   } catch {}
 
-  const characterPersona = character?.persona || session.aiRole.description || '沉浸式角色扮演';
+  const characterPersona = character?.persona || resolvedAiRole.description || '沉浸式角色扮演';
 
   const prompt = `你正在参与名为「小剧场」的沉浸式双人互动角色扮演游戏。请完全融入角色，做出深度、生动且具推进力的回应。
 
@@ -396,25 +426,23 @@ export async function sendTheaterChatMessage(
 【当前亲密度】${session.intimacy}/100
 
 【AI扮演的角色】
-- 名字：${session.aiRole.name}
-- 身份：${session.aiRole.identity}
-- 性别：${session.aiRole.gender}
-- 你的专属隐秘秘密与动机：${session.aiRole.secret}
+- 名字：${resolvedAiRole.name}
+- 身份：${resolvedAiRole.identity}
+- 你的专属隐秘秘密与动机：${resolvedAiRole.secret}
 - 性格人设与说话风格：${characterPersona}
 
 【用户扮演的角色】
-- 名字：${session.userRole.name}
-- 身份：${session.userRole.identity}
-- 性别：${session.userRole.gender}
+- 名字：${resolvedUserRole.name}
+- 身份：${resolvedUserRole.identity}
 ${worldBookPrompt}
 【对话历史记录（最近${recentMessages.length}条，请保持剧情与情感递进的连续性）】
 ${formattedHistory}
 
 【用户最新行动与发言】
-用户(${session.userRole.name})${actionText ? ` [动作/神态: ${actionText}]` : ''}: ${userMessageText}
+用户(${resolvedUserRole.name})${actionText ? ` [动作/神态: ${actionText}]` : ''}: ${userMessageText}
 
 【回复要求】
-1. 必须完全根据自身身份与秘密做出有张力的反应，不要迎合，要有角色自主性格。
+1. 必须严格且仅扮演「${resolvedAiRole.name}」（${resolvedAiRole.identity}），绝对不能抢占用户扮演的角色（${resolvedUserRole.name}），也不能替用户描写决定性台词与行动。
 2. 将台词和动作神态分开：
    - "text"：纯台词发言（不要在台词里重复包裹动作括号）。
    - "action"：细腻的肢体动作、呼吸神态、眼神交互或环境互动。
@@ -439,6 +467,7 @@ ${formattedHistory}
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         prompt,
+        apiConfig,
         textApiConfig,
         theaterType: 'chat',
       }),
@@ -507,26 +536,27 @@ ${formattedHistory}
  * 生成完结回忆录
  */
 export async function generateTheaterMemoirSummary(session: TheaterSession): Promise<string> {
-  const { textApiConfig } = getApiConfigForEngine();
-  if (!textApiConfig?.apiKey && !textApiConfig?.baseUrl) {
-    return `在这场名为《${session.title}》的旅程中，${session.userRole.name}与${session.aiRole.name}并肩经历了波澜壮阔的冒险，彼此的羁绊深入心底。`;
-  }
+  const { userRole, aiRole } = getResolvedSessionRoles(session);
+  const apiConfig = getApiConfigForEngine();
+  const { textApiConfig } = apiConfig;
 
-  const summaryPrompt = `请为以下「小剧场」角色扮演游戏会话生成一段文笔优美、感情细腻真挚的“结局回忆录”（150-250字），回顾用户(${session.userRole.name})与AI角色(${session.aiRole.name})在这场冒险中的转折与最终羁绊：
+  const summaryPrompt = `请为以下「小剧场」角色扮演游戏会话生成一段文笔优美、感情细腻真挚的“结局回忆录”（150-250字），回顾用户(${userRole.name})与AI角色(${aiRole.name})在这场冒险中的转折与最终羁绊：
 【剧场标题】${session.title}
 【世界观】${session.worldBackground}
 【最终亲密度】${session.intimacy}/100
 【核心剧情片段回顾】
-${session.messages.slice(-25).map(m => `${m.sender === 'user' ? session.userRole.name : session.aiRole.name}: ${m.text}`).join('\n')}
+${session.messages.slice(-25).map(m => `${m.sender === 'user' ? userRole.name : aiRole.name}: ${m.text}`).join('\n')}
 
 请直接返回纯文本摘要，不需要JSON。`;
 
   try {
+    await ensureBackendReady('theater-memoir');
     const res = await apiFetch('/api/gemini/theater-chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         prompt: summaryPrompt,
+        apiConfig,
         textApiConfig,
         theaterType: 'memoir',
       }),
@@ -537,6 +567,6 @@ ${session.messages.slice(-25).map(m => `${m.sender === 'user' ? session.userRole
     }
   } catch {}
 
-  return `在这场名为《${session.title}》的旅程中，${session.userRole.name}与${session.aiRole.name}并肩经历了波折与考验，两人的故事在此刻定格，成为彼此心中最珍贵的记忆。`;
+  return `在这场名为《${session.title}》的旅程中，${userRole.name}与${aiRole.name}并肩经历了波折与考验，两人的故事在此刻定格，成为彼此心中最珍贵的记忆。`;
 }
 
