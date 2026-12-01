@@ -20,6 +20,7 @@ import {
 } from '../../lib/memoryExtractor';
 import { aiReplyTaskManager } from '../../lib/aiReply/AiReplyTaskManager';
 import { AiReplyTaskStatus } from '../../lib/aiReply/AiReplyTaskStore';
+import { resolveTurnMetaForMessage, type ResolvedTurnMeta } from '../../lib/aiReply/turnMetaHelpers';
 import {
   Send,
   Heart,
@@ -396,6 +397,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
 
   // Modals & Drawers
   const [showCoTModal, setShowCoTModal] = useState<string | null>(null);
+  const [coTModalTab, setCoTModalTab] = useState<'innerThought' | 'reasoningSummary'>('innerThought');
   const [msgLongPressMenu, setMsgLongPressMenu] = useState<ChatMessage | null>(null);
   const [isMultiSelectMode, setIsMultiSelectMode] = useState(false);
   const [selectedMsgIds, setSelectedMsgIds] = useState<string[]>([]);
@@ -1873,50 +1875,17 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
   };
 
   const handleOpenCoT = (msgId: string) => {
+    setCoTModalTab('innerThought');
     setShowCoTModal(msgId);
   };
 
-  const resolveTurnThinkingForMessage = (msgId: string): {
-    status: 'available' | 'empty' | 'failed';
-    text: string;
-    source?: ReasoningSource;
-  } => {
-    if (msgId === '__failed__') {
-      return { status: 'failed', text: '' };
-    }
+  const resolveTurnThinkingForMessage = (msgId: string): ResolvedTurnMeta => {
     const pool = latestMessagesRef.current?.length ? latestMessagesRef.current : displayedMessages;
-    const targetMsg = pool.find((m) => m.id === msgId) || displayedMessages.find((m) => m.id === msgId);
-    if (!targetMsg) {
-      return { status: 'empty', text: '' };
+    const primary = resolveTurnMetaForMessage(pool, msgId);
+    if (primary.status !== 'empty' || pool === displayedMessages) {
+      return primary;
     }
-
-    const directThinking = typeof targetMsg.thinkingProcess === 'string' ? targetMsg.thinkingProcess.trim() : '';
-    if (directThinking) {
-      return {
-        status: 'available',
-        text: directThinking,
-        source: targetMsg.reasoningSource,
-      };
-    }
-
-    if (targetMsg.turnId) {
-      const siblingWithThinking = pool.find(
-        (m) => m.turnId === targetMsg.turnId && typeof m.thinkingProcess === 'string' && m.thinkingProcess.trim().length > 0
-      );
-      if (siblingWithThinking?.thinkingProcess) {
-        return {
-          status: 'available',
-          text: siblingWithThinking.thinkingProcess.trim(),
-          source: siblingWithThinking.reasoningSource || targetMsg.reasoningSource,
-        };
-      }
-    }
-
-    if (targetMsg.reasoningStatus === 'failed') {
-      return { status: 'failed', text: '' };
-    }
-
-    return { status: 'empty', text: '' };
+    return resolveTurnMetaForMessage(displayedMessages, msgId);
   };
 
   // Add custom AI character (Requirement 11) — atomic verified persistence
@@ -4096,53 +4065,116 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
         </div>
       )}
 
-      {/* Thinking Process / Chain-of-Thought Modal */}
+      {/* Inner Thought & Reasoning Summary Modal */}
       {showCoTModal && (() => {
         const resolved = resolveTurnThinkingForMessage(showCoTModal);
-        const sourceLabel =
-          resolved.status === 'available'
-            ? resolved.source && resolved.source !== 'none'
-              ? `来源字段: ${resolved.source}`
-              : 'API 原始返回'
-            : resolved.status === 'failed'
+        const hasInner = Boolean(resolved.innerThought);
+        const hasReasoning = Boolean(resolved.reasoningSummary);
+        const showBothTabs = hasInner && hasReasoning;
+        const activeTab: 'innerThought' | 'reasoningSummary' = showBothTabs
+          ? coTModalTab
+          : hasInner
+          ? 'innerThought'
+          : 'reasoningSummary';
+
+        const activeText =
+          activeTab === 'innerThought' ? resolved.innerThought : resolved.reasoningSummary;
+
+        const footerNote =
+          resolved.status === 'failed'
             ? '请求未完成'
-            : '接口未返回思考字段';
+            : !hasInner && !hasReasoning
+            ? '本轮无思考记录'
+            : activeTab === 'innerThought'
+            ? '角色本轮真实内心活动'
+            : resolved.isLegacyThinking
+            ? '推理模块（兼容历史推理记录）'
+            : resolved.source && resolved.source !== 'none'
+            ? `推理模块 · ${resolved.source}`
+            : '本轮推理摘要';
 
         return (
           <div
             onClick={() => setShowCoTModal(null)}
-            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4"
+            className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="wx-modal-card w-full max-w-sm rounded-3xl bg-zinc-900 border border-amber-500/40 p-4 text-white shadow-2xl space-y-3"
+              className="wx-modal-card w-full max-w-sm rounded-3xl bg-zinc-900 border border-zinc-700/80 p-4 text-zinc-100 shadow-2xl space-y-3"
             >
-              <div className="wx-divider flex items-center justify-between border-b border-zinc-800 pb-2">
-                <div className="flex items-center gap-2">
-                  <Brain className="w-5 h-5 text-amber-500" />
-                  <h3 className="wx-primary-text font-semibold text-sm text-amber-300">AI 思考与推理</h3>
-                </div>
+              <div className="wx-divider flex items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
+                {showBothTabs ? (
+                  <div
+                    role="tablist"
+                    aria-label="心理活动与推理模块切换"
+                    className="wx-tab-bar inline-flex items-center p-0.5 rounded-xl bg-zinc-800/90 border border-zinc-700/70 gap-1"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'innerThought'}
+                      onClick={() => setCoTModalTab('innerThought')}
+                      className={`wx-tab-btn px-2.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer flex items-center gap-1.5 ${
+                        activeTab === 'innerThought'
+                          ? 'wx-tab-btn--active bg-zinc-700 text-white shadow-2xs'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      <Heart className="w-3.5 h-3.5" />
+                      <span>心理活动</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'reasoningSummary'}
+                      onClick={() => setCoTModalTab('reasoningSummary')}
+                      className={`wx-tab-btn px-2.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer flex items-center gap-1.5 ${
+                        activeTab === 'reasoningSummary'
+                          ? 'wx-tab-btn--active bg-zinc-700 text-white shadow-2xs'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      <Brain className="w-3.5 h-3.5" />
+                      <span>推理模块</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    {hasInner ? (
+                      <Heart className="wx-green-text w-4 h-4 text-emerald-400 shrink-0" />
+                    ) : (
+                      <Brain className="wx-green-text w-4 h-4 text-emerald-400 shrink-0" />
+                    )}
+                    <h3 className="wx-primary-text font-semibold text-sm">
+                      {hasInner ? '心理活动' : hasReasoning ? '推理模块' : '心理活动与推理'}
+                    </h3>
+                  </div>
+                )}
+
                 <button
+                  type="button"
                   onClick={() => setShowCoTModal(null)}
-                  className="wx-muted-text text-zinc-400 hover:text-white cursor-pointer"
+                  aria-label="关闭弹窗"
+                  className="wx-muted-text p-1 rounded-lg text-zinc-400 hover:text-white transition cursor-pointer shrink-0"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
 
-              <div className="wx-sub-card wx-primary-text max-h-72 overflow-y-auto bg-zinc-950 p-3 rounded-2xl border border-zinc-800 text-xs font-mono leading-relaxed text-zinc-300 whitespace-pre-wrap">
-                {resolved.status === 'available'
-                  ? resolved.text
+              <div className="wx-sub-card wx-primary-text max-h-80 overflow-y-auto bg-zinc-950/90 p-3.5 rounded-2xl border border-zinc-800 text-[13px] leading-relaxed text-zinc-200 whitespace-pre-wrap break-words">
+                {resolved.status === 'available' && activeText
+                  ? activeText
                   : resolved.status === 'failed'
-                  ? '本次请求未成功完成，无法获取思考内容。'
-                  : '当前模型或中转站未返回思考内容。这不代表模型没有进行内部推理，可能是该模型不开放，或中转站未透传相关字段。'}
+                  ? '本次请求未成功完成，无法获取心理活动或推理内容。'
+                  : '本轮没有记录心理活动或推理内容。'}
               </div>
 
-              <div className="wx-divider pt-2 border-t border-zinc-800 flex justify-between items-center text-[10px] text-zinc-500">
-                <span className="wx-muted-text">{sourceLabel}</span>
+              <div className="wx-divider pt-2 border-t border-zinc-800 flex justify-between items-center text-[11px] text-zinc-400">
+                <span className="wx-muted-text">{footerNote}</span>
                 <button
+                  type="button"
                   onClick={() => setShowCoTModal(null)}
-                  className="wx-btn-secondary px-3 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs cursor-pointer"
+                  className="wx-btn-secondary px-3 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium cursor-pointer transition"
                 >
                   关闭
                 </button>

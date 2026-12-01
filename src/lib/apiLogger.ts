@@ -103,6 +103,8 @@ export interface ApiLogPayload {
   reasoningAvailable?: boolean;
   reasoningSource?: ReasoningSource;
   reasoningCharCount?: number;
+  hasInnerThought?: boolean;
+  hasReasoningSummary?: boolean;
   hasMemoryOperations?: boolean;
   memoryOperationsCount?: number;
   hasLifeStatePatch?: boolean;
@@ -204,6 +206,10 @@ export function recordApiLog(
       reasoningAvailable: typeof payload.reasoningAvailable === 'boolean' ? payload.reasoningAvailable : undefined,
       reasoningSource: payload.reasoningSource,
       reasoningCharCount: typeof payload.reasoningCharCount === 'number' ? payload.reasoningCharCount : undefined,
+      hasInnerThought:
+        typeof payload.hasInnerThought === 'boolean' ? payload.hasInnerThought : undefined,
+      hasReasoningSummary:
+        typeof payload.hasReasoningSummary === 'boolean' ? payload.hasReasoningSummary : undefined,
       hasMemoryOperations:
         typeof payload.hasMemoryOperations === 'boolean' ? payload.hasMemoryOperations : undefined,
       memoryOperationsCount:

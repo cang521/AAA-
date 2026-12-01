@@ -34,6 +34,12 @@ import {
   isEmptyLifeStatePatch,
   sanitizeLifeStatePatch,
 } from './src/lib/lifeState/lifeStatePatch';
+import {
+  buildRecentInnerThoughts,
+  parseUnifiedChatResponse,
+  sanitizeUnifiedTextField,
+  type RecentInnerThoughtEntry,
+} from './src/lib/aiReply/turnMetaHelpers';
 
 dotenv.config();
 
@@ -163,6 +169,8 @@ function buildApiLogObject(params: {
   reasoningAvailable?: boolean;
   reasoningSource?: ReasoningSource;
   reasoningCharCount?: number;
+  hasInnerThought?: boolean;
+  hasReasoningSummary?: boolean;
   hasMemoryOperations?: boolean;
   memoryOperationsCount?: number;
   hasLifeStatePatch?: boolean;
@@ -231,6 +239,8 @@ function buildApiLogObject(params: {
     ...(typeof params.reasoningAvailable === 'boolean' ? { reasoningAvailable: params.reasoningAvailable } : {}),
     ...(params.reasoningSource ? { reasoningSource: params.reasoningSource } : {}),
     ...(typeof params.reasoningCharCount === 'number' ? { reasoningCharCount: params.reasoningCharCount } : {}),
+    ...(typeof params.hasInnerThought === 'boolean' ? { hasInnerThought: params.hasInnerThought } : {}),
+    ...(typeof params.hasReasoningSummary === 'boolean' ? { hasReasoningSummary: params.hasReasoningSummary } : {}),
     ...(typeof params.hasMemoryOperations === 'boolean'
       ? { hasMemoryOperations: params.hasMemoryOperations }
       : {}),
@@ -4705,103 +4715,13 @@ function formatFullDateTime(timestamp?: number | string | Date): string {
   return `${YYYY}-${MM}-${DD} ${hh}:${mm}:${ss}`;
 }
 
-function parseUnifiedChatResponse(rawText: string): {
-  parsedObj: Record<string, any> | null;
-  messages: string[];
-  usedPlainTextFallback: boolean;
-} {
-  const source = String(rawText || '').trim();
-  if (!source) {
-    return { parsedObj: null, messages: [], usedPlainTextFallback: true };
-  }
-
-  const tryJson = (candidate: string): Record<string, any> | null => {
-    try {
-      const obj = JSON.parse(candidate);
-      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-        return obj as Record<string, any>;
-      }
-    } catch {
-      // ignore
-    }
-    return null;
-  };
-
-  // 1. Direct JSON or fenced JSON
-  const strippedFence = source
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/```\s*$/i, '')
-    .trim();
-  let parsedObj = tryJson(strippedFence);
-
-  // 2. Substring between first { and last }
-  if (!parsedObj) {
-    const firstBrace = source.indexOf('{');
-    const lastBrace = source.lastIndexOf('}');
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      parsedObj = tryJson(source.slice(firstBrace, lastBrace + 1));
-    }
-  }
-
-  // 3. Extract messages from parsed JSON object
-  if (parsedObj) {
-    let msgs: string[] = [];
-    if (Array.isArray(parsedObj.reply?.messages)) {
-      msgs = parsedObj.reply.messages.filter((m: unknown) => typeof m === 'string' && m.trim().length > 0);
-    } else if (Array.isArray(parsedObj.messages)) {
-      msgs = parsedObj.messages.filter((m: unknown) => typeof m === 'string' && m.trim().length > 0);
-    } else if (typeof parsedObj.reply === 'string' && parsedObj.reply.trim()) {
-      msgs = [parsedObj.reply.trim()];
-    } else if (typeof parsedObj.reply?.text === 'string' && parsedObj.reply.text.trim()) {
-      msgs = [parsedObj.reply.text.trim()];
-    } else if (typeof parsedObj.text === 'string' && parsedObj.text.trim()) {
-      msgs = [parsedObj.text.trim()];
-    }
-    return { parsedObj, messages: msgs, usedPlainTextFallback: false };
-  }
-
-  // 4. Salvage partial JSON-like reply if model truncated near the end without closing braces
-  if (strippedFence.startsWith('{') && (strippedFence.includes('"messages"') || strippedFence.includes('"reply"'))) {
-    const arrMatch = strippedFence.match(/"messages"\s*:\s*\[([\s\S]*?)\]/);
-    if (arrMatch) {
-      const salvagedMsgs: string[] = [];
-      const strRe = /"((?:\\.|[^"\\])*)"/g;
-      let m: RegExpExecArray | null;
-      while ((m = strRe.exec(arrMatch[1])) !== null) {
-        try {
-          const decoded = JSON.parse(`"${m[1]}"`);
-          if (typeof decoded === 'string' && decoded.trim()) {
-            salvagedMsgs.push(decoded.trim());
-          }
-        } catch {
-          if (m[1].trim()) salvagedMsgs.push(m[1].trim());
-        }
-      }
-      if (salvagedMsgs.length > 0) {
-        return { parsedObj: null, messages: salvagedMsgs, usedPlainTextFallback: false };
-      }
-    }
-    const strReplyMatch = strippedFence.match(/"(?:reply|text)"\s*:\s*"((?:\\.|[^"\\])*)"/);
-    if (strReplyMatch && strReplyMatch[1].trim()) {
-      try {
-        const decoded = JSON.parse(`"${strReplyMatch[1]}"`);
-        return { parsedObj: null, messages: [decoded], usedPlainTextFallback: false };
-      } catch {
-        return { parsedObj: null, messages: [strReplyMatch[1]], usedPlainTextFallback: false };
-      }
-    }
-  }
-
-  // 5. Graceful plain-text fallback (no second API call)
-  return { parsedObj: null, messages: [source], usedPlainTextFallback: true };
-}
-
 app.post('/api/gemini/chat', async (req, res) => {
   const {
     character,
     userMessage,
     currentTurnMessageIds = [],
     conversationHistory = [],
+    recentInnerThoughts,
     earlierContextSummary,
     contextMetrics: clientContextMetrics,
     crossChannelTransitionContext,
@@ -5005,19 +4925,25 @@ ${devicesSummary}
 在真实微信聊天中，真人通常把回复拆成 1~4 条简短自然的口语气泡（每条简明随性，不要书面化大段独白）。
 
 【🧩 单次统一结构化输出协议（必须严格遵守）】:
-你必须一次性完成「微信聊天回复」与可选的「长期记忆更新判断」「生活状态更新判断」，只输出一个合法的 JSON 对象（不要用 Markdown 代码块包裹，不要输出任何 JSON 之外的多余文字或思考前缀）：
+你必须一次性完成「微信聊天回复」「角色心理活动」「回复推理说明」与可选的「长期记忆更新判断」「生活状态更新判断」，只输出一个合法的 JSON 对象（不要用 Markdown 代码块包裹，不要输出任何 JSON 之外的多余文字或思考前缀）：
 {
-  "reply": {
-    "messages": ["第1条自然微信气泡", "可选第2条气泡"]
-  },
+  "messages": ["第1条自然微信气泡", "可选第2条气泡"],
+  "innerThought": "角色此刻真实的心理活动文本",
+  "reasoningSummary": "AI结合人设、记忆、上下文得出本轮回复的简洁推理摘要",
   "memoryOperations": [],
   "lifeStatePatch": {},
   "actions": []
 }
 
 各字段严格规范：
-1. "reply.messages"：必填，1~4 条符合你人设口吻的微信回复文本数组。
-2. "memoryOperations"：${
+1. "messages"：必填，1~4 条符合你人设口吻的微信回复文本数组。本字段中只能放发给用户的微信聊天台词，绝对不要混入心理活动、推理说明或 JSON 字段。
+2. "innerThought"：必填，角色视角（第一人称）的真实心理活动。
+   - 必须结合角色人设、与用户的关系、长期记忆以及当前对话，写出角色此刻真实的情绪波动、心理反应以及没有直接对用户说出口的想法（可以包含轻微顾虑、心动、别扭、在意、忍住没问的话等真实感细节）。
+   - 必须贴合角色设定；除非角色本身设定就是自我认知为AI，否则严禁出现“作为AI”“根据人设我需要”等机械出戏的元叙述。
+3. "reasoningSummary"：必填，简洁、自然、易读的中文推理摘要。
+   - 简明说明 AI 如何理解用户本轮消息意图、调用了哪些关键人设/记忆/时间上下文、以及为什么作出当前回复策略。
+   - 只输出清晰易懂的判断依据摘要即可，不要输出冗长套话，也不要编造或模仿隐藏推理链标签。
+4. "memoryOperations"：${
         allowMemoryInReply
           ? `【默认必须为 []】！每轮最多只能输出 1 条高价值操作；普通闲聊、寒暄、情绪碎片（如“我困了”“今天吃啥”）、AI自己的台词、或没有长期价值的话必须输出 []。
    - 仅当本轮用户明确表达了值得长期记住的事实（如“记住我不能吃青霉素”、过敏史、核心偏好、边界底线、重要约定、长期项目/目标）时才输出：
@@ -5028,14 +4954,14 @@ ${devicesSummary}
    - 当对已有非保护记忆进行合并或更新时，action 设为 "merge" 或 "replace" 并准确填写记忆库方括号中的数字编号 targetIndex。`
           : `当前角色已关闭自动长期记忆提取，本字段必须始终输出 []。`
       }
-3. "lifeStatePatch"：${
+5. "lifeStatePatch"：${
         allowLifeStateInReply
           ? `【默认必须为 {}】！仅当本轮聊天明确产生或推进了角色自身近况/情绪/健康/计划/待跟进事件时才填写变更字段；没有变化必须输出 {}。
    - 允许的字段白名单：action("create"|"update"|"resolve"|"none")、id(更新或完结上方已有活跃事件时填对应id)、type("future_plan"|"waiting_result"|"ongoing_issue"|"recent_emotion"|"health_status"|"temporary_goal"|"custom")、title、summary、status("pending"|"ongoing"|"waiting"|"completed"|"cancelled")、importance(1~5)、latestProgress、resolutionSummary、dueHours(1~72)、mood、health、plan、activity。
    - 严禁填写“无”“正常”“暂无”等占位值；玩笑/角色扮演夸张台词不要写入。`
           : `当前已关闭自动生活状态提取，本字段必须始终输出 {}。`
       }
-4. "actions"：无画图指令时必须为 []。
+6. "actions"：无画图指令时必须为 []。
 `;
     } else {
       contextPrompt += `\n【🎨 真实图像生成工具调用能力 (generate_image)】:
@@ -5233,8 +5159,49 @@ ${devicesSummary}
     }
     contents.push(currentMsgStr);
 
+    // Inject up to latest 10 recent innerThought entries for THIS character only (turn-deduplicated, internal monologue only)
+    const characterIdStr = typeof character?.id === 'string' ? character.id : '';
+    let resolvedInnerThoughts: RecentInnerThoughtEntry[] = [];
+    if (Array.isArray(recentInnerThoughts) && recentInnerThoughts.length > 0 && characterIdStr) {
+      const seenTurnIds = new Set<string>();
+      const candidateList: RecentInnerThoughtEntry[] = [];
+      for (const item of recentInnerThoughts) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.characterId && item.characterId !== characterIdStr) continue;
+        const thoughtText = sanitizeUnifiedTextField(item.innerThought);
+        if (!thoughtText) continue;
+        const tId = typeof item.turnId === 'string' && item.turnId.trim() ? item.turnId.trim() : `t_${candidateList.length}`;
+        if (seenTurnIds.has(tId)) continue;
+        seenTurnIds.add(tId);
+        candidateList.push({
+          turnId: tId,
+          characterId: characterIdStr,
+          timestamp: typeof item.timestamp === 'number' ? item.timestamp : 0,
+          innerThought: thoughtText,
+          replySnippet: typeof item.replySnippet === 'string' ? item.replySnippet.trim().slice(0, 80) : '',
+        });
+      }
+      candidateList.sort((a, b) => a.timestamp - b.timestamp);
+      resolvedInnerThoughts = candidateList.slice(-10);
+    } else if (characterIdStr && cleanedHistory && cleanedHistory.length > 0) {
+      resolvedInnerThoughts = buildRecentInnerThoughts(cleanedHistory, characterIdStr, 10);
+    }
+
+    const recentInnerThoughtBlock =
+      resolvedInnerThoughts.length > 0
+        ? `\n【💭 角色近期心理活动记录（仅属于角色 ${character?.name || 'AI'} 自己的内部历史独白，绝不是用户说过的话；用于保持情绪暗线与心理连续性，请勿在回复中直接照抄原文）】:\n` +
+          resolvedInnerThoughts
+            .map((entry, idx) => {
+              const tStr = entry.timestamp ? formatFullDateTime(entry.timestamp) : '近期';
+              const snippetNote = entry.replySnippet ? ` | 对应当时回复：「${entry.replySnippet}」` : '';
+              return `${idx + 1}. [${tStr} | 回复ID:${entry.turnId}${snippetNote}] 当时内心想法：${entry.innerThought}`;
+            })
+            .join('\n') +
+          '\n'
+        : '';
+
     const summaryBlock = mergedEarlierChatSummary ? `\n${mergedEarlierChatSummary}\n` : '';
-    const promptText = contextPrompt + summaryBlock + '\n对话历史：\n' + contents.join('\n');
+    const promptText = contextPrompt + summaryBlock + recentInnerThoughtBlock + '\n对话历史：\n' + contents.join('\n');
 
     let responseText = '';
     let thinkingProcess = '';
@@ -5358,6 +5325,8 @@ ${devicesSummary}
     let validatedLifeStatePatch = sanitizeLifeStatePatch({});
     let contextSummaryPatch: string | undefined;
     let finalBubbles: string[] = [];
+    let innerThought = '';
+    let reasoningSummary = '';
 
     const extractedActions: Array<{
       type: 'generate_image';
@@ -5443,6 +5412,8 @@ ${devicesSummary}
     if (isUnifiedMode) {
       const unifiedParsed = parseUnifiedChatResponse(replyContent);
       const parsedObj = unifiedParsed.parsedObj;
+      innerThought = unifiedParsed.innerThought || '';
+      reasoningSummary = unifiedParsed.reasoningSummary || '';
 
       if (parsedObj) {
         collectImageActionsFromArray(parsedObj.actions);
@@ -5457,8 +5428,17 @@ ${devicesSummary}
           contextSummaryPatch = parsedObj.contextSummaryPatch.trim().slice(0, 400);
         }
         if (allowMemoryInReply) {
+          const rawMemoryOps = Array.isArray(parsedObj.memoryOperations)
+            ? parsedObj.memoryOperations
+            : Array.isArray(parsedObj.memoryPatch)
+            ? parsedObj.memoryPatch
+            : Array.isArray(parsedObj.memoryPatch?.operations)
+            ? parsedObj.memoryPatch.operations
+            : parsedObj.memoryPatch && typeof parsedObj.memoryPatch === 'object' && parsedObj.memoryPatch.action
+            ? [parsedObj.memoryPatch]
+            : [];
           validatedMemoryOps = sanitizeAndValidateMemoryOperations(
-            parsedObj.memoryOperations,
+            rawMemoryOps,
             Array.isArray(character?.memories) ? character.memories : [],
             character?.memoryMetadata,
             1
@@ -5497,19 +5477,26 @@ ${devicesSummary}
     const endpointType = textGenConfig.apiProtocol === 'openai_compatible' ? 'chat_completions' : 'generate_content';
     const hasMemoryOps = validatedMemoryOps.length > 0;
     const hasLifePatch = !isEmptyLifeStatePatch(validatedLifeStatePatch);
+    const hasInnerThought = Boolean(innerThought);
+    const hasReasoningSummary = Boolean(reasoningSummary);
+    const effectiveReasoningAvailable = reasoningAvailable || hasReasoningSummary || hasInnerThought;
     const logPurpose = isUnifiedMode
-      ? `微信私聊主回复（包含记忆与状态判断） - 与 ${character?.name || 'AI'} 对话 (耗时 ${duration}ms)`
+      ? `聊天回复＋心理活动＋推理模块联合生成 - 与 ${character?.name || 'AI'} 对话 (耗时 ${duration}ms)`
       : `与 ${character?.name || 'AI'} 对话交互 (耗时 ${duration}ms)`;
 
     res.json({
       success: true,
       text: replyContent,
       messages: finalBubbles,
+      innerThought,
+      reasoningSummary,
+      hasInnerThought,
+      hasReasoningSummary,
       memoryOperations: validatedMemoryOps,
       lifeStatePatch: validatedLifeStatePatch,
       ...(contextSummaryPatch ? { contextSummaryPatch } : {}),
       thinkingProcess,
-      reasoningAvailable,
+      reasoningAvailable: effectiveReasoningAvailable,
       reasoningSource,
       reasoningFieldPaths,
       streamingUsed: Boolean(aiDetailedResult?.streamingUsed),
@@ -5539,9 +5526,11 @@ ${devicesSummary}
         contextSummarizedCount: effectiveChatMetrics.summarizedCount,
         contextEstimatedTokens: effectiveChatMetrics.estimatedTokens,
         contextCompressed: effectiveChatMetrics.didCompress,
-        reasoningAvailable,
+        reasoningAvailable: effectiveReasoningAvailable,
         reasoningSource,
-        reasoningCharCount: thinkingProcess.length,
+        reasoningCharCount: Math.max(thinkingProcess.length, reasoningSummary.length),
+        hasInnerThought,
+        hasReasoningSummary,
         hasMemoryOperations: hasMemoryOps,
         memoryOperationsCount: validatedMemoryOps.length,
         hasLifeStatePatch: hasLifePatch,

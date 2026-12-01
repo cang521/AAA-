@@ -467,6 +467,29 @@ export const ApiMonitorApp: React.FC<ApiMonitorAppProps> = ({
 
                   {cat === 'text_generation' &&
                     log.status !== 'failed' &&
+                    (typeof log.hasInnerThought === 'boolean' || typeof log.hasReasoningSummary === 'boolean') && (
+                      <div className="col-span-2 flex items-center justify-between gap-2 text-[10px] bg-zinc-950/40 px-2 py-1 rounded-lg border border-zinc-850/80 text-zinc-400 flex-wrap">
+                        <span>
+                          心理活动:{' '}
+                          {log.hasInnerThought ? (
+                            <strong className="text-rose-300 font-mono">已联合生成</strong>
+                          ) : (
+                            <span className="text-zinc-500">未生成/为空</span>
+                          )}
+                        </span>
+                        <span>
+                          推理模块:{' '}
+                          {log.hasReasoningSummary ? (
+                            <strong className="text-indigo-300 font-mono">已联合生成</strong>
+                          ) : (
+                            <span className="text-zinc-500">未生成/为空</span>
+                          )}
+                        </span>
+                      </div>
+                    )}
+
+                  {cat === 'text_generation' &&
+                    log.status !== 'failed' &&
                     (typeof log.hasMemoryOperations === 'boolean' || typeof log.hasLifeStatePatch === 'boolean') && (
                       <div className="col-span-2 flex items-center justify-between gap-2 text-[10px] bg-zinc-950/40 px-2 py-1 rounded-lg border border-zinc-850/80 text-zinc-400 flex-wrap">
                         <span>

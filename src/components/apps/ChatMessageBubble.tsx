@@ -201,7 +201,7 @@ export const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = React.memo(
                 }
               }}
               className="wx-avatar relative shrink-0 w-9 h-9 rounded-2xl overflow-hidden border border-zinc-700 focus:outline-none"
-              title={!isUser ? '点击查看 AI 思考链 (CoT)' : name}
+              title={!isUser ? '点击查看心理活动与推理' : name}
             >
               <img src={avatar} alt="" className="w-full h-full object-cover" loading="lazy" />
             </button>
@@ -256,7 +256,7 @@ export const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = React.memo(
             }
           }}
           className="wx-avatar relative shrink-0 w-9 h-9 rounded-2xl overflow-hidden border border-zinc-700 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-          title={!isUser ? '点击查看 AI 思考链 (CoT)' : name}
+          title={!isUser ? '点击查看心理活动与推理' : name}
         >
           <img src={avatar} alt="" className="w-full h-full object-cover" loading="lazy" />
           {!isUser && (
@@ -481,6 +481,8 @@ export const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = React.memo(
       prev.msg.generationError === next.msg.generationError &&
       prev.msg.revisedPrompt === next.msg.revisedPrompt &&
       prev.msg.thinkingProcess === next.msg.thinkingProcess &&
+      prev.msg.innerThought === next.msg.innerThought &&
+      prev.msg.reasoningSummary === next.msg.reasoningSummary &&
       prev.msg.reasoningStatus === next.msg.reasoningStatus &&
       prev.msg.reasoningAvailable === next.msg.reasoningAvailable &&
       prev.msg.reasoningSource === next.msg.reasoningSource &&

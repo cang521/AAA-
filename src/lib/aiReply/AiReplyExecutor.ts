@@ -26,6 +26,10 @@ import {
   markCrossChannelAiRepliedInPrivate,
   markCrossChannelUserReplied,
 } from '../crossChannel/crossChannelStore';
+import {
+  buildRecentInnerThoughts,
+  sanitizeUnifiedTextField,
+} from './turnMetaHelpers';
 
 const nativeNotificationService = NativeNotificationService.getInstance();
 
@@ -262,6 +266,12 @@ export async function executeAiReplyTask(
     }),
   });
 
+  const recentInnerThoughts = buildRecentInnerThoughts(
+    contextProtection.rawMessages,
+    activeCharacter.id,
+    10
+  );
+
   if (effectiveUserMessage && !task.isReroll) {
     markCrossChannelUserReplied(activeCharacter.id, effectiveUserMessage);
   }
@@ -296,6 +306,7 @@ export async function executeAiReplyTask(
       currentTurnMessageIds: task.currentTurnMessageIds,
       currentImageAnalysis: resolvedCurrentImageAnalysis,
       conversationHistory: contextProtection.rawMessages,
+      recentInnerThoughts: recentInnerThoughts.length > 0 ? recentInnerThoughts : undefined,
       earlierContextSummary: contextProtection.earlierSummaryText || undefined,
       contextMetrics: contextProtection.metrics,
       crossChannelTransitionContext,
@@ -350,8 +361,17 @@ export async function executeAiReplyTask(
 
   const rawThinking =
     typeof data.thinkingProcess === 'string' ? data.thinkingProcess.trim() : '';
-  const reasoningAvailable = Boolean(data.reasoningAvailable && rawThinking.length > 0) || rawThinking.length > 0;
-  const reasoningSource = reasoningAvailable ? data.reasoningSource || 'think_tag' : 'none';
+  const innerThought = sanitizeUnifiedTextField(data.innerThought);
+  const reasoningSummary = sanitizeUnifiedTextField(data.reasoningSummary);
+  const hasAnyTurnMeta = Boolean(innerThought || reasoningSummary || rawThinking);
+  const reasoningAvailable = Boolean(data.reasoningAvailable && hasAnyTurnMeta) || hasAnyTurnMeta;
+  const reasoningSource = rawThinking
+    ? data.reasoningSource && data.reasoningSource !== 'none'
+      ? data.reasoningSource
+      : 'think_tag'
+    : reasoningSummary
+    ? 'reasoning'
+    : 'none';
   const reasoningStatus: ChatMessage['reasoningStatus'] = reasoningAvailable ? 'available' : 'empty';
 
   // Multi-bubble delivery & save to IndexedDB (including optional generate_image actions in same turn)
@@ -410,7 +430,7 @@ export async function executeAiReplyTask(
   ): ChatMessage => {
     const bubbleIndex = bubbles.length + idx;
     const msgId = `msg_img_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
-    const attachThinkingHere = bubbles.length === 0 && idx === 0 && reasoningAvailable;
+    const attachThinkingHere = bubbles.length === 0 && idx === 0 && hasAnyTurnMeta;
     return {
       id: msgId,
       characterId: activeCharacter.id,
@@ -429,7 +449,9 @@ export async function executeAiReplyTask(
       turnBubbleIndex: bubbleIndex,
       turnTotalBubbles: totalTurnBubbles,
       isRefreshed,
-      thinkingProcess: attachThinkingHere ? rawThinking : undefined,
+      thinkingProcess: attachThinkingHere && rawThinking ? rawThinking : undefined,
+      innerThought: attachThinkingHere && innerThought ? innerThought : undefined,
+      reasoningSummary: attachThinkingHere && reasoningSummary ? reasoningSummary : undefined,
       reasoningAvailable,
       reasoningSource,
       reasoningStatus,
@@ -451,7 +473,9 @@ export async function executeAiReplyTask(
       turnBubbleIndex: i,
       turnTotalBubbles: totalTurnBubbles,
       isRefreshed: true,
-      thinkingProcess: i === 0 && reasoningAvailable ? rawThinking : undefined,
+      thinkingProcess: i === 0 && rawThinking ? rawThinking : undefined,
+      innerThought: i === 0 && innerThought ? innerThought : undefined,
+      reasoningSummary: i === 0 && reasoningSummary ? reasoningSummary : undefined,
       reasoningAvailable,
       reasoningSource,
       reasoningStatus,
@@ -506,7 +530,9 @@ export async function executeAiReplyTask(
         turnId: assignedTurnId,
         turnBubbleIndex: i,
         turnTotalBubbles: totalTurnBubbles,
-        thinkingProcess: i === 0 && reasoningAvailable ? rawThinking : undefined,
+        thinkingProcess: i === 0 && rawThinking ? rawThinking : undefined,
+        innerThought: i === 0 && innerThought ? innerThought : undefined,
+        reasoningSummary: i === 0 && reasoningSummary ? reasoningSummary : undefined,
         reasoningAvailable,
         reasoningSource,
         reasoningStatus,

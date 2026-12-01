@@ -333,6 +333,8 @@ export interface ChatMessage {
   model?: string;
   timestamp: number;
   thinkingProcess?: string;
+  innerThought?: string;
+  reasoningSummary?: string;
   reasoningAvailable?: boolean;
   reasoningSource?: ReasoningSource;
   reasoningStatus?: 'available' | 'empty' | 'failed';
@@ -371,6 +373,12 @@ export interface ChatMessage {
   };
   sourceType?: HistorySourceType;
   importance?: HistoryImportance;
+}
+
+export interface AiTurnMeta {
+  turnId: string;
+  innerThought?: string;
+  reasoningSummary?: string;
 }
 
 export interface ForwardBundleItem {
@@ -653,6 +661,8 @@ export interface ApiLog {
   reasoningAvailable?: boolean;
   reasoningSource?: ReasoningSource;
   reasoningCharCount?: number;
+  hasInnerThought?: boolean;
+  hasReasoningSummary?: boolean;
   hasMemoryOperations?: boolean;
   memoryOperationsCount?: number;
   hasLifeStatePatch?: boolean;

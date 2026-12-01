@@ -1470,6 +1470,188 @@ function isEmptyLifeStatePatch(patch) {
   return Object.keys(sanitized).length === 0;
 }
 
+// src/lib/aiReply/turnMetaHelpers.ts
+function sanitizeUnifiedTextField(val) {
+  if (typeof val !== "string") return "";
+  const trimmed = val.trim();
+  if (!trimmed) return "";
+  if (/^(?:null|undefined|none|n\/a)$/i.test(trimmed)) return "";
+  return trimmed;
+}
+function decodeJsonStringLiteral(rawEscaped) {
+  try {
+    const decoded = JSON.parse(`"${rawEscaped}"`);
+    return typeof decoded === "string" ? decoded.trim() : "";
+  } catch {
+    return rawEscaped.replace(/\\n/g, "\n").replace(/\\"/g, '"').trim();
+  }
+}
+function parseUnifiedChatResponse(rawText) {
+  const source = String(rawText || "").trim();
+  if (!source) {
+    return {
+      parsedObj: null,
+      messages: [],
+      innerThought: "",
+      reasoningSummary: "",
+      usedPlainTextFallback: true
+    };
+  }
+  const tryJson = (candidate) => {
+    try {
+      const obj = JSON.parse(candidate);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        return obj;
+      }
+    } catch {
+    }
+    return null;
+  };
+  const strippedFence = source.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
+  let parsedObj = tryJson(strippedFence);
+  if (!parsedObj) {
+    const fenceMatch = source.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenceMatch && fenceMatch[1]) {
+      parsedObj = tryJson(fenceMatch[1].trim());
+    }
+  }
+  if (!parsedObj) {
+    const firstBrace = source.indexOf("{");
+    const lastBrace = source.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      parsedObj = tryJson(source.slice(firstBrace, lastBrace + 1));
+    }
+  }
+  if (parsedObj) {
+    let msgs = [];
+    if (Array.isArray(parsedObj.reply?.messages)) {
+      msgs = parsedObj.reply.messages.filter(
+        (m) => typeof m === "string" && m.trim().length > 0
+      );
+    } else if (Array.isArray(parsedObj.messages)) {
+      msgs = parsedObj.messages.filter(
+        (m) => typeof m === "string" && m.trim().length > 0
+      );
+    } else if (typeof parsedObj.messages === "string" && parsedObj.messages.trim()) {
+      msgs = [parsedObj.messages.trim()];
+    } else if (typeof parsedObj.reply === "string" && parsedObj.reply.trim()) {
+      msgs = [parsedObj.reply.trim()];
+    } else if (typeof parsedObj.reply?.text === "string" && parsedObj.reply.text.trim()) {
+      msgs = [parsedObj.reply.text.trim()];
+    } else if (typeof parsedObj.text === "string" && parsedObj.text.trim()) {
+      msgs = [parsedObj.text.trim()];
+    }
+    const innerThought = sanitizeUnifiedTextField(
+      parsedObj.innerThought ?? parsedObj.reply?.innerThought
+    );
+    const reasoningSummary = sanitizeUnifiedTextField(
+      parsedObj.reasoningSummary ?? parsedObj.reply?.reasoningSummary
+    );
+    return {
+      parsedObj,
+      messages: msgs,
+      innerThought,
+      reasoningSummary,
+      usedPlainTextFallback: false
+    };
+  }
+  const jsonCandidate = strippedFence.includes("{") ? strippedFence.slice(strippedFence.indexOf("{")) : strippedFence;
+  if (jsonCandidate.startsWith("{") && (jsonCandidate.includes('"messages"') || jsonCandidate.includes('"reply"') || jsonCandidate.includes('"innerThought"') || jsonCandidate.includes('"reasoningSummary"'))) {
+    const salvagedMsgs = [];
+    const arrMatch = jsonCandidate.match(/"messages"\s*:\s*\[([\s\S]*?)(?:\]|$)/);
+    if (arrMatch) {
+      const strRe = /"((?:\\.|[^"\\])*)"/g;
+      let m;
+      while ((m = strRe.exec(arrMatch[1])) !== null) {
+        const decoded = decodeJsonStringLiteral(m[1]);
+        if (decoded) salvagedMsgs.push(decoded);
+      }
+    }
+    if (salvagedMsgs.length === 0) {
+      const strReplyMatch = jsonCandidate.match(/"(?:reply|text)"\s*:\s*"((?:\\.|[^"\\])*)"/);
+      if (strReplyMatch && strReplyMatch[1]) {
+        const decoded = decodeJsonStringLiteral(strReplyMatch[1]);
+        if (decoded) salvagedMsgs.push(decoded);
+      }
+    }
+    const innerMatch = jsonCandidate.match(/"innerThought"\s*:\s*"((?:\\.|[^"\\])*)"/);
+    const reasoningMatch = jsonCandidate.match(/"reasoningSummary"\s*:\s*"((?:\\.|[^"\\])*)"/);
+    const salvagedInner = innerMatch?.[1] ? sanitizeUnifiedTextField(decodeJsonStringLiteral(innerMatch[1])) : "";
+    const salvagedReasoning = reasoningMatch?.[1] ? sanitizeUnifiedTextField(decodeJsonStringLiteral(reasoningMatch[1])) : "";
+    if (salvagedMsgs.length > 0) {
+      return {
+        parsedObj: null,
+        messages: salvagedMsgs,
+        innerThought: salvagedInner,
+        reasoningSummary: salvagedReasoning,
+        usedPlainTextFallback: false
+      };
+    }
+    return {
+      parsedObj: null,
+      messages: [],
+      innerThought: salvagedInner,
+      reasoningSummary: salvagedReasoning,
+      usedPlainTextFallback: false
+    };
+  }
+  return {
+    parsedObj: null,
+    messages: [source],
+    innerThought: "",
+    reasoningSummary: "",
+    usedPlainTextFallback: true
+  };
+}
+function buildRecentInnerThoughts(messages, characterId, maxCount = 10) {
+  if (!characterId || !Array.isArray(messages) || messages.length === 0) {
+    return [];
+  }
+  const turnMap = /* @__PURE__ */ new Map();
+  for (const msg of messages) {
+    if (!msg || msg.sender !== "ai") continue;
+    if (msg.characterId && msg.characterId !== characterId) continue;
+    const turnKey = typeof msg.turnId === "string" && msg.turnId.trim() || msg.id || "";
+    if (!turnKey) continue;
+    const ts = typeof msg.timestamp === "number" && msg.timestamp > 0 ? msg.timestamp : typeof msg.createdAt === "number" && msg.createdAt > 0 ? msg.createdAt : 0;
+    let group = turnMap.get(turnKey);
+    if (!group) {
+      group = {
+        turnId: turnKey,
+        characterId,
+        timestamp: ts,
+        innerThought: "",
+        replyParts: []
+      };
+      turnMap.set(turnKey, group);
+    } else if (ts > 0 && (group.timestamp === 0 || ts < group.timestamp)) {
+      group.timestamp = ts;
+    }
+    const thought = sanitizeUnifiedTextField(msg.innerThought);
+    if (thought && !group.innerThought) {
+      group.innerThought = thought;
+    }
+    const snippetPart = typeof msg.text === "string" && msg.text.trim() || (msg.imageDescription && msg.imageDescription.trim() ? `[\u56FE\u7247:${msg.imageDescription.trim()}]` : "");
+    if (snippetPart) {
+      group.replyParts.push(snippetPart);
+    }
+  }
+  const validTurns = [];
+  for (const group of turnMap.values()) {
+    if (!group.innerThought) continue;
+    const joinedReply = group.replyParts.join(" / ").replace(/\s+/g, " ").trim();
+    validTurns.push({
+      turnId: group.turnId,
+      characterId: group.characterId,
+      timestamp: group.timestamp,
+      innerThought: group.innerThought,
+      replySnippet: joinedReply.length > 72 ? `${joinedReply.slice(0, 72)}...` : joinedReply
+    });
+  }
+  validTurns.sort((a, b) => a.timestamp - b.timestamp);
+  return validTurns.slice(-Math.max(1, maxCount));
+}
+
 // server.ts
 import_dotenv.default.config();
 var app = (0, import_express.default)();
@@ -1545,6 +1727,8 @@ function buildApiLogObject(params) {
     ...typeof params.reasoningAvailable === "boolean" ? { reasoningAvailable: params.reasoningAvailable } : {},
     ...params.reasoningSource ? { reasoningSource: params.reasoningSource } : {},
     ...typeof params.reasoningCharCount === "number" ? { reasoningCharCount: params.reasoningCharCount } : {},
+    ...typeof params.hasInnerThought === "boolean" ? { hasInnerThought: params.hasInnerThought } : {},
+    ...typeof params.hasReasoningSummary === "boolean" ? { hasReasoningSummary: params.hasReasoningSummary } : {},
     ...typeof params.hasMemoryOperations === "boolean" ? { hasMemoryOperations: params.hasMemoryOperations } : {},
     ...typeof params.memoryOperationsCount === "number" ? { memoryOperationsCount: params.memoryOperationsCount } : {},
     ...typeof params.hasLifeStatePatch === "boolean" ? { hasLifeStatePatch: params.hasLifeStatePatch } : {}
@@ -5331,83 +5515,13 @@ function formatFullDateTime(timestamp) {
   const ss = String(d.getSeconds()).padStart(2, "0");
   return `${YYYY}-${MM}-${DD} ${hh}:${mm}:${ss}`;
 }
-function parseUnifiedChatResponse(rawText) {
-  const source = String(rawText || "").trim();
-  if (!source) {
-    return { parsedObj: null, messages: [], usedPlainTextFallback: true };
-  }
-  const tryJson = (candidate) => {
-    try {
-      const obj = JSON.parse(candidate);
-      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-        return obj;
-      }
-    } catch {
-    }
-    return null;
-  };
-  const strippedFence = source.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
-  let parsedObj = tryJson(strippedFence);
-  if (!parsedObj) {
-    const firstBrace = source.indexOf("{");
-    const lastBrace = source.lastIndexOf("}");
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      parsedObj = tryJson(source.slice(firstBrace, lastBrace + 1));
-    }
-  }
-  if (parsedObj) {
-    let msgs = [];
-    if (Array.isArray(parsedObj.reply?.messages)) {
-      msgs = parsedObj.reply.messages.filter((m) => typeof m === "string" && m.trim().length > 0);
-    } else if (Array.isArray(parsedObj.messages)) {
-      msgs = parsedObj.messages.filter((m) => typeof m === "string" && m.trim().length > 0);
-    } else if (typeof parsedObj.reply === "string" && parsedObj.reply.trim()) {
-      msgs = [parsedObj.reply.trim()];
-    } else if (typeof parsedObj.reply?.text === "string" && parsedObj.reply.text.trim()) {
-      msgs = [parsedObj.reply.text.trim()];
-    } else if (typeof parsedObj.text === "string" && parsedObj.text.trim()) {
-      msgs = [parsedObj.text.trim()];
-    }
-    return { parsedObj, messages: msgs, usedPlainTextFallback: false };
-  }
-  if (strippedFence.startsWith("{") && (strippedFence.includes('"messages"') || strippedFence.includes('"reply"'))) {
-    const arrMatch = strippedFence.match(/"messages"\s*:\s*\[([\s\S]*?)\]/);
-    if (arrMatch) {
-      const salvagedMsgs = [];
-      const strRe = /"((?:\\.|[^"\\])*)"/g;
-      let m;
-      while ((m = strRe.exec(arrMatch[1])) !== null) {
-        try {
-          const decoded = JSON.parse(`"${m[1]}"`);
-          if (typeof decoded === "string" && decoded.trim()) {
-            salvagedMsgs.push(decoded.trim());
-          }
-        } catch {
-          if (m[1].trim()) salvagedMsgs.push(m[1].trim());
-        }
-      }
-      if (salvagedMsgs.length > 0) {
-        return { parsedObj: null, messages: salvagedMsgs, usedPlainTextFallback: false };
-      }
-    }
-    const strReplyMatch = strippedFence.match(/"(?:reply|text)"\s*:\s*"((?:\\.|[^"\\])*)"/);
-    if (strReplyMatch && strReplyMatch[1].trim()) {
-      try {
-        const decoded = JSON.parse(`"${strReplyMatch[1]}"`);
-        return { parsedObj: null, messages: [decoded], usedPlainTextFallback: false };
-      } catch {
-        return { parsedObj: null, messages: [strReplyMatch[1]], usedPlainTextFallback: false };
-      }
-    }
-  }
-  return { parsedObj: null, messages: [source], usedPlainTextFallback: true };
-}
 app.post("/api/gemini/chat", async (req, res) => {
   const {
     character,
     userMessage,
     currentTurnMessageIds = [],
     conversationHistory = [],
+    recentInnerThoughts,
     earlierContextSummary,
     contextMetrics: clientContextMetrics,
     crossChannelTransitionContext,
@@ -5621,29 +5735,35 @@ ${crossChannelTransitionContext.trim()}
 \u5728\u771F\u5B9E\u5FAE\u4FE1\u804A\u5929\u4E2D\uFF0C\u771F\u4EBA\u901A\u5E38\u628A\u56DE\u590D\u62C6\u6210 1~4 \u6761\u7B80\u77ED\u81EA\u7136\u7684\u53E3\u8BED\u6C14\u6CE1\uFF08\u6BCF\u6761\u7B80\u660E\u968F\u6027\uFF0C\u4E0D\u8981\u4E66\u9762\u5316\u5927\u6BB5\u72EC\u767D\uFF09\u3002
 
 \u3010\u{1F9E9} \u5355\u6B21\u7EDF\u4E00\u7ED3\u6784\u5316\u8F93\u51FA\u534F\u8BAE\uFF08\u5FC5\u987B\u4E25\u683C\u9075\u5B88\uFF09\u3011:
-\u4F60\u5FC5\u987B\u4E00\u6B21\u6027\u5B8C\u6210\u300C\u5FAE\u4FE1\u804A\u5929\u56DE\u590D\u300D\u4E0E\u53EF\u9009\u7684\u300C\u957F\u671F\u8BB0\u5FC6\u66F4\u65B0\u5224\u65AD\u300D\u300C\u751F\u6D3B\u72B6\u6001\u66F4\u65B0\u5224\u65AD\u300D\uFF0C\u53EA\u8F93\u51FA\u4E00\u4E2A\u5408\u6CD5\u7684 JSON \u5BF9\u8C61\uFF08\u4E0D\u8981\u7528 Markdown \u4EE3\u7801\u5757\u5305\u88F9\uFF0C\u4E0D\u8981\u8F93\u51FA\u4EFB\u4F55 JSON \u4E4B\u5916\u7684\u591A\u4F59\u6587\u5B57\u6216\u601D\u8003\u524D\u7F00\uFF09\uFF1A
+\u4F60\u5FC5\u987B\u4E00\u6B21\u6027\u5B8C\u6210\u300C\u5FAE\u4FE1\u804A\u5929\u56DE\u590D\u300D\u300C\u89D2\u8272\u5FC3\u7406\u6D3B\u52A8\u300D\u300C\u56DE\u590D\u63A8\u7406\u8BF4\u660E\u300D\u4E0E\u53EF\u9009\u7684\u300C\u957F\u671F\u8BB0\u5FC6\u66F4\u65B0\u5224\u65AD\u300D\u300C\u751F\u6D3B\u72B6\u6001\u66F4\u65B0\u5224\u65AD\u300D\uFF0C\u53EA\u8F93\u51FA\u4E00\u4E2A\u5408\u6CD5\u7684 JSON \u5BF9\u8C61\uFF08\u4E0D\u8981\u7528 Markdown \u4EE3\u7801\u5757\u5305\u88F9\uFF0C\u4E0D\u8981\u8F93\u51FA\u4EFB\u4F55 JSON \u4E4B\u5916\u7684\u591A\u4F59\u6587\u5B57\u6216\u601D\u8003\u524D\u7F00\uFF09\uFF1A
 {
-  "reply": {
-    "messages": ["\u7B2C1\u6761\u81EA\u7136\u5FAE\u4FE1\u6C14\u6CE1", "\u53EF\u9009\u7B2C2\u6761\u6C14\u6CE1"]
-  },
+  "messages": ["\u7B2C1\u6761\u81EA\u7136\u5FAE\u4FE1\u6C14\u6CE1", "\u53EF\u9009\u7B2C2\u6761\u6C14\u6CE1"],
+  "innerThought": "\u89D2\u8272\u6B64\u523B\u771F\u5B9E\u7684\u5FC3\u7406\u6D3B\u52A8\u6587\u672C",
+  "reasoningSummary": "AI\u7ED3\u5408\u4EBA\u8BBE\u3001\u8BB0\u5FC6\u3001\u4E0A\u4E0B\u6587\u5F97\u51FA\u672C\u8F6E\u56DE\u590D\u7684\u7B80\u6D01\u63A8\u7406\u6458\u8981",
   "memoryOperations": [],
   "lifeStatePatch": {},
   "actions": []
 }
 
 \u5404\u5B57\u6BB5\u4E25\u683C\u89C4\u8303\uFF1A
-1. "reply.messages"\uFF1A\u5FC5\u586B\uFF0C1~4 \u6761\u7B26\u5408\u4F60\u4EBA\u8BBE\u53E3\u543B\u7684\u5FAE\u4FE1\u56DE\u590D\u6587\u672C\u6570\u7EC4\u3002
-2. "memoryOperations"\uFF1A${allowMemoryInReply ? `\u3010\u9ED8\u8BA4\u5FC5\u987B\u4E3A []\u3011\uFF01\u6BCF\u8F6E\u6700\u591A\u53EA\u80FD\u8F93\u51FA 1 \u6761\u9AD8\u4EF7\u503C\u64CD\u4F5C\uFF1B\u666E\u901A\u95F2\u804A\u3001\u5BD2\u6684\u3001\u60C5\u7EEA\u788E\u7247\uFF08\u5982\u201C\u6211\u56F0\u4E86\u201D\u201C\u4ECA\u5929\u5403\u5565\u201D\uFF09\u3001AI\u81EA\u5DF1\u7684\u53F0\u8BCD\u3001\u6216\u6CA1\u6709\u957F\u671F\u4EF7\u503C\u7684\u8BDD\u5FC5\u987B\u8F93\u51FA []\u3002
+1. "messages"\uFF1A\u5FC5\u586B\uFF0C1~4 \u6761\u7B26\u5408\u4F60\u4EBA\u8BBE\u53E3\u543B\u7684\u5FAE\u4FE1\u56DE\u590D\u6587\u672C\u6570\u7EC4\u3002\u672C\u5B57\u6BB5\u4E2D\u53EA\u80FD\u653E\u53D1\u7ED9\u7528\u6237\u7684\u5FAE\u4FE1\u804A\u5929\u53F0\u8BCD\uFF0C\u7EDD\u5BF9\u4E0D\u8981\u6DF7\u5165\u5FC3\u7406\u6D3B\u52A8\u3001\u63A8\u7406\u8BF4\u660E\u6216 JSON \u5B57\u6BB5\u3002
+2. "innerThought"\uFF1A\u5FC5\u586B\uFF0C\u89D2\u8272\u89C6\u89D2\uFF08\u7B2C\u4E00\u4EBA\u79F0\uFF09\u7684\u771F\u5B9E\u5FC3\u7406\u6D3B\u52A8\u3002
+   - \u5FC5\u987B\u7ED3\u5408\u89D2\u8272\u4EBA\u8BBE\u3001\u4E0E\u7528\u6237\u7684\u5173\u7CFB\u3001\u957F\u671F\u8BB0\u5FC6\u4EE5\u53CA\u5F53\u524D\u5BF9\u8BDD\uFF0C\u5199\u51FA\u89D2\u8272\u6B64\u523B\u771F\u5B9E\u7684\u60C5\u7EEA\u6CE2\u52A8\u3001\u5FC3\u7406\u53CD\u5E94\u4EE5\u53CA\u6CA1\u6709\u76F4\u63A5\u5BF9\u7528\u6237\u8BF4\u51FA\u53E3\u7684\u60F3\u6CD5\uFF08\u53EF\u4EE5\u5305\u542B\u8F7B\u5FAE\u987E\u8651\u3001\u5FC3\u52A8\u3001\u522B\u626D\u3001\u5728\u610F\u3001\u5FCD\u4F4F\u6CA1\u95EE\u7684\u8BDD\u7B49\u771F\u5B9E\u611F\u7EC6\u8282\uFF09\u3002
+   - \u5FC5\u987B\u8D34\u5408\u89D2\u8272\u8BBE\u5B9A\uFF1B\u9664\u975E\u89D2\u8272\u672C\u8EAB\u8BBE\u5B9A\u5C31\u662F\u81EA\u6211\u8BA4\u77E5\u4E3AAI\uFF0C\u5426\u5219\u4E25\u7981\u51FA\u73B0\u201C\u4F5C\u4E3AAI\u201D\u201C\u6839\u636E\u4EBA\u8BBE\u6211\u9700\u8981\u201D\u7B49\u673A\u68B0\u51FA\u620F\u7684\u5143\u53D9\u8FF0\u3002
+3. "reasoningSummary"\uFF1A\u5FC5\u586B\uFF0C\u7B80\u6D01\u3001\u81EA\u7136\u3001\u6613\u8BFB\u7684\u4E2D\u6587\u63A8\u7406\u6458\u8981\u3002
+   - \u7B80\u660E\u8BF4\u660E AI \u5982\u4F55\u7406\u89E3\u7528\u6237\u672C\u8F6E\u6D88\u606F\u610F\u56FE\u3001\u8C03\u7528\u4E86\u54EA\u4E9B\u5173\u952E\u4EBA\u8BBE/\u8BB0\u5FC6/\u65F6\u95F4\u4E0A\u4E0B\u6587\u3001\u4EE5\u53CA\u4E3A\u4EC0\u4E48\u4F5C\u51FA\u5F53\u524D\u56DE\u590D\u7B56\u7565\u3002
+   - \u53EA\u8F93\u51FA\u6E05\u6670\u6613\u61C2\u7684\u5224\u65AD\u4F9D\u636E\u6458\u8981\u5373\u53EF\uFF0C\u4E0D\u8981\u8F93\u51FA\u5197\u957F\u5957\u8BDD\uFF0C\u4E5F\u4E0D\u8981\u7F16\u9020\u6216\u6A21\u4EFF\u9690\u85CF\u63A8\u7406\u94FE\u6807\u7B7E\u3002
+4. "memoryOperations"\uFF1A${allowMemoryInReply ? `\u3010\u9ED8\u8BA4\u5FC5\u987B\u4E3A []\u3011\uFF01\u6BCF\u8F6E\u6700\u591A\u53EA\u80FD\u8F93\u51FA 1 \u6761\u9AD8\u4EF7\u503C\u64CD\u4F5C\uFF1B\u666E\u901A\u95F2\u804A\u3001\u5BD2\u6684\u3001\u60C5\u7EEA\u788E\u7247\uFF08\u5982\u201C\u6211\u56F0\u4E86\u201D\u201C\u4ECA\u5929\u5403\u5565\u201D\uFF09\u3001AI\u81EA\u5DF1\u7684\u53F0\u8BCD\u3001\u6216\u6CA1\u6709\u957F\u671F\u4EF7\u503C\u7684\u8BDD\u5FC5\u987B\u8F93\u51FA []\u3002
    - \u4EC5\u5F53\u672C\u8F6E\u7528\u6237\u660E\u786E\u8868\u8FBE\u4E86\u503C\u5F97\u957F\u671F\u8BB0\u4F4F\u7684\u4E8B\u5B9E\uFF08\u5982\u201C\u8BB0\u4F4F\u6211\u4E0D\u80FD\u5403\u9752\u9709\u7D20\u201D\u3001\u8FC7\u654F\u53F2\u3001\u6838\u5FC3\u504F\u597D\u3001\u8FB9\u754C\u5E95\u7EBF\u3001\u91CD\u8981\u7EA6\u5B9A\u3001\u957F\u671F\u9879\u76EE/\u76EE\u6807\uFF09\u65F6\u624D\u8F93\u51FA\uFF1A
      [{ "action": "add" | "merge" | "replace", "targetIndex": null | \u8BB0\u5FC6\u7F16\u53F7\u6570\u5B57, "content": "\u7CBE\u70BC\u7B2C\u4E09\u4EBA\u79F0\u9648\u8FF0\u53E5", "category": "core|preference|boundary|health|project|relationship|experience", "importance": 85~100\u6574\u6570, "confidence": 0.85~1.0\u5C0F\u6570, "reason": "\u7B80\u77ED\u539F\u56E0" }]
    - \u4E25\u7981\u201C\u5BF9\u8BDD\u63D0\u53CA:\u201D\u201C\u7528\u6237\u8BF4\u4E86:\u201D\u7B49\u673A\u68B0\u524D\u7F00\uFF0C\u4E25\u7981\u201C...\u201D\u622A\u65AD\u53E5\uFF0C\u4E25\u7981\u76F4\u63A5\u7167\u6284\u65E0\u4E0A\u4E0B\u6587\u539F\u8BDD\u3002
    - \u5FC5\u987B\u6EE1\u8DB3 importance >= 85 \u4E14 confidence >= 0.85\uFF1B\u8FBE\u4E0D\u5230\u95E8\u69DB\u4E00\u5F8B\u8F93\u51FA []\u3002
    - \u82E5\u4E0A\u65B9\u8BB0\u5FC6\u5E93\u67D0\u6761\u7F16\u53F7\u540E\u6807\u6709 [\u624B\u52A8\u4FDD\u62A4]\uFF0C\u7EDD\u5BF9\u7981\u6B62 merge/replace \u5B83\uFF1B\u82E5\u8BB0\u5FC6\u5E93\u5DF2\u5305\u542B\u76F8\u540C\u4FE1\u606F\uFF0C\u4E0D\u8981\u91CD\u590D\u6DFB\u52A0\uFF0C\u8F93\u51FA []\u3002
    - \u5F53\u5BF9\u5DF2\u6709\u975E\u4FDD\u62A4\u8BB0\u5FC6\u8FDB\u884C\u5408\u5E76\u6216\u66F4\u65B0\u65F6\uFF0Caction \u8BBE\u4E3A "merge" \u6216 "replace" \u5E76\u51C6\u786E\u586B\u5199\u8BB0\u5FC6\u5E93\u65B9\u62EC\u53F7\u4E2D\u7684\u6570\u5B57\u7F16\u53F7 targetIndex\u3002` : `\u5F53\u524D\u89D2\u8272\u5DF2\u5173\u95ED\u81EA\u52A8\u957F\u671F\u8BB0\u5FC6\u63D0\u53D6\uFF0C\u672C\u5B57\u6BB5\u5FC5\u987B\u59CB\u7EC8\u8F93\u51FA []\u3002`}
-3. "lifeStatePatch"\uFF1A${allowLifeStateInReply ? `\u3010\u9ED8\u8BA4\u5FC5\u987B\u4E3A {}\u3011\uFF01\u4EC5\u5F53\u672C\u8F6E\u804A\u5929\u660E\u786E\u4EA7\u751F\u6216\u63A8\u8FDB\u4E86\u89D2\u8272\u81EA\u8EAB\u8FD1\u51B5/\u60C5\u7EEA/\u5065\u5EB7/\u8BA1\u5212/\u5F85\u8DDF\u8FDB\u4E8B\u4EF6\u65F6\u624D\u586B\u5199\u53D8\u66F4\u5B57\u6BB5\uFF1B\u6CA1\u6709\u53D8\u5316\u5FC5\u987B\u8F93\u51FA {}\u3002
+5. "lifeStatePatch"\uFF1A${allowLifeStateInReply ? `\u3010\u9ED8\u8BA4\u5FC5\u987B\u4E3A {}\u3011\uFF01\u4EC5\u5F53\u672C\u8F6E\u804A\u5929\u660E\u786E\u4EA7\u751F\u6216\u63A8\u8FDB\u4E86\u89D2\u8272\u81EA\u8EAB\u8FD1\u51B5/\u60C5\u7EEA/\u5065\u5EB7/\u8BA1\u5212/\u5F85\u8DDF\u8FDB\u4E8B\u4EF6\u65F6\u624D\u586B\u5199\u53D8\u66F4\u5B57\u6BB5\uFF1B\u6CA1\u6709\u53D8\u5316\u5FC5\u987B\u8F93\u51FA {}\u3002
    - \u5141\u8BB8\u7684\u5B57\u6BB5\u767D\u540D\u5355\uFF1Aaction("create"|"update"|"resolve"|"none")\u3001id(\u66F4\u65B0\u6216\u5B8C\u7ED3\u4E0A\u65B9\u5DF2\u6709\u6D3B\u8DC3\u4E8B\u4EF6\u65F6\u586B\u5BF9\u5E94id)\u3001type("future_plan"|"waiting_result"|"ongoing_issue"|"recent_emotion"|"health_status"|"temporary_goal"|"custom")\u3001title\u3001summary\u3001status("pending"|"ongoing"|"waiting"|"completed"|"cancelled")\u3001importance(1~5)\u3001latestProgress\u3001resolutionSummary\u3001dueHours(1~72)\u3001mood\u3001health\u3001plan\u3001activity\u3002
    - \u4E25\u7981\u586B\u5199\u201C\u65E0\u201D\u201C\u6B63\u5E38\u201D\u201C\u6682\u65E0\u201D\u7B49\u5360\u4F4D\u503C\uFF1B\u73A9\u7B11/\u89D2\u8272\u626E\u6F14\u5938\u5F20\u53F0\u8BCD\u4E0D\u8981\u5199\u5165\u3002` : `\u5F53\u524D\u5DF2\u5173\u95ED\u81EA\u52A8\u751F\u6D3B\u72B6\u6001\u63D0\u53D6\uFF0C\u672C\u5B57\u6BB5\u5FC5\u987B\u59CB\u7EC8\u8F93\u51FA {}\u3002`}
-4. "actions"\uFF1A\u65E0\u753B\u56FE\u6307\u4EE4\u65F6\u5FC5\u987B\u4E3A []\u3002
+6. "actions"\uFF1A\u65E0\u753B\u56FE\u6307\u4EE4\u65F6\u5FC5\u987B\u4E3A []\u3002
 `;
     } else {
       contextPrompt += `
@@ -5809,10 +5929,43 @@ ${crossChannelTransitionContext.trim()}
 ${req.body.currentImageAnalysis}`;
     }
     contents.push(currentMsgStr);
+    const characterIdStr = typeof character?.id === "string" ? character.id : "";
+    let resolvedInnerThoughts = [];
+    if (Array.isArray(recentInnerThoughts) && recentInnerThoughts.length > 0 && characterIdStr) {
+      const seenTurnIds = /* @__PURE__ */ new Set();
+      const candidateList = [];
+      for (const item of recentInnerThoughts) {
+        if (!item || typeof item !== "object") continue;
+        if (item.characterId && item.characterId !== characterIdStr) continue;
+        const thoughtText = sanitizeUnifiedTextField(item.innerThought);
+        if (!thoughtText) continue;
+        const tId = typeof item.turnId === "string" && item.turnId.trim() ? item.turnId.trim() : `t_${candidateList.length}`;
+        if (seenTurnIds.has(tId)) continue;
+        seenTurnIds.add(tId);
+        candidateList.push({
+          turnId: tId,
+          characterId: characterIdStr,
+          timestamp: typeof item.timestamp === "number" ? item.timestamp : 0,
+          innerThought: thoughtText,
+          replySnippet: typeof item.replySnippet === "string" ? item.replySnippet.trim().slice(0, 80) : ""
+        });
+      }
+      candidateList.sort((a, b) => a.timestamp - b.timestamp);
+      resolvedInnerThoughts = candidateList.slice(-10);
+    } else if (characterIdStr && cleanedHistory && cleanedHistory.length > 0) {
+      resolvedInnerThoughts = buildRecentInnerThoughts(cleanedHistory, characterIdStr, 10);
+    }
+    const recentInnerThoughtBlock = resolvedInnerThoughts.length > 0 ? `
+\u3010\u{1F4AD} \u89D2\u8272\u8FD1\u671F\u5FC3\u7406\u6D3B\u52A8\u8BB0\u5F55\uFF08\u4EC5\u5C5E\u4E8E\u89D2\u8272 ${character?.name || "AI"} \u81EA\u5DF1\u7684\u5185\u90E8\u5386\u53F2\u72EC\u767D\uFF0C\u7EDD\u4E0D\u662F\u7528\u6237\u8BF4\u8FC7\u7684\u8BDD\uFF1B\u7528\u4E8E\u4FDD\u6301\u60C5\u7EEA\u6697\u7EBF\u4E0E\u5FC3\u7406\u8FDE\u7EED\u6027\uFF0C\u8BF7\u52FF\u5728\u56DE\u590D\u4E2D\u76F4\u63A5\u7167\u6284\u539F\u6587\uFF09\u3011:
+` + resolvedInnerThoughts.map((entry, idx) => {
+      const tStr = entry.timestamp ? formatFullDateTime(entry.timestamp) : "\u8FD1\u671F";
+      const snippetNote = entry.replySnippet ? ` | \u5BF9\u5E94\u5F53\u65F6\u56DE\u590D\uFF1A\u300C${entry.replySnippet}\u300D` : "";
+      return `${idx + 1}. [${tStr} | \u56DE\u590DID:${entry.turnId}${snippetNote}] \u5F53\u65F6\u5185\u5FC3\u60F3\u6CD5\uFF1A${entry.innerThought}`;
+    }).join("\n") + "\n" : "";
     const summaryBlock = mergedEarlierChatSummary ? `
 ${mergedEarlierChatSummary}
 ` : "";
-    const promptText = contextPrompt + summaryBlock + "\n\u5BF9\u8BDD\u5386\u53F2\uFF1A\n" + contents.join("\n");
+    const promptText = contextPrompt + summaryBlock + recentInnerThoughtBlock + "\n\u5BF9\u8BDD\u5386\u53F2\uFF1A\n" + contents.join("\n");
     let responseText = "";
     let thinkingProcess = "";
     let reasoningAvailable = false;
@@ -5920,6 +6073,8 @@ ${mergedEarlierChatSummary}
     let validatedLifeStatePatch = sanitizeLifeStatePatch({});
     let contextSummaryPatch;
     let finalBubbles = [];
+    let innerThought = "";
+    let reasoningSummary = "";
     const extractedActions = [];
     const extractInlineToolTags = (rawSegment) => {
       let segment = rawSegment;
@@ -5972,6 +6127,8 @@ ${mergedEarlierChatSummary}
     if (isUnifiedMode) {
       const unifiedParsed = parseUnifiedChatResponse(replyContent);
       const parsedObj = unifiedParsed.parsedObj;
+      innerThought = unifiedParsed.innerThought || "";
+      reasoningSummary = unifiedParsed.reasoningSummary || "";
       if (parsedObj) {
         collectImageActionsFromArray(parsedObj.actions);
         if (Array.isArray(parsedObj.deviceActions)) {
@@ -5985,8 +6142,9 @@ ${mergedEarlierChatSummary}
           contextSummaryPatch = parsedObj.contextSummaryPatch.trim().slice(0, 400);
         }
         if (allowMemoryInReply) {
+          const rawMemoryOps = Array.isArray(parsedObj.memoryOperations) ? parsedObj.memoryOperations : Array.isArray(parsedObj.memoryPatch) ? parsedObj.memoryPatch : Array.isArray(parsedObj.memoryPatch?.operations) ? parsedObj.memoryPatch.operations : parsedObj.memoryPatch && typeof parsedObj.memoryPatch === "object" && parsedObj.memoryPatch.action ? [parsedObj.memoryPatch] : [];
           validatedMemoryOps = sanitizeAndValidateMemoryOperations(
-            parsedObj.memoryOperations,
+            rawMemoryOps,
             Array.isArray(character?.memories) ? character.memories : [],
             character?.memoryMetadata,
             1
@@ -6020,16 +6178,23 @@ ${mergedEarlierChatSummary}
     const endpointType = textGenConfig.apiProtocol === "openai_compatible" ? "chat_completions" : "generate_content";
     const hasMemoryOps = validatedMemoryOps.length > 0;
     const hasLifePatch = !isEmptyLifeStatePatch(validatedLifeStatePatch);
-    const logPurpose = isUnifiedMode ? `\u5FAE\u4FE1\u79C1\u804A\u4E3B\u56DE\u590D\uFF08\u5305\u542B\u8BB0\u5FC6\u4E0E\u72B6\u6001\u5224\u65AD\uFF09 - \u4E0E ${character?.name || "AI"} \u5BF9\u8BDD (\u8017\u65F6 ${duration}ms)` : `\u4E0E ${character?.name || "AI"} \u5BF9\u8BDD\u4EA4\u4E92 (\u8017\u65F6 ${duration}ms)`;
+    const hasInnerThought = Boolean(innerThought);
+    const hasReasoningSummary = Boolean(reasoningSummary);
+    const effectiveReasoningAvailable = reasoningAvailable || hasReasoningSummary || hasInnerThought;
+    const logPurpose = isUnifiedMode ? `\u804A\u5929\u56DE\u590D\uFF0B\u5FC3\u7406\u6D3B\u52A8\uFF0B\u63A8\u7406\u6A21\u5757\u8054\u5408\u751F\u6210 - \u4E0E ${character?.name || "AI"} \u5BF9\u8BDD (\u8017\u65F6 ${duration}ms)` : `\u4E0E ${character?.name || "AI"} \u5BF9\u8BDD\u4EA4\u4E92 (\u8017\u65F6 ${duration}ms)`;
     res.json({
       success: true,
       text: replyContent,
       messages: finalBubbles,
+      innerThought,
+      reasoningSummary,
+      hasInnerThought,
+      hasReasoningSummary,
       memoryOperations: validatedMemoryOps,
       lifeStatePatch: validatedLifeStatePatch,
       ...contextSummaryPatch ? { contextSummaryPatch } : {},
       thinkingProcess,
-      reasoningAvailable,
+      reasoningAvailable: effectiveReasoningAvailable,
       reasoningSource,
       reasoningFieldPaths,
       streamingUsed: Boolean(aiDetailedResult?.streamingUsed),
@@ -6059,9 +6224,11 @@ ${mergedEarlierChatSummary}
         contextSummarizedCount: effectiveChatMetrics.summarizedCount,
         contextEstimatedTokens: effectiveChatMetrics.estimatedTokens,
         contextCompressed: effectiveChatMetrics.didCompress,
-        reasoningAvailable,
+        reasoningAvailable: effectiveReasoningAvailable,
         reasoningSource,
-        reasoningCharCount: thinkingProcess.length,
+        reasoningCharCount: Math.max(thinkingProcess.length, reasoningSummary.length),
+        hasInnerThought,
+        hasReasoningSummary,
         hasMemoryOperations: hasMemoryOps,
         memoryOperationsCount: validatedMemoryOps.length,
         hasLifeStatePatch: hasLifePatch

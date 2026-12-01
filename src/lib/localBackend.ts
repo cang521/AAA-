@@ -934,6 +934,22 @@ async function logModelApiResponse(
               : undefined,
         };
         const unifiedMeta = {
+          hasInnerThought:
+            typeof data.apiLog?.hasInnerThought === 'boolean'
+              ? data.apiLog.hasInnerThought
+              : typeof data.log?.hasInnerThought === 'boolean'
+              ? data.log.hasInnerThought
+              : typeof data.innerThought === 'string' && data.innerThought.trim().length > 0
+              ? true
+              : undefined,
+          hasReasoningSummary:
+            typeof data.apiLog?.hasReasoningSummary === 'boolean'
+              ? data.apiLog.hasReasoningSummary
+              : typeof data.log?.hasReasoningSummary === 'boolean'
+              ? data.log.hasReasoningSummary
+              : typeof data.reasoningSummary === 'string' && data.reasoningSummary.trim().length > 0
+              ? true
+              : undefined,
           hasMemoryOperations:
             typeof data.apiLog?.hasMemoryOperations === 'boolean'
               ? data.apiLog.hasMemoryOperations
