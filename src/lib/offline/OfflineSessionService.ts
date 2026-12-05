@@ -55,6 +55,7 @@ import {
 import { loadProactiveSettings } from '../proactive/proactiveStore';
 import { loadWorldBooks, loadPermissions } from '../storage';
 import { evaluateWorldBookContext } from '../aiReply/contextEvaluator';
+import { buildOfflineBDSMWorldBookPrompt } from './bdsmWorldBook';
 
 const appliedOfflineLifeStateRequestIds = new Set<string>();
 
@@ -327,7 +328,9 @@ export class OfflineSessionService {
         lifeStateContext,
         activeLifeEvents,
         includeLifeStateExtraction: autoExtractLifeState,
-        worldBookContext: worldBookEval?.promptText,
+        worldBookContext: [buildOfflineBDSMWorldBookPrompt(), worldBookEval?.promptText]
+          .filter(Boolean)
+          .join('\n\n'),
         previousState: lastState,
         userInput: userText,
         apiConfig,
@@ -555,7 +558,9 @@ export class OfflineSessionService {
       lifeStateContext: getLifeContextForPrompt(character.id),
       includeLifeStateExtraction: false,
       isRegenerate: true,
-      worldBookContext: worldBookEval?.promptText,
+      worldBookContext: [buildOfflineBDSMWorldBookPrompt(), worldBookEval?.promptText]
+        .filter(Boolean)
+        .join('\n\n'),
       previousState,
       userInput,
       apiConfig,
