@@ -14,11 +14,14 @@ import {
   WinResult,
   checkWinner,
   isBoardFull,
-  checkImmediateThreat,
   getBestMove,
 } from './tictactoeAi';
 import { tictactoeAudio } from './tictactoeSound';
-import { getTicTacToeDialogue, TicTacToeSituation } from './tictactoeDialogue';
+import {
+  getTicTacToeDialogue,
+  TicTacToeGameSummary,
+  TicTacToeSituation,
+} from './tictactoeDialogue';
 import {
   ArrowLeft,
   RotateCcw,
@@ -141,14 +144,19 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
   const triggerAiSpeech = async (
     char: AiCharacter,
     situation: TicTacToeSituation,
-    lastMoveIdx?: number
+    gameSummary: TicTacToeGameSummary
   ) => {
+    setSpeechBubble({
+      text: `${char.name}正在复盘这局棋……`,
+      speakerName: char.name,
+      speakerAvatar: char.avatar,
+    });
     try {
       const line = await getTicTacToeDialogue({
         character: char,
         situation,
         difficulty,
-        lastMoveIndex: lastMoveIdx,
+        gameSummary,
         apiConfig,
         onAddApiLog,
       });
@@ -222,7 +230,9 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
   // Handle Game Over
   const handleGameOver = (
     winner: 'X' | 'O' | 'draw',
-    winningIndices: [number, number, number] | null
+    winningIndices: [number, number, number] | null,
+    finalBoard: TicTacToePiece[],
+    finalMoves: TicTacToeMove[]
   ) => {
     setIsGameOver(true);
     setWinningLine(winningIndices);
@@ -233,7 +243,17 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
         // Player Wins
         setGameResult('win');
         if (soundEnabled) tictactoeAudio.playWinSound();
-        triggerAiSpeech(opponent, 'player_win');
+        void triggerAiSpeech(opponent, 'player_win', {
+          mode: 'pve',
+          result: 'player_win',
+          totalMoves: finalMoves.length,
+          durationSec: duration,
+          finalBoard,
+          moves: finalMoves,
+          winningLine: winningIndices,
+          speakerSymbol: 'O',
+          opponentName: '玩家',
+        });
 
         const rec: TicTacToeRecord = {
           id: 'ttt_' + Date.now(),
@@ -245,7 +265,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
           opponentAvatar: opponent.avatar,
           difficulty,
           result: 'win',
-          totalMoves: movesHistory.length + 1,
+          totalMoves: finalMoves.length,
           durationSec: duration,
         };
         onGameFinish?.(rec);
@@ -253,7 +273,17 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
         // AI Wins
         setGameResult('loss');
         if (soundEnabled) tictactoeAudio.playLossSound();
-        triggerAiSpeech(opponent, 'ai_win');
+        void triggerAiSpeech(opponent, 'ai_win', {
+          mode: 'pve',
+          result: 'ai_win',
+          totalMoves: finalMoves.length,
+          durationSec: duration,
+          finalBoard,
+          moves: finalMoves,
+          winningLine: winningIndices,
+          speakerSymbol: 'O',
+          opponentName: '玩家',
+        });
 
         const rec: TicTacToeRecord = {
           id: 'ttt_' + Date.now(),
@@ -265,7 +295,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
           opponentAvatar: opponent.avatar,
           difficulty,
           result: 'loss',
-          totalMoves: movesHistory.length + 1,
+          totalMoves: finalMoves.length,
           durationSec: duration,
         };
         onGameFinish?.(rec);
@@ -273,7 +303,17 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
         // Draw
         setGameResult('draw');
         if (soundEnabled) tictactoeAudio.playDrawSound();
-        triggerAiSpeech(opponent, 'draw');
+        void triggerAiSpeech(opponent, 'draw', {
+          mode: 'pve',
+          result: 'draw',
+          totalMoves: finalMoves.length,
+          durationSec: duration,
+          finalBoard,
+          moves: finalMoves,
+          winningLine: null,
+          speakerSymbol: 'O',
+          opponentName: '玩家',
+        });
 
         const rec: TicTacToeRecord = {
           id: 'ttt_' + Date.now(),
@@ -285,7 +325,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
           opponentAvatar: opponent.avatar,
           difficulty,
           result: 'draw',
-          totalMoves: movesHistory.length + 1,
+          totalMoves: finalMoves.length,
           durationSec: duration,
         };
         onGameFinish?.(rec);
@@ -297,19 +337,31 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
       if (winner === 'draw') {
         setGameResult('draw');
         if (soundEnabled) tictactoeAudio.playDrawSound();
-        setSpeechBubble({
-          text: `双方旗鼓相当，平局收场！`,
-          speakerName: opponent.name,
-          speakerAvatar: opponent.avatar,
+        void triggerAiSpeech(opponent, 'draw', {
+          mode: 'eve',
+          result: 'draw',
+          totalMoves: finalMoves.length,
+          durationSec: duration,
+          finalBoard,
+          moves: finalMoves,
+          winningLine: null,
+          speakerSymbol: ai1Symbol,
+          opponentName: ai2Opponent.name,
         });
       } else {
         const resultType = winner === ai1Symbol ? 'ai1_win' : 'ai2_win';
         setGameResult(resultType);
         if (soundEnabled) tictactoeAudio.playWinSound();
-        setSpeechBubble({
-          text: `${winnerChar.name}：“这局归我啦，精彩的博弈！”`,
-          speakerName: winnerChar.name,
-          speakerAvatar: winnerChar.avatar,
+        void triggerAiSpeech(winnerChar, 'ai_win', {
+          mode: 'eve',
+          result: resultType,
+          totalMoves: finalMoves.length,
+          durationSec: duration,
+          finalBoard,
+          moves: finalMoves,
+          winningLine: winningIndices,
+          speakerSymbol: winner === ai1Symbol ? ai1Symbol : ai2Symbol,
+          opponentName: winner === ai1Symbol ? ai2Opponent.name : opponent.name,
         });
       }
 
@@ -326,7 +378,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
         ai2Avatar: ai2Opponent.avatar,
         difficulty,
         result: winner === 'draw' ? 'draw' : winner === ai1Symbol ? 'ai1_win' : 'ai2_win',
-        totalMoves: movesHistory.length + 1,
+        totalMoves: finalMoves.length,
         durationSec: duration,
       };
       onGameFinish?.(rec);
@@ -348,7 +400,8 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
       symbol,
       order: movesHistory.length + 1,
     };
-    setMovesHistory((prev) => [...prev, newMove]);
+    const finalMoves = [...movesHistory, newMove];
+    setMovesHistory(finalMoves);
 
     // Audio & Vibration
     playMoveFeedback(symbol);
@@ -356,13 +409,13 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
     // Check Win
     const winRes = checkWinner(nextBoard);
     if (winRes) {
-      handleGameOver(winRes.winner, winRes.line);
+      handleGameOver(winRes.winner, winRes.line, nextBoard, finalMoves);
       return true;
     }
 
     // Check Draw
     if (isBoardFull(nextBoard)) {
-      handleGameOver('draw', null);
+      handleGameOver('draw', null, nextBoard, finalMoves);
       return true;
     }
 
@@ -383,13 +436,6 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
     const success = placeSymbol(index, playerSymbol);
     if (!success) return;
 
-    // Check if player formed a winning threat for immediate AI reaction dialog
-    const tempBoard = [...board];
-    tempBoard[index] = playerSymbol;
-    const playerThreat = checkImmediateThreat(tempBoard, playerSymbol);
-    if (playerThreat.hasThreat) {
-      triggerAiSpeech(opponent, 'player_threat', index);
-    }
   };
 
   // AI Decision Engine Loop
@@ -404,14 +450,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
         const analysis = getBestMove(board, 'O', difficulty);
         setIsAiThinking(false);
 
-        const ok = placeSymbol(analysis.index, 'O');
-        if (ok) {
-          if (analysis.actionType === 'block') {
-            triggerAiSpeech(opponent, 'ai_block', analysis.index);
-          } else if (analysis.actionType === 'win') {
-            triggerAiSpeech(opponent, 'ai_win', analysis.index);
-          }
-        }
+        placeSymbol(analysis.index, 'O');
       }, 500);
 
       return () => clearTimeout(thinkTimer);
@@ -419,19 +458,12 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
 
     // EvE: AI vs AI automated loop
     if (gameMode === 'eve' && isAutoPlaying && !isAiThinking) {
-      const activeChar = currentTurn === ai1Symbol ? opponent : ai2Opponent;
       setIsAiThinking(true);
 
       const eveTimer = setTimeout(() => {
         const analysis = getBestMove(board, currentTurn, difficulty);
         setIsAiThinking(false);
         placeSymbol(analysis.index, currentTurn);
-
-        if (analysis.actionType === 'block') {
-          triggerAiSpeech(activeChar, 'ai_block', analysis.index);
-        } else if (Math.random() < 0.3) {
-          triggerAiSpeech(activeChar, 'normal_move', analysis.index);
-        }
       }, 650);
 
       return () => clearTimeout(eveTimer);

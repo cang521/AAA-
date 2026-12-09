@@ -1,20 +1,28 @@
-import { AiCharacter, ApiConfig, ApiLog } from '../../../types';
+import { AiCharacter, ApiConfig, ApiLog, TicTacToeMove, TicTacToePiece } from '../../../types';
 import { apiFetch } from '../../../lib/localBackend';
 
 export type TicTacToeSituation =
-  | 'player_threat' // 玩家准备形成三连
-  | 'ai_block'      // AI挡住玩家
   | 'ai_win'        // AI获胜
   | 'player_win'    // AI失败
-  | 'draw'          // 平局
-  | 'thinking'      // 思考中
-  | 'normal_move';  // 普通落子
+  | 'draw';         // 平局
+
+export interface TicTacToeGameSummary {
+  mode: 'pve' | 'eve';
+  result: 'player_win' | 'ai_win' | 'draw' | 'ai1_win' | 'ai2_win';
+  totalMoves: number;
+  durationSec: number;
+  finalBoard: TicTacToePiece[];
+  moves: TicTacToeMove[];
+  winningLine: [number, number, number] | null;
+  speakerSymbol: 'X' | 'O';
+  opponentName: string;
+}
 
 interface GetTicTacToeDialogueParams {
   character: AiCharacter;
   situation: TicTacToeSituation;
   difficulty: string;
-  lastMoveIndex?: number;
+  gameSummary: TicTacToeGameSummary;
   apiConfig?: ApiConfig;
   onAddApiLog?: (log: ApiLog) => void;
 }
@@ -32,53 +40,29 @@ function getTemplateDialogue(char: AiCharacter, situation: TicTacToeSituation): 
     persona.includes('活泼') || persona.includes('可爱') || persona.includes('调皮') || persona.includes('妹');
 
   switch (situation) {
-    case 'player_threat':
-      if (isTsundereOrCeo) {
-        return '嗯？你是不是想赢我？没那么容易。';
-      }
-      if (isGentleSister) {
-        return '嗯？你是不是想赢我呀？我可要认真防守啦~';
-      }
-      if (isPlayful) {
-        return '哇！你是不是想偷偷三连赢我？被我盯上咯！';
-      }
-      return '嗯？你是不是想赢我？局势都在我的计算中。';
-
-    case 'ai_block':
-      if (isTsundereOrCeo) {
-        return '被我发现了。别想从这里突破。';
-      }
-      if (isGentleSister) {
-        return '被我发现了~ 好险好险，赶紧堵住。';
-      }
-      if (isPlayful) {
-        return '哼哼，被我发现了！休想连成三颗！';
-      }
-      return '被我发现了。封堵成功。';
-
     case 'ai_win':
       if (isTsundereOrCeo) {
-        return '这局归我啦。想赢我，再练练吧。';
+        return '胜负已定。想赢我，下次可别再露出破绽。';
       }
       if (isGentleSister) {
-        return '这局归我啦~ 承让承让，你也很棒哦！';
+        return '这局是我赢啦，不过你刚才下得也很漂亮哦。';
       }
       if (isPlayful) {
-        return '耶！这局归我啦！快夸夸我聪明~';
+        return '嘿嘿，这局被我拿下啦！下次可要更认真哦~';
       }
-      return '这局归我啦。棋局结束。';
+      return '这局我赢了，但你的几步落子也很有威胁。';
 
     case 'player_win':
       if (isTsundereOrCeo) {
-        return '……刚才那一步不算，我走神了。哼，再来！';
+        return '……这局算你厉害。别得意，下局我会赢回来。';
       }
       if (isGentleSister) {
-        return '……刚才那一步不算，我走神了呢~ 恭喜你赢啦！';
+        return '你真的很厉害呀，最后那一步我完全没防住呢~';
       }
       if (isPlayful) {
-        return '呜哇！刚才那一步不算啦，我走神了！不服气再来一局！';
+        return '呜哇，被你骗到啦！这局算你厉害，下局再来！';
       }
-      return '……刚才那一步不算，我走神了。你技高一筹。';
+      return '你抓住了整局的关键机会，这一局确实是你更强。';
 
     case 'draw':
       if (isTsundereOrCeo) {
@@ -92,30 +76,8 @@ function getTemplateDialogue(char: AiCharacter, situation: TicTacToeSituation): 
       }
       return '平局！谁都没赢。势均力敌的一局。';
 
-    case 'thinking':
-      if (isTsundereOrCeo) {
-        return '别催，让我想想。九宫格虽小，亦有玄机。';
-      }
-      if (isGentleSister) {
-        return '让我想想……下一格放在哪里最好呢~';
-      }
-      if (isPlayful) {
-        return '唔……转动我的智慧小脑袋瓜中！';
-      }
-      return '让我想想……正在计算最佳落子点。';
-
-    case 'normal_move':
     default:
-      if (isTsundereOrCeo) {
-        return '到你了。落子利落点。';
-      }
-      if (isGentleSister) {
-        return '轮到你啦，慢慢下不急哦。';
-      }
-      if (isPlayful) {
-        return '该你出手咯！看你怎么接~';
-      }
-      return '轮到你了，请在九宫格中落子。';
+      return '这一局结束了，棋盘虽小，胜负却很精彩。';
   }
 }
 
@@ -126,7 +88,7 @@ export async function getTicTacToeDialogue({
   character,
   situation,
   difficulty,
-  lastMoveIndex,
+  gameSummary,
   apiConfig,
   onAddApiLog,
 }: GetTicTacToeDialogueParams): Promise<string> {
@@ -145,7 +107,7 @@ export async function getTicTacToeDialogue({
         character,
         situation,
         difficulty,
-        lastMoveIndex,
+        gameSummary,
         apiConfig,
       }),
     });
