@@ -7889,33 +7889,56 @@ app.post('/api/gemini/gomoku-commentary', async (req, res) => {
 app.post('/api/gemini/tictactoe-commentary', async (req, res) => {
   const startTime = Date.now();
   try {
-    const { character, situation, difficulty, lastMoveIndex, apiConfig } = req.body;
+    const { character, situation, difficulty, gameSummary, apiConfig } = req.body;
     const gameCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
 
     const situationDescriptions: Record<string, string> = {
-      player_threat: '玩家准备形成三连（例如：“嗯？你是不是想赢我？”）',
-      ai_block: 'AI挡住玩家的进攻（例如：“被我发现了。”）',
-      ai_win: 'AI获胜（例如：“这局归我啦。”）',
-      player_win: 'AI失败（例如：“……刚才那一步不算，我走神了。”）',
-      draw: '平局！谁都没赢（例如：“平局！谁都没赢。”）',
-      thinking: 'AI正在思考下一步',
-      normal_move: 'AI正常落子，轮到玩家',
+      ai_win: '该角色赢得整局',
+      player_win: '该角色输给玩家',
+      draw: '整局平局，双方均未获胜',
     };
+
+    const finalBoard = Array.isArray(gameSummary?.finalBoard)
+      ? gameSummary.finalBoard
+          .map((cell: any, index: number) => `${index + 1}:${cell || '·'}`)
+          .join('，')
+      : '未提供';
+    const moveSequence = Array.isArray(gameSummary?.moves)
+      ? gameSummary.moves
+          .slice(0, 9)
+          .map((move: any) => `${move?.order || '?'}:${move?.symbol || '?'}→${Number(move?.index) + 1}`)
+          .join('，')
+      : '未提供';
+    const winningLine = Array.isArray(gameSummary?.winningLine)
+      ? gameSummary.winningLine.map((index: number) => index + 1).join('-')
+      : '无';
 
     const systemPrompt = `你现在正在扮演角色：${character?.name || 'AI对弈者'}。
 角色人设与性格：${character?.persona || '机智风趣的AI对手'}。
 记忆设定：${(character?.memories || []).join('；')}。
 
-你正在与用户（或另一位AI）下 3x3 井字棋 (Tic-Tac-Toe)。
-当前对局情境：${situation} (${situationDescriptions[situation] || '对弈中'})。
+你刚刚与用户（或另一位AI）完成了一整局 3x3 井字棋 (Tic-Tac-Toe)。
+这是整局结束后唯一一次最终回应，不是落子过程中的即时点评。
+最终情境：${situation} (${situationDescriptions[situation] || '整局结束'})。
 对局难度：${difficulty}。
-最近落子位置序号：${lastMoveIndex !== undefined ? `第 ${lastMoveIndex + 1} 格` : '开局'}。
+模式：${gameSummary?.mode || 'pve'}。
+整局结果：${gameSummary?.result || situation}。
+总落子数：${gameSummary?.totalMoves ?? '未知'}。
+对局耗时：${gameSummary?.durationSec ?? '未知'} 秒。
+你的棋子：${gameSummary?.speakerSymbol || '未知'}；对手：${gameSummary?.opponentName || '玩家'}。
+完整落子顺序：${moveSequence}。
+最终棋盘（从左到右、从上到下）：${finalBoard}。
+获胜连线位置：${winningLine}。
 
 【生成要求】：
-1. 必须深刻符合你的角色语气和性格（傲娇、霸总、温柔学姐、活泼可爱或理性沉着等）！
-2. 字数严格控制在 8 ~ 25 字以内，简短生动，极富角色互动沉浸感与趣味性。
-3. 如果是玩家有杀招，可以说类似“嗯？你是不是想赢我？”的符合人设变体；如果是AI堵截，可以说“被我发现了”变体；若AI赢了说“这局归我啦”变体；若AI输了说“刚才那一步不算，我走神了”变体。
-4. 直接输出台词文本本身，不要添加引号或多余解释。`;
+1. 必须优先符合角色原本人设、性格、关系与说话习惯。
+2. 必须结合整局结果和过程说最终感想，不要只机械复述“赢了/输了”。
+3. 如果角色输给玩家，可以真诚夸玩家厉害，也可以按人设嘴硬、不服或要求再来；但必须承认本局已经结束，不能篡改胜负。
+4. 如果角色获胜，可以得意、调侃或温和鼓励；不得羞辱用户。
+5. 如果平局，要体现双方势均力敌或有默契，并可自然邀请下一局。
+6. 可参考落子数、获胜连线、是否很快结束等细节，但不要编造摘要中不存在的棋局事实。
+7. 字数控制在 15 ~ 50 个中文字符，输出一段自然台词。
+8. 直接输出台词本身，不添加引号、标题、推理过程或额外解释。`;
 
     const detailed = await callAiServiceDetailed({
       prompt: `请生成一句符合情景的井字棋台词。`,
@@ -7950,7 +7973,7 @@ app.post('/api/gemini/tictactoe-commentary', async (req, res) => {
         protocol: gameCfg.apiProtocol,
         headersReceived: true,
         upstreamRequestSent: true,
-        purpose: `井字棋对弈中 ${character?.name} 的角色台词互动`,
+        purpose: `井字棋整局结束后 ${character?.name} 的最终复盘回复`,
       }),
     });
   } catch (error: any) {
