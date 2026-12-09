@@ -579,12 +579,6 @@ export const TelepathyGame: React.FC<TelepathyGameProps> = ({
                   </span>
                 </div>
 
-                {/* Persona preview */}
-                <p className="text-[10px] text-zinc-300 bg-zinc-800/60 p-2 rounded-xl leading-relaxed">
-                  <span className="text-zinc-400 font-medium">人设特征：</span>
-                  {activeChar.persona}
-                </p>
-
                 {/* Stats grid */}
                 <div className="grid grid-cols-4 gap-1.5 text-center text-[10px] pt-0.5">
                   <div className="p-1.5 rounded-xl bg-zinc-800/80">
