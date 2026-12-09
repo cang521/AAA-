@@ -75218,11 +75218,18 @@ function parseUnifiedChatResponse(rawText) {
     const reasoningSummary = sanitizeUnifiedTextField(
       parsedObj.reasoningSummary ?? parsedObj.reply?.reasoningSummary
     );
+    const rawPauseMinutes = parsedObj.pauseProactiveMinutes;
+    const pauseProactiveMinutes = typeof rawPauseMinutes === "number" && Number.isFinite(rawPauseMinutes) && rawPauseMinutes > 0 ? Math.min(10080, Math.max(10, Math.round(rawPauseMinutes))) : void 0;
+    const pauseReason = sanitizeUnifiedTextField(parsedObj.pauseReason) || void 0;
+    const clearProactivePause = parsedObj.clearProactivePause === true && !pauseProactiveMinutes;
     return {
       parsedObj,
       messages: msgs,
       innerThought,
       reasoningSummary,
+      ...pauseProactiveMinutes ? { pauseProactiveMinutes } : {},
+      ...pauseReason ? { pauseReason } : {},
+      ...clearProactivePause ? { clearProactivePause } : {},
       usedPlainTextFallback: false
     };
   }
@@ -75402,7 +75409,13 @@ function buildApiLogObject(params) {
     ...typeof params.hasReasoningSummary === "boolean" ? { hasReasoningSummary: params.hasReasoningSummary } : {},
     ...typeof params.hasMemoryOperations === "boolean" ? { hasMemoryOperations: params.hasMemoryOperations } : {},
     ...typeof params.memoryOperationsCount === "number" ? { memoryOperationsCount: params.memoryOperationsCount } : {},
-    ...typeof params.hasLifeStatePatch === "boolean" ? { hasLifeStatePatch: params.hasLifeStatePatch } : {}
+    ...typeof params.hasLifeStatePatch === "boolean" ? { hasLifeStatePatch: params.hasLifeStatePatch } : {},
+    ...params.eventId ? { eventId: sanitizeSensitiveText(params.eventId, 120) } : {},
+    ...params.episodeId ? { episodeId: sanitizeSensitiveText(params.episodeId, 120) } : {},
+    ...Array.isArray(params.messageIds) && params.messageIds.length > 0 ? { messageIds: params.messageIds.map((m2) => String(m2)).filter(Boolean) } : {},
+    ...params.aiId ? { aiId: sanitizeSensitiveText(params.aiId, 80) } : {},
+    ...params.aiName ? { aiName: sanitizeSensitiveText(params.aiName, 80) } : {},
+    ...params.triggerType ? { triggerType: sanitizeSensitiveText(params.triggerType, 60) } : {}
   };
 }
 function buildGoogleRestBase(baseUrl) {
@@ -79196,6 +79209,7 @@ app.post("/api/gemini/chat", async (req, res) => {
     earlierContextSummary,
     contextMetrics: clientContextMetrics,
     crossChannelTransitionContext,
+    proactiveActivityContext,
     recalledMemoriesSummary,
     userProfile,
     systemTime,
@@ -79395,6 +79409,11 @@ ${req.body.lifeStateContext}
 ${crossChannelTransitionContext.trim()}
 `;
     }
+    if (proactiveActivityContext && typeof proactiveActivityContext === "string" && proactiveActivityContext.trim()) {
+      contextPrompt += `
+${proactiveActivityContext.trim()}
+`;
+    }
     if (isUnifiedMode) {
       contextPrompt += `
 \u3010\u{1F3A8} \u771F\u5B9E\u56FE\u50CF\u751F\u6210\u5DE5\u5177\u8C03\u7528\u80FD\u529B (generate_image)\u3011:
@@ -79406,13 +79425,16 @@ ${crossChannelTransitionContext.trim()}
 \u5728\u771F\u5B9E\u5FAE\u4FE1\u804A\u5929\u4E2D\uFF0C\u771F\u4EBA\u901A\u5E38\u628A\u56DE\u590D\u62C6\u6210 1~4 \u6761\u7B80\u77ED\u81EA\u7136\u7684\u53E3\u8BED\u6C14\u6CE1\uFF08\u6BCF\u6761\u7B80\u660E\u968F\u6027\uFF0C\u4E0D\u8981\u4E66\u9762\u5316\u5927\u6BB5\u72EC\u767D\uFF09\u3002
 
 \u3010\u{1F9E9} \u5355\u6B21\u7EDF\u4E00\u7ED3\u6784\u5316\u8F93\u51FA\u534F\u8BAE\uFF08\u5FC5\u987B\u4E25\u683C\u9075\u5B88\uFF09\u3011:
-\u4F60\u5FC5\u987B\u4E00\u6B21\u6027\u5B8C\u6210\u300C\u5FAE\u4FE1\u804A\u5929\u56DE\u590D\u300D\u300C\u89D2\u8272\u5FC3\u7406\u6D3B\u52A8\u300D\u300C\u56DE\u590D\u63A8\u7406\u8BF4\u660E\u300D\u4E0E\u53EF\u9009\u7684\u300C\u957F\u671F\u8BB0\u5FC6\u66F4\u65B0\u5224\u65AD\u300D\u300C\u751F\u6D3B\u72B6\u6001\u66F4\u65B0\u5224\u65AD\u300D\uFF0C\u53EA\u8F93\u51FA\u4E00\u4E2A\u5408\u6CD5\u7684 JSON \u5BF9\u8C61\uFF08\u4E0D\u8981\u7528 Markdown \u4EE3\u7801\u5757\u5305\u88F9\uFF0C\u4E0D\u8981\u8F93\u51FA\u4EFB\u4F55 JSON \u4E4B\u5916\u7684\u591A\u4F59\u6587\u5B57\u6216\u601D\u8003\u524D\u7F00\uFF09\uFF1A
+\u4F60\u5FC5\u987B\u4E00\u6B21\u6027\u5B8C\u6210\u300C\u5FAE\u4FE1\u804A\u5929\u56DE\u590D\u300D\u300C\u89D2\u8272\u5FC3\u7406\u6D3B\u52A8\u300D\u300C\u56DE\u590D\u63A8\u7406\u8BF4\u660E\u300D\u4E0E\u53EF\u9009\u7684\u300C\u957F\u671F\u8BB0\u5FC6\u66F4\u65B0\u5224\u65AD\u300D\u300C\u751F\u6D3B\u72B6\u6001\u66F4\u65B0\u5224\u65AD\u300D\u300C\u4E3B\u52A8\u6D88\u606F\u4E34\u65F6\u514D\u6253\u6270\u5224\u65AD\u300D\uFF0C\u53EA\u8F93\u51FA\u4E00\u4E2A\u5408\u6CD5\u7684 JSON \u5BF9\u8C61\uFF08\u4E0D\u8981\u7528 Markdown \u4EE3\u7801\u5757\u5305\u88F9\uFF0C\u4E0D\u8981\u8F93\u51FA\u4EFB\u4F55 JSON \u4E4B\u5916\u7684\u591A\u4F59\u6587\u5B57\u6216\u601D\u8003\u524D\u7F00\uFF09\uFF1A
 {
   "messages": ["\u7B2C1\u6761\u81EA\u7136\u5FAE\u4FE1\u6C14\u6CE1", "\u53EF\u9009\u7B2C2\u6761\u6C14\u6CE1"],
   "innerThought": "\u89D2\u8272\u6B64\u523B\u771F\u5B9E\u7684\u5FC3\u7406\u6D3B\u52A8\u6587\u672C",
   "reasoningSummary": "AI\u7ED3\u5408\u4EBA\u8BBE\u3001\u8BB0\u5FC6\u3001\u4E0A\u4E0B\u6587\u5F97\u51FA\u672C\u8F6E\u56DE\u590D\u7684\u7B80\u6D01\u63A8\u7406\u6458\u8981",
   "memoryOperations": [],
   "lifeStatePatch": {},
+  "pauseProactiveMinutes": 0,
+  "pauseReason": "",
+  "clearProactivePause": false,
   "actions": []
 }
 
@@ -79434,7 +79456,11 @@ ${crossChannelTransitionContext.trim()}
 5. "lifeStatePatch"\uFF1A${allowLifeStateInReply ? `\u3010\u9ED8\u8BA4\u5FC5\u987B\u4E3A {}\u3011\uFF01\u4EC5\u5F53\u672C\u8F6E\u804A\u5929\u660E\u786E\u4EA7\u751F\u6216\u63A8\u8FDB\u4E86\u89D2\u8272\u81EA\u8EAB\u8FD1\u51B5/\u60C5\u7EEA/\u5065\u5EB7/\u8BA1\u5212/\u5F85\u8DDF\u8FDB\u4E8B\u4EF6\u65F6\u624D\u586B\u5199\u53D8\u66F4\u5B57\u6BB5\uFF1B\u6CA1\u6709\u53D8\u5316\u5FC5\u987B\u8F93\u51FA {}\u3002
    - \u5141\u8BB8\u7684\u5B57\u6BB5\u767D\u540D\u5355\uFF1Aaction("create"|"update"|"resolve"|"none")\u3001id(\u66F4\u65B0\u6216\u5B8C\u7ED3\u4E0A\u65B9\u5DF2\u6709\u6D3B\u8DC3\u4E8B\u4EF6\u65F6\u586B\u5BF9\u5E94id)\u3001type("future_plan"|"waiting_result"|"ongoing_issue"|"recent_emotion"|"health_status"|"temporary_goal"|"custom")\u3001title\u3001summary\u3001status("pending"|"ongoing"|"waiting"|"completed"|"cancelled")\u3001importance(1~5)\u3001latestProgress\u3001resolutionSummary\u3001dueHours(1~72)\u3001mood\u3001health\u3001plan\u3001activity\u3002
    - \u4E25\u7981\u586B\u5199\u201C\u65E0\u201D\u201C\u6B63\u5E38\u201D\u201C\u6682\u65E0\u201D\u7B49\u5360\u4F4D\u503C\uFF1B\u73A9\u7B11/\u89D2\u8272\u626E\u6F14\u5938\u5F20\u53F0\u8BCD\u4E0D\u8981\u5199\u5165\u3002` : `\u5F53\u524D\u5DF2\u5173\u95ED\u81EA\u52A8\u751F\u6D3B\u72B6\u6001\u63D0\u53D6\uFF0C\u672C\u5B57\u6BB5\u5FC5\u987B\u59CB\u7EC8\u8F93\u51FA {}\u3002`}
-6. "actions"\uFF1A\u65E0\u753B\u56FE\u6307\u4EE4\u65F6\u5FC5\u987B\u4E3A []\u3002
+6. "pauseProactiveMinutes" / "pauseReason" / "clearProactivePause"\uFF08\u5355\u6B21\u540C\u6B65\u4E3B\u52A8\u6D88\u606F\u4E34\u65F6\u514D\u6253\u6270\u5224\u65AD\uFF0C\u9ED8\u8BA4 0\u3001""\u3001false\uFF09\uFF1A
+   - \u5F53\u7528\u6237\u5F53\u524D\u660E\u786E\u8868\u793A\u5728\u4E0A\u73ED\u3001\u5F00\u4F1A\u3001\u4E0A\u8BFE\u3001\u7761\u89C9\u3001\u5FD9\u788C\u3001\u6216\u660E\u786E\u8BF4\u591A\u4E45/\u51E0\u70B9\u540E\u518D\u8054\u7CFB\uFF08\u4F8B\u5982\u201C\u6211\u5728\u4E0A\u73ED\uFF0C\u4E09\u4E2A\u5C0F\u65F6\u540E\u518D\u8054\u7CFB\u201D-> 180\uFF0C\u201C\u6211\u5728\u7761\u89C9\u201D-> 420\uFF0C\u201C\u5728\u4E0A\u73ED\u201D-> 180\uFF0C\u201C\u5F00\u4F1A\u4E00\u5C0F\u65F6\u201D-> 60\uFF09\u65F6\uFF0C\u8BBE\u7F6E\u6B63\u6574\u6570 "pauseProactiveMinutes"\uFF0810~10080\uFF09\u4E0E\u7B80\u77ED "pauseReason"\u3002
+   - \u5F53\u7528\u6237\u660E\u786E\u8868\u793A\u201C\u4E0B\u73ED\u4E86 / \u7761\u9192\u4E86 / \u4E0D\u5FD9\u4E86 / \u6709\u7A7A\u4E86 / \u53EF\u4EE5\u804A\u4E86 / \u89E3\u9664\u514D\u6253\u6270\u201D\u65F6\uFF0C\u8BBE\u7F6E "clearProactivePause": true \u4E14 "pauseProactiveMinutes": 0\u3002
+   - \u5176\u4ED6\u666E\u901A\u5BF9\u8BDD\u4FDD\u6301 "pauseProactiveMinutes": 0\u3001"pauseReason": ""\u3001"clearProactivePause": false\u3002
+7. "actions"\uFF1A\u65E0\u753B\u56FE\u6307\u4EE4\u65F6\u5FC5\u987B\u4E3A []\u3002
 `;
     } else {
       contextPrompt += `
@@ -79743,6 +79769,9 @@ ${mergedEarlierChatSummary}
     let validatedMemoryOps = [];
     let validatedLifeStatePatch = sanitizeLifeStatePatch({});
     let contextSummaryPatch;
+    let pauseProactiveMinutes = 0;
+    let pauseReason = "";
+    let clearProactivePause = false;
     let finalBubbles = [];
     let innerThought = "";
     let reasoningSummary = "";
@@ -79812,6 +79841,13 @@ ${mergedEarlierChatSummary}
         if (typeof parsedObj.contextSummaryPatch === "string" && parsedObj.contextSummaryPatch.trim()) {
           contextSummaryPatch = parsedObj.contextSummaryPatch.trim().slice(0, 400);
         }
+        if (typeof parsedObj.pauseProactiveMinutes === "number" && Number.isFinite(parsedObj.pauseProactiveMinutes) && parsedObj.pauseProactiveMinutes > 0) {
+          pauseProactiveMinutes = Math.min(10080, Math.max(10, Math.round(parsedObj.pauseProactiveMinutes)));
+        }
+        if (typeof parsedObj.pauseReason === "string" && parsedObj.pauseReason.trim()) {
+          pauseReason = parsedObj.pauseReason.trim().slice(0, 80);
+        }
+        clearProactivePause = parsedObj.clearProactivePause === true && pauseProactiveMinutes === 0;
         if (allowMemoryInReply) {
           const rawMemoryOps = Array.isArray(parsedObj.memoryOperations) ? parsedObj.memoryOperations : Array.isArray(parsedObj.memoryPatch) ? parsedObj.memoryPatch : Array.isArray(parsedObj.memoryPatch?.operations) ? parsedObj.memoryPatch.operations : parsedObj.memoryPatch && typeof parsedObj.memoryPatch === "object" && parsedObj.memoryPatch.action ? [parsedObj.memoryPatch] : [];
           validatedMemoryOps = sanitizeAndValidateMemoryOperations(
@@ -79863,6 +79899,9 @@ ${mergedEarlierChatSummary}
       hasReasoningSummary,
       memoryOperations: validatedMemoryOps,
       lifeStatePatch: validatedLifeStatePatch,
+      pauseProactiveMinutes,
+      pauseReason,
+      clearProactivePause,
       ...contextSummaryPatch ? { contextSummaryPatch } : {},
       thinkingProcess,
       reasoningAvailable: effectiveReasoningAvailable,
@@ -82112,6 +82151,10 @@ app.post("/api/gemini/rps-answer-question", async (req, res) => {
   }
 });
 app.post("/api/gemini/proactive-generate", async (req, res) => {
+  const startTime = Date.now();
+  const requestId = typeof req.body?.requestId === "string" && req.body.requestId.trim() ? req.body.requestId.trim() : `proactive_${startTime}_${Math.random().toString(36).slice(2, 7)}`;
+  const reqEventId = typeof req.body?.eventId === "string" ? req.body.eventId.trim() : void 0;
+  const reqEpisodeId = typeof req.body?.episodeId === "string" && req.body.episodeId.trim() ? req.body.episodeId.trim() : typeof req.body?.episode?.episodeId === "string" ? req.body.episode.episodeId : void 0;
   try {
     const {
       character,
@@ -82284,7 +82327,10 @@ ${historyLines.length > 0 ? historyLines.join("\n") : "(\u8FD1\u671F\u6682\u65E0
         }
       }
     }
+    const usageTotalTokens = typeof detailedProactive.usage?.totalTokens === "number" ? detailedProactive.usage.totalTokens : typeof detailedProactive.usage?.promptTokens === "number" && typeof detailedProactive.usage?.completionTokens === "number" ? detailedProactive.usage.promptTokens + detailedProactive.usage.completionTokens : void 0;
     if (!parsedJson || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
+      const durationMs2 = Date.now() - startTime;
+      const endpointType2 = proactiveCfg.apiProtocol === "openai_compatible" ? "chat_completions" : "generate_content";
       return res.json({
         success: false,
         schemaError: true,
@@ -82292,7 +82338,34 @@ ${historyLines.length > 0 ? historyLines.join("\n") : "(\u8FD1\u671F\u6682\u65E0
         thinkingProcess: proactiveThinking,
         reasoningAvailable: proactiveReasoningAvailable,
         reasoningSource: proactiveReasoningSource,
-        triggerType
+        triggerType,
+        requestId,
+        usage: detailedProactive.usage,
+        tokenUsed: usageTotalTokens,
+        isRealTokens: Boolean(detailedProactive.isRealTokens),
+        apiLog: buildApiLogObject({
+          appName: "\u4E3B\u52A8\u5173\u6000\u63D0\u9192",
+          provider: proactiveCfg.providerType,
+          modelName: detailedProactive.modelUsed || selectedModel,
+          interfaceType: "proactive-generate",
+          category: "text_generation",
+          status: "failed",
+          httpStatus: 200,
+          requestId,
+          durationMs: durationMs2,
+          usage: detailedProactive.usage,
+          isRealTokens: detailedProactive.isRealTokens,
+          errorType: "SCHEMA_ERROR",
+          error: "\u6A21\u578B\u8FD4\u56DE\u975E\u5408\u6CD5 JSON \u7ED3\u6784\uFF0C\u5DF2\u5B89\u5168\u62E6\u622A",
+          purpose: `\u4E3B\u52A8\u6D88\u606F\u751F\u6210 (${character?.name || "AI"} \xB7 ${triggerType})`,
+          protocol: proactiveCfg.apiProtocol,
+          endpointType: endpointType2,
+          eventId: reqEventId,
+          episodeId: reqEpisodeId,
+          aiId: character?.id,
+          aiName: character?.name,
+          triggerType
+        })
       });
     }
     const rawAction = String(parsedJson.action || "").trim();
@@ -82311,6 +82384,8 @@ ${historyLines.length > 0 ? historyLines.join("\n") : "(\u8FD1\u671F\u6682\u65E0
     const rawMessages = Array.isArray(parsedJson.messages) ? parsedJson.messages : typeof parsedJson.candidateText === "string" && parsedJson.candidateText.trim() ? [parsedJson.candidateText.trim()] : typeof parsedJson.text === "string" && parsedJson.text.trim() ? [parsedJson.text.trim()] : [];
     const messages = structuredAction === "send" ? rawMessages.filter((m2) => typeof m2 === "string").map((m2) => sanitizeReplyText(m2).trim()).filter((m2) => m2.length > 0 && !m2.startsWith("{") && !m2.includes('"followUpPlan"')).slice(0, 3) : [];
     if (structuredAction === "send" && messages.length === 0) {
+      const durationMs2 = Date.now() - startTime;
+      const endpointType2 = proactiveCfg.apiProtocol === "openai_compatible" ? "chat_completions" : "generate_content";
       return res.json({
         success: false,
         schemaError: true,
@@ -82318,7 +82393,34 @@ ${historyLines.length > 0 ? historyLines.join("\n") : "(\u8FD1\u671F\u6682\u65E0
         thinkingProcess: proactiveThinking,
         reasoningAvailable: proactiveReasoningAvailable,
         reasoningSource: proactiveReasoningSource,
-        triggerType
+        triggerType,
+        requestId,
+        usage: detailedProactive.usage,
+        tokenUsed: usageTotalTokens,
+        isRealTokens: Boolean(detailedProactive.isRealTokens),
+        apiLog: buildApiLogObject({
+          appName: "\u4E3B\u52A8\u5173\u6000\u63D0\u9192",
+          provider: proactiveCfg.providerType,
+          modelName: detailedProactive.modelUsed || selectedModel,
+          interfaceType: "proactive-generate",
+          category: "text_generation",
+          status: "failed",
+          httpStatus: 200,
+          requestId,
+          durationMs: durationMs2,
+          usage: detailedProactive.usage,
+          isRealTokens: detailedProactive.isRealTokens,
+          errorType: "EMPTY_MESSAGE",
+          error: "\u6A21\u578B\u8FD4\u56DE send \u4F46\u7F3A\u5C11\u6709\u6548\u6D88\u606F\u6B63\u6587",
+          purpose: `\u4E3B\u52A8\u6D88\u606F\u751F\u6210 (${character?.name || "AI"} \xB7 ${triggerType})`,
+          protocol: proactiveCfg.apiProtocol,
+          endpointType: endpointType2,
+          eventId: reqEventId,
+          episodeId: reqEpisodeId,
+          aiId: character?.id,
+          aiName: character?.name,
+          triggerType
+        })
       });
     }
     const rawPause = Number(parsedJson.pauseProactiveMinutes || 0);
@@ -82353,6 +82455,8 @@ ${historyLines.length > 0 ? historyLines.join("\n") : "(\u8FD1\u671F\u6682\u65E0
     const suggestedNextAction = typeof parsedJson.suggestedNextAction === "string" ? parsedJson.suggestedNextAction.trim() : "";
     const followUpAt = parsedJson.followUpAt ?? null;
     const candidateText = messages.join("\n");
+    const durationMs = Date.now() - startTime;
+    const endpointType = proactiveCfg.apiProtocol === "openai_compatible" ? "chat_completions" : "generate_content";
     res.json({
       success: true,
       action: legacyAction,
@@ -82373,7 +82477,37 @@ ${historyLines.length > 0 ? historyLines.join("\n") : "(\u8FD1\u671F\u6682\u65E0
       thinkingProcess: proactiveThinking,
       reasoningAvailable: proactiveReasoningAvailable,
       reasoningSource: proactiveReasoningSource,
-      triggerType
+      triggerType,
+      requestId,
+      usage: detailedProactive.usage,
+      tokenUsed: usageTotalTokens,
+      isRealTokens: Boolean(detailedProactive.isRealTokens),
+      apiLog: buildApiLogObject({
+        appName: "\u4E3B\u52A8\u5173\u6000\u63D0\u9192",
+        provider: proactiveCfg.providerType,
+        modelName: detailedProactive.modelUsed || selectedModel,
+        interfaceType: "proactive-generate",
+        category: "text_generation",
+        status: "success",
+        httpStatus: 200,
+        requestId,
+        durationMs,
+        usage: detailedProactive.usage,
+        isRealTokens: detailedProactive.isRealTokens,
+        purpose: `\u4E3B\u52A8\u6D88\u606F\u751F\u6210 (${character?.name || "AI"} \xB7 ${triggerType})`,
+        protocol: proactiveCfg.apiProtocol,
+        endpointType,
+        headersReceived: true,
+        upstreamRequestSent: true,
+        reasoningAvailable: proactiveReasoningAvailable,
+        reasoningSource: proactiveReasoningSource,
+        reasoningCharCount: proactiveThinking.length,
+        eventId: reqEventId,
+        episodeId: reqEpisodeId,
+        aiId: character?.id,
+        aiName: character?.name,
+        triggerType
+      })
     });
   } catch (error) {
     const msg = String(error?.message || "");
@@ -82382,6 +82516,7 @@ ${historyLines.length > 0 ? historyLines.join("\n") : "(\u8FD1\u671F\u6682\u65E0
       return res.status(503).json({
         success: false,
         isServiceBusy: true,
+        requestId,
         error: "\u5F53\u524D\u6A21\u578B\u7E41\u5FD9\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5"
       });
     }

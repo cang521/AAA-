@@ -24,6 +24,8 @@ import {
   saveProactiveRuntimeState,
   getCharacterProactiveRuntime,
   getProactiveEpisodeById,
+  getActiveProactiveEpisode,
+  getActiveProactivePauseState,
   isEpisodeActiveStatus,
   isStepIdExecuted,
   isMessageIdExecuted,
@@ -35,6 +37,7 @@ import { loadPermissions, loadMenstrualData } from '../storage';
 import { aiReplyTaskManager } from '../aiReply/AiReplyTaskManager';
 import { hasChatMessage } from '../chatDb';
 import { isAiInOfflineMode } from '../offline/offlineInteractionState';
+import { getLifeEventsSync } from '../lifeState/lifeStateStore';
 
 export interface GateCheckParams {
   aiId: string;
@@ -47,9 +50,26 @@ export interface GateCheckParams {
   nowMs?: number;
 }
 
+export type GateBlockCategory =
+  | 'quota'
+  | 'toggle'
+  | 'dnd'
+  | 'work'
+  | 'sleep'
+  | 'meeting'
+  | 'quiet_hours'
+  | 'permission'
+  | 'offline'
+  | 'busy_reply'
+  | 'dedup'
+  | 'daily_cap'
+  | 'cooldown'
+  | 'no_prior_chat';
+
 export interface GateCheckResult {
   allowed: boolean;
   reason?: string;
+  blockCategory?: GateBlockCategory;
 }
 
 export interface ProactiveDispatchParams extends GateCheckParams {
@@ -164,40 +184,65 @@ class ProactiveGateService {
       const minutesLeft = this.getQuotaRemainingMinutes(nowMs);
       const reason = `【Gate 拦截】AI 模型配额暂时耗尽 (429/限流)，已进入熔断避让保护 (剩余约 ${minutesLeft} 分钟)`;
       this.lastGateRejectReason = reason;
-      return { allowed: false, reason };
+      return { allowed: false, reason, blockCategory: 'quota' };
     }
 
     // 0b. Persisted 503/Busy Backoff
     if (!params.isFollowUpStep && this.isInBackoff(nowMs)) {
       const reason = '【Gate 拦截】当前模型繁忙，处于有限退避冷却期内，暂不发起新请求';
       this.lastGateRejectReason = reason;
-      return { allowed: false, reason };
+      return { allowed: false, reason, blockCategory: 'quota' };
     }
 
     // Step 1: Master Switch
     if (!settings.enabled) {
       const reason = '【Gate 拦截】AI 主动消息总开关已关闭';
       this.lastGateRejectReason = reason;
-      return { allowed: false, reason };
+      return { allowed: false, reason, blockCategory: 'toggle' };
     }
 
     // Step 2: Global "今天别管我" (DND Today)
     if (permissionManager.isDoNotDisturbToday()) {
       const reason = '【Gate 拦截】全局【今天别管我】免打扰已开启';
       this.lastGateRejectReason = reason;
-      return { allowed: false, reason };
+      return { allowed: false, reason, blockCategory: 'dnd' };
     }
 
-    // Step 3: Temporary DND pausedUntil
-    if (settings.pausedUntil && settings.pausedUntil > nowMs) {
-      const resumeTimeStr = new Date(settings.pausedUntil).toLocaleTimeString([], {
+    // Step 3: Temporary DND pausedUntil (from ProactivePauseState or settings)
+    const activePause = getActiveProactivePauseState(nowMs);
+    if (activePause && activePause.pausedUntil > nowMs) {
+      const resumeTimeStr = new Date(activePause.pausedUntil).toLocaleTimeString([], {
         hour: '2-digit',
         minute: '2-digit',
       });
-      const reasonSuffix = settings.pauseReason ? ` (${settings.pauseReason})` : '';
-      const reason = `【Gate 拦截】主动消息处于临时免打扰状态 (暂停至 ${resumeTimeStr})${reasonSuffix}`;
+      const pauseReasonText = activePause.reason || '';
+      const category: GateBlockCategory =
+        activePause.category === 'sleep' || /(睡觉|睡着|睡眠|午睡|晚安|休息)/.test(pauseReasonText)
+          ? 'sleep'
+          : activePause.category === 'work' || /(上班|工作|加班|值班|打工)/.test(pauseReasonText)
+          ? 'work'
+          : activePause.category === 'meeting' || /(开会|上课|考试)/.test(pauseReasonText)
+          ? 'meeting'
+          : 'dnd';
+      const prefix =
+        category === 'sleep'
+          ? '用户处于睡眠/休息免打扰状态'
+          : category === 'work'
+          ? '用户处于上班工作免打扰状态'
+          : category === 'meeting'
+          ? '用户处于开会/上课免打扰状态'
+          : '主动消息处于临时免打扰状态';
+      const reasonSuffix = pauseReasonText ? `（${pauseReasonText}）` : '';
+      const reason = `【Gate 拦截】${prefix}，暂停至 ${resumeTimeStr}${reasonSuffix}`;
       this.lastGateRejectReason = reason;
-      return { allowed: false, reason };
+      return { allowed: false, reason, blockCategory: category };
+    }
+
+    // Step 3.5: Explicit recent user work/sleep state check (before any API call)
+    const recentWorkSleepState = this.detectActiveUserWorkOrSleepState(params.aiId, nowMs);
+    if (recentWorkSleepState) {
+      this.lastGateRejectReason = recentWorkSleepState.reason || '【Gate 拦截】用户处于工作/睡眠状态';
+      return recentWorkSleepState;
     }
 
     // Step 4: Fixed Quiet Hours
@@ -205,9 +250,9 @@ class ProactiveGateService {
     const inQuiet = this.isInQuietHours(currentTimeStr, settings.quietHours);
     if (inQuiet) {
       if (priority !== 'high' || !settings.allowHighPriorityBypassQuiet) {
-        const reason = `【Gate 拦截】处于安静免打扰时段 (${settings.quietHours.startStr} - ${settings.quietHours.endStr})`;
+        const reason = `【Gate 拦截】处于夜间/安静免打扰时段 (${settings.quietHours.startStr} - ${settings.quietHours.endStr})`;
         this.lastGateRejectReason = reason;
-        return { allowed: false, reason };
+        return { allowed: false, reason, blockCategory: 'quiet_hours' };
       }
     }
 
@@ -221,52 +266,52 @@ class ProactiveGateService {
     if (!isCharPermittedInSettings) {
       const reason = `【Gate 拦截】角色 [${params.aiId}] 在主动消息配置中未授权`;
       this.lastGateRejectReason = reason;
-      return { allowed: false, reason };
+      return { allowed: false, reason, blockCategory: 'permission' };
     }
 
     const aiAgentConfig = permissionManager.getAiConfig(params.aiId);
     const proactiveChatPerm = aiAgentConfig?.permissions['proactive_chat'];
     if (proactiveChatPerm === 'DENY') {
-      const reason = `【Gate 拦截】角色 [${params.aiId}] 的 [proactive_chat] 独立权限为 DENY`;
+      const reason = `【Gate 拦截】角色 [${params.aiId}] 的主动消息权限 (proactive_chat) 为禁止`;
       this.lastGateRejectReason = reason;
-      return { allowed: false, reason };
+      return { allowed: false, reason, blockCategory: 'permission' };
     }
 
     // Check Specific Trigger Type Toggles
     const triggerToggleResult = this.checkTriggerSpecificToggle(settings, params.triggerType, params.aiId);
     if (!triggerToggleResult.allowed) {
       this.lastGateRejectReason = triggerToggleResult.reason || '【Gate 拦截】触发类型开关已关闭';
-      return triggerToggleResult;
+      return { ...triggerToggleResult, blockCategory: triggerToggleResult.blockCategory || 'toggle' };
     }
 
     // Step 5.5: Per-AI Offline Mode Mutual Exclusion (0 API calls; other AIs unaffected)
     if (isAiInOfflineMode(params.aiId)) {
       const reason = `【Gate 拦截】角色 [${params.aiId}] 当前正处于线下模式共处中，已暂停微信主动消息`;
       this.lastGateRejectReason = reason;
-      return { allowed: false, reason };
+      return { allowed: false, reason, blockCategory: 'offline' };
     }
 
     // Step 6: AI not currently executing a reply task
     if (aiReplyTaskManager.isCharacterThinking(params.aiId)) {
-      const reason = `【Gate 拦截】角色 [${params.aiId}] 正在回复或生成对话中，禁止插入主动消息`;
+      const reason = `【Gate 拦截】角色 [${params.aiId}] 正在生成普通聊天回复中，禁止插入主动消息`;
       this.lastGateRejectReason = reason;
-      return { allowed: false, reason };
+      return { allowed: false, reason, blockCategory: 'busy_reply' };
     }
 
     const charRuntime = getCharacterProactiveRuntime(params.aiId, runtimeState);
 
     // Step 7: EventId deduplication
     if (!params.isFollowUpStep && params.eventId && charRuntime.handledEventIds.includes(params.eventId)) {
-      const reason = `【Gate 拦截】相同事件 ID [${params.eventId}] 已处理，禁止重复发送`;
+      const reason = `【Gate 拦截】相同事件 ID [${params.eventId}] 已处理，禁止重复触发`;
       this.lastGateRejectReason = reason;
-      return { allowed: false, reason };
+      return { allowed: false, reason, blockCategory: 'dedup' };
     }
 
     // Step 8: Daily proactive EPISODE cap (does NOT block scheduled follow-ups of an already started episode)
     if (!params.isFollowUpStep && charRuntime.dailyProactiveCount >= (settings.dailyCap || 3)) {
-      const reason = `【Gate 拦截】角色 [${params.aiId}] 今日主动消息轮次已达上限 (${settings.dailyCap}轮)`;
+      const reason = `【Gate 拦截】角色 [${params.aiId}] 今日主动消息轮次已达上限 (${settings.dailyCap || 3}轮)`;
       this.lastGateRejectReason = reason;
-      return { allowed: false, reason };
+      return { allowed: false, reason, blockCategory: 'daily_cap' };
     }
 
     // Step 9: Minimum cooldown for NEW episodes (does NOT block scheduled follow-up steps of active episode)
@@ -279,7 +324,7 @@ class ProactiveGateService {
       ) {
         const reason = `【Gate 拦截】触发过频，未满最短冷却时间 (${Math.ceil((settings.minCooldownMinutes || 120) - minutesSinceLastProactive)}分钟后恢复)`;
         this.lastGateRejectReason = reason;
-        return { allowed: false, reason };
+        return { allowed: false, reason, blockCategory: 'cooldown' };
       }
     }
 
@@ -287,7 +332,7 @@ class ProactiveGateService {
     if (params.triggerType === 'inactivity_timeout' && (!charRuntime.lastUserMsgAt || charRuntime.lastUserMsgAt === 0)) {
       const reason = '【Gate 拦截】该角色从未发生过真实对话，严禁凭空触发不活跃超时提醒';
       this.lastGateRejectReason = reason;
-      return { allowed: false, reason };
+      return { allowed: false, reason, blockCategory: 'no_prior_chat' };
     }
 
     if (charRuntime.lastUserMsgAt > 0) {
@@ -295,12 +340,107 @@ class ProactiveGateService {
       if (['greeting', 'inactivity_timeout'].includes(params.triggerType) && minutesSinceLastUserMsg < 15) {
         const reason = '【Gate 拦截】用户最近 15 分钟内刚进行过对话，抑制闲聊问候以防打扰';
         this.lastGateRejectReason = reason;
-        return { allowed: false, reason };
+        return { allowed: false, reason, blockCategory: 'cooldown' };
       }
     }
 
     this.lastGateRejectReason = '通过 12 步本地 Gate 检测';
     return { allowed: true };
+  }
+
+  /**
+   * Re-check mutable states (DND / pausedUntil / offline mode / normal reply in progress / quiet hours)
+   * AFTER the API generated a candidate reply, immediately before writing/sending to ChatDB.
+   * Prevents delivering an already-generated message if the user enabled DND mid-request.
+   */
+  public canSendAfterGeneration(
+    aiId: string,
+    priority: 'high' | 'medium' | 'low' = 'medium',
+    nowMs: number = Date.now()
+  ): GateCheckResult {
+    const settings = loadProactiveSettings();
+    if (!settings.enabled) {
+      return { allowed: false, reason: '主动消息总开关在请求期间被关闭', blockCategory: 'toggle' };
+    }
+    if (permissionManager.isDoNotDisturbToday()) {
+      return { allowed: false, reason: '用户在请求期间开启了【今天别管我】', blockCategory: 'dnd' };
+    }
+    const activePause = getActiveProactivePauseState(nowMs);
+    if (activePause && activePause.pausedUntil > nowMs) {
+      return {
+        allowed: false,
+        reason: `用户在请求期间进入了临时免打扰 (${activePause.reason})`,
+        blockCategory: 'dnd',
+      };
+    }
+    const now = new Date(nowMs);
+    const currentTimeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    if (
+      this.isInQuietHours(currentTimeStr, settings.quietHours) &&
+      (priority !== 'high' || !settings.allowHighPriorityBypassQuiet)
+    ) {
+      return { allowed: false, reason: '已进入夜间安静时段，停止发送', blockCategory: 'quiet_hours' };
+    }
+    if (isAiInOfflineMode(aiId)) {
+      return { allowed: false, reason: '角色在请求期间进入线下模式，停止发送', blockCategory: 'offline' };
+    }
+    if (aiReplyTaskManager.isCharacterThinking(aiId)) {
+      return { allowed: false, reason: '角色正在进行普通聊天回复，停止插入主动消息', blockCategory: 'busy_reply' };
+    }
+    const aiAgentConfig = permissionManager.getAiConfig(aiId);
+    if (aiAgentConfig?.permissions['proactive_chat'] === 'DENY') {
+      return { allowed: false, reason: '角色主动消息权限在请求期间被设为禁止', blockCategory: 'permission' };
+    }
+    return { allowed: true };
+  }
+
+  private detectActiveUserWorkOrSleepState(aiId: string, nowMs: number): GateCheckResult | null {
+    // 1. Check active proactive episode inferredUserState (within last 4 hours)
+    const activeEp = getActiveProactiveEpisode(aiId);
+    if (activeEp && activeEp.updatedAt && nowMs - activeEp.updatedAt <= 4 * 3600_000) {
+      const inferred = activeEp.inferredUserState || '';
+      if (/(睡觉中|已入睡|在睡觉|睡着了)/.test(inferred)) {
+        return {
+          allowed: false,
+          reason: `【Gate 拦截】检测到用户当前处于睡眠状态（${inferred}），已跳过主动打扰`,
+          blockCategory: 'sleep',
+        };
+      }
+      if (/(上班中|正在上班|开会中|正在开会)/.test(inferred)) {
+        return {
+          allowed: false,
+          reason: `【Gate 拦截】检测到用户当前处于上班/开会状态（${inferred}），已跳过主动打扰`,
+          blockCategory: 'work',
+        };
+      }
+    }
+
+    // 2. Check recent ongoing user life events explicitly stating work / meeting / sleeping right now
+    try {
+      const recentCutoff = nowMs - 4 * 3600_000;
+      const lifeEvents = getLifeEventsSync({ status: ['ongoing'] });
+      for (const evt of lifeEvents) {
+        if ((evt.updatedAt || evt.createdAt) < recentCutoff) continue;
+        const combined = `${evt.title || ''} ${evt.summary || ''} ${evt.latestProgress || ''}`;
+        if (/(正在睡觉|睡着了|已入睡|午睡中)/.test(combined)) {
+          return {
+            allowed: false,
+            reason: `【Gate 拦截】用户当前处于睡眠状态（${evt.title}），暂不发起主动消息`,
+            blockCategory: 'sleep',
+          };
+        }
+        if (/(正在上班|上班中|正在开会|开会中)/.test(combined)) {
+          return {
+            allowed: false,
+            reason: `【Gate 拦截】用户当前处于上班/开会状态（${evt.title}），暂不发起主动消息`,
+            blockCategory: 'work',
+          };
+        }
+      }
+    } catch {
+      // ignore lifeStateStore read failure
+    }
+    return null;
   }
 
   /**

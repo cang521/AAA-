@@ -67,6 +67,22 @@ export function persistApiLog(log: ApiLog): ApiLog {
   return log;
 }
 
+export function attachMessageIdsToApiLog(requestId: string | undefined, messageIds: string[]): void {
+  if (typeof window === 'undefined' || !requestId || !Array.isArray(messageIds) || messageIds.length === 0) return;
+  try {
+    const latest = loadPersistedApiLogs();
+    const idx = latest.findIndex((item) => item.requestId === requestId);
+    if (idx < 0) return;
+    const existing = latest[idx];
+    const merged = Array.from(new Set([...(existing.messageIds || []), ...messageIds.map(String).filter(Boolean)]));
+    latest[idx] = { ...existing, messageIds: merged };
+    localStorage.setItem(API_LOG_STORAGE_KEY, JSON.stringify(latest.slice(0, API_LOG_MAX_ENTRIES)));
+    window.dispatchEvent(new CustomEvent('api_logs_changed', { detail: { id: existing.id } }));
+  } catch {
+    // ignore correlation patch failure
+  }
+}
+
 export interface ApiLogPayload {
   appName: string;
   provider?: string;
@@ -108,6 +124,12 @@ export interface ApiLogPayload {
   hasMemoryOperations?: boolean;
   memoryOperationsCount?: number;
   hasLifeStatePatch?: boolean;
+  eventId?: string;
+  episodeId?: string;
+  messageIds?: string[];
+  aiId?: string;
+  aiName?: string;
+  triggerType?: string;
 }
 
 export function normalizeApiLogCategory(
@@ -216,6 +238,14 @@ export function recordApiLog(
         typeof payload.memoryOperationsCount === 'number' ? payload.memoryOperationsCount : undefined,
       hasLifeStatePatch:
         typeof payload.hasLifeStatePatch === 'boolean' ? payload.hasLifeStatePatch : undefined,
+      eventId: payload.eventId ? sanitizeSensitiveText(payload.eventId, 120) : undefined,
+      episodeId: payload.episodeId ? sanitizeSensitiveText(payload.episodeId, 120) : undefined,
+      messageIds: Array.isArray(payload.messageIds)
+        ? payload.messageIds.map((m) => String(m)).filter(Boolean)
+        : undefined,
+      aiId: payload.aiId ? sanitizeSensitiveText(payload.aiId, 80) : undefined,
+      aiName: payload.aiName ? sanitizeSensitiveText(payload.aiName, 80) : undefined,
+      triggerType: payload.triggerType ? sanitizeSensitiveText(payload.triggerType, 60) : undefined,
     };
 
     return persistApiLog(log);

@@ -96,6 +96,12 @@ export const ApiMonitorApp: React.FC<ApiMonitorAppProps> = ({
       (log.modelName || '').toLowerCase().includes(term) ||
       (log.provider || '').toLowerCase().includes(term) ||
       (log.requestId || '').toLowerCase().includes(term) ||
+      (log.eventId || '').toLowerCase().includes(term) ||
+      (log.episodeId || '').toLowerCase().includes(term) ||
+      (log.aiName || '').toLowerCase().includes(term) ||
+      (log.aiId || '').toLowerCase().includes(term) ||
+      (log.triggerType || '').toLowerCase().includes(term) ||
+      (Array.isArray(log.messageIds) ? log.messageIds.join(',') : '').toLowerCase().includes(term) ||
       (log.errorMessage || '').toLowerCase().includes(term);
 
     const cat = getNormalizedCat(log);
@@ -393,6 +399,31 @@ export const ApiMonitorApp: React.FC<ApiMonitorAppProps> = ({
                         <span className="flex items-center gap-1 font-mono text-zinc-500 truncate max-w-[55%]">
                           <Hash className="w-2.5 h-2.5 shrink-0" />
                           <span className="truncate">{log.requestId}</span>
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {(log.eventId || log.episodeId || (log.messageIds && log.messageIds.length > 0) || log.aiName) && (
+                    <div className="col-span-2 flex items-center gap-1.5 flex-wrap text-[9px] text-zinc-400">
+                      {log.aiName && (
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-950 border border-zinc-800 text-indigo-300">
+                          AI: {log.aiName}
+                        </span>
+                      )}
+                      {log.eventId && (
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-950 border border-zinc-800 font-mono text-zinc-400">
+                          evt: {log.eventId.slice(-12)}
+                        </span>
+                      )}
+                      {log.episodeId && (
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-950 border border-zinc-800 font-mono text-purple-300">
+                          ep: {log.episodeId.slice(-10)}
+                        </span>
+                      )}
+                      {log.messageIds && log.messageIds.length > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-950 border border-zinc-800 font-mono text-emerald-300">
+                          msg: {log.messageIds.length}条
                         </span>
                       )}
                     </div>

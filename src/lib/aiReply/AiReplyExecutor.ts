@@ -1,6 +1,8 @@
 import { AiCharacter, ChatMessage, UserProfile, AiPermissions, WorldBook, Memo } from '../../types';
 import { getRecentChatMessages, getMessagesByIds, saveChatMessage, recallCharacterMemories, replaceChatMessagesTurn } from '../chatDb';
-import { getRecentEpisodeForNormalReply, loadProactiveSettings } from '../proactive/proactiveStore';
+import { getRecentEpisodeForNormalReply, loadProactiveSettings, applyAiTemporaryPause, applyUserTemporaryPause, clearTemporaryPause } from '../proactive/proactiveStore';
+import { buildAiSelfProactiveContext } from '../proactive/proactiveActivityContext';
+import { isExplicitUserFreeIntent, parseUserBusyPauseIntent } from '../proactive/proactiveBusyParser';
 import { getAiArchiveConfig, recallArchivedHistory } from '../chatArchiveDb';
 import { searchAiMemoryChunks } from '../aiMemoryVaultDb';
 import { systemNativeService } from '../systemNativeService';
@@ -295,7 +297,9 @@ export async function executeAiReplyTask(
           .join('\n')
       : undefined;
 
-  // Send single unified request to chat API (reply + memoryOperations + lifeStatePatch)
+  const proactiveActivityContext = buildAiSelfProactiveContext(activeCharacter.id);
+
+  // Send single unified request to chat API (reply + memoryOperations + lifeStatePatch + temporary DND)
   if (onStatusChange) await onStatusChange('generating');
   const res = await apiFetch('/api/gemini/chat', {
     method: 'POST',
@@ -310,6 +314,7 @@ export async function executeAiReplyTask(
       earlierContextSummary: contextProtection.earlierSummaryText || undefined,
       contextMetrics: contextProtection.metrics,
       crossChannelTransitionContext,
+      proactiveActivityContext: proactiveActivityContext || undefined,
       recalledMemoriesSummary: combinedRecalledMemories || undefined,
       userProfile,
       systemTime: systemNativeService.getRealSystemTime().summaryString,
@@ -595,5 +600,85 @@ export async function executeAiReplyTask(
     });
   } catch (lifeErr) {
     console.warn('[AiReplyExecutor] Local lifeStatePatch persistence skipped:', lifeErr);
+  }
+
+  // Apply temporary DND returned inside the single main chat response or parsed deterministically (0 extra API calls)
+  if (!task.isReroll && effectiveUserMessage) {
+    try {
+      const pauseNowMs = Date.now();
+      const sourceMsgId = task.currentTurnMessageIds?.[0];
+      const modelPauseMinutes =
+        typeof data.pauseProactiveMinutes === 'number' && Number.isFinite(data.pauseProactiveMinutes)
+          ? Math.round(data.pauseProactiveMinutes)
+          : 0;
+      const modelPauseReason =
+        typeof data.pauseReason === 'string' && data.pauseReason.trim()
+          ? data.pauseReason.trim().slice(0, 80)
+          : undefined;
+      const modelClearPause = data.clearProactivePause === true;
+
+      const explicitFree = isExplicitUserFreeIntent(effectiveUserMessage);
+      const parsedBusy = parseUserBusyPauseIntent(effectiveUserMessage, pauseNowMs);
+
+      if (explicitFree || (modelClearPause && !parsedBusy.matched && modelPauseMinutes <= 0)) {
+        clearTemporaryPause();
+      } else {
+        if (parsedBusy.matched && parsedBusy.pauseUntilMs) {
+          applyUserTemporaryPause(
+            parsedBusy.pauseUntilMs,
+            parsedBusy.reason || modelPauseReason || '用户表示暂时没空',
+            pauseNowMs,
+            {
+              sourceMessageId: sourceMsgId,
+              sourceAiId: activeCharacter.id,
+              category: parsedBusy.category || 'busy',
+            }
+          );
+        }
+
+        if (modelPauseMinutes > 0) {
+          const modelTargetUntil = pauseNowMs + modelPauseMinutes * 60000;
+          if (parsedBusy.matched && parsedBusy.isExplicitUserDuration) {
+            // Never shorten explicit user-stated duration; only allow extending if model parsed even longer
+            if (parsedBusy.pauseUntilMs && modelTargetUntil > parsedBusy.pauseUntilMs) {
+              applyUserTemporaryPause(
+                modelTargetUntil,
+                modelPauseReason || parsedBusy.reason || '用户明确约定免打扰时长',
+                pauseNowMs,
+                {
+                  sourceMessageId: sourceMsgId,
+                  sourceAiId: activeCharacter.id,
+                  category: parsedBusy.category || 'explicit_time',
+                }
+              );
+            }
+          } else if (modelPauseMinutes > 1440) {
+            applyUserTemporaryPause(
+              modelTargetUntil,
+              modelPauseReason || '用户明确约定免打扰时长',
+              pauseNowMs,
+              {
+                sourceMessageId: sourceMsgId,
+                sourceAiId: activeCharacter.id,
+                category: parsedBusy.category || 'explicit_time',
+              }
+            );
+          } else {
+            applyAiTemporaryPause(
+              modelPauseMinutes,
+              modelPauseReason || '对话中识别到用户需要免打扰',
+              pauseNowMs,
+              {
+                sourceMessageId: sourceMsgId,
+                sourceAiId: activeCharacter.id,
+                category: parsedBusy.category || 'ai_inferred',
+              }
+            );
+          }
+        }
+      }
+    } catch (dndErr) {
+      console.warn('[AiReplyExecutor] Local temporary DND persistence skipped:', dndErr);
+    }
   }
 }

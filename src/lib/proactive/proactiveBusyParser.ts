@@ -69,7 +69,13 @@ function parseChineseOrArabicNumber(raw: string): number | null {
 const BUSY_CONTEXT_PATTERN =
   /(上班|工作|打工|加班|搬砖|值班|下班|开会|会议|上课|考试|学习|自习|写作业|复习|睡觉|去睡|先睡|睡了|晚安|补觉|午睡|小睡|在忙|有点忙|很忙|忙着|忙完|没空|没时间|抽不开身|先不聊|一会儿再聊|等会再说|稍后再|再联系|别打扰|别找我|先忙|开车|看电影|健身)/i;
 
-const NEGATION_PATTERN = /(不忙了|下班了|睡醒了|醒了|有空了|忙完了|开完会了|没事了|可以聊了)/;
+const NEGATION_PATTERN = /(不忙了|下班了|睡醒了|醒了|有空了|忙完了|开完会了|没事了|可以聊了|解除免打扰|取消免打扰|关闭免打扰|不用免打扰)/;
+
+export function isExplicitUserFreeIntent(text: string): boolean {
+  const cleaned = (text || '').trim();
+  if (!cleaned) return false;
+  return NEGATION_PATTERN.test(cleaned) && !/(还要|再忙|去上班|再去睡|别打扰)/.test(cleaned);
+}
 
 function detectCategoryAndReason(text: string): {
   category: UserBusyPauseIntent['category'];
@@ -105,7 +111,7 @@ export function parseUserBusyPauseIntent(
   }
 
   // If user explicitly says they are free now, do not trigger a busy pause
-  if (NEGATION_PATTERN.test(cleaned) && !/(还要|再忙|去上班|再去睡|别打扰)/.test(cleaned)) {
+  if (isExplicitUserFreeIntent(cleaned)) {
     return { matched: false, isExplicitUserDuration: false };
   }
 

@@ -8,6 +8,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Set;
 
 /**
@@ -25,6 +26,7 @@ public final class ProactiveBackgroundStore {
     private static final String KEY_STATE_SNAPSHOT = "state_snapshot_json";
     private static final String KEY_PENDING_INBOX = "pending_inbox_json";
     private static final String KEY_PENDING_API_LOGS = "pending_api_logs_json";
+    private static final String KEY_PENDING_ACTIVITY_LOGS = "pending_activity_logs_json";
     private static final String KEY_EXECUTED_MSG_IDS = "executed_message_ids_json";
     private static final String KEY_EXECUTED_STEP_IDS = "executed_step_ids_json";
     private static final String KEY_HANDLED_EVENT_IDS = "handled_event_ids_json";
@@ -36,6 +38,7 @@ public final class ProactiveBackgroundStore {
     private static final String KEY_EXECUTION_LOCK_AT = "execution_lock_at";
     private static final String KEY_NATIVE_PAUSED_UNTIL = "native_paused_until";
     private static final String KEY_NATIVE_PAUSE_REASON = "native_pause_reason";
+    private static final String KEY_NATIVE_PAUSE_STATE = "native_pause_state_json";
     private static final String KEY_NATIVE_EPISODES = "native_episodes_json";
     private static final String KEY_NATIVE_RUNTIME = "native_runtime_json";
 
@@ -90,9 +93,16 @@ public final class ProactiveBackgroundStore {
                 // Merge pausedUntil: if user explicitly cleared pause from UI (clearedPause=true), honor clear;
                 // otherwise keep max(incoming, nativePausedUntil)
                 boolean explicitlyCleared = incoming.optBoolean("pauseExplicitlyCleared", false);
-                long incomingPausedUntil = incoming.optLong("pausedUntil", 0L);
+                JSONObject incomingPauseState = incoming.optJSONObject("pauseState");
+                long incomingPausedUntil = Math.max(
+                    incoming.optLong("pausedUntil", 0L),
+                    incomingPauseState != null ? incomingPauseState.optLong("pausedUntil", 0L) : 0L
+                );
                 long nativePausedUntil = sp.getLong(KEY_NATIVE_PAUSED_UNTIL, 0L);
-                String incomingReason = incoming.optString("pauseReason", "");
+                String incomingReason = incoming.optString(
+                    "pauseReason",
+                    incomingPauseState != null ? incomingPauseState.optString("reason", "") : ""
+                );
 
                 long effectivePausedUntil;
                 String effectiveReason;
@@ -118,6 +128,20 @@ public final class ProactiveBackgroundStore {
                 editor.putString(KEY_STATE_SNAPSHOT, incoming.toString());
                 editor.putLong(KEY_NATIVE_PAUSED_UNTIL, effectivePausedUntil);
                 editor.putString(KEY_NATIVE_PAUSE_REASON, effectiveReason != null ? effectiveReason : "");
+                if (explicitlyCleared && effectivePausedUntil <= System.currentTimeMillis()) {
+                    editor.remove(KEY_NATIVE_PAUSE_STATE);
+                } else if (effectivePausedUntil > 0L && effectivePausedUntil >= incomingPausedUntil && nativePausedUntil <= incomingPausedUntil) {
+                    if (incomingPauseState != null) {
+                        editor.putString(KEY_NATIVE_PAUSE_STATE, incomingPauseState.toString());
+                    } else {
+                        JSONObject ps = new JSONObject();
+                        ps.put("pausedUntil", effectivePausedUntil);
+                        ps.put("reason", effectiveReason != null ? effectiveReason : "");
+                        ps.put("createdAt", System.currentTimeMillis());
+                        ps.put("updatedAt", System.currentTimeMillis());
+                        editor.putString(KEY_NATIVE_PAUSE_STATE, ps.toString());
+                    }
+                }
                 editor.putLong(KEY_QUOTA_EXHAUSTED_UNTIL, effectiveQuota);
 
                 if (incoming.has("episodes") && incoming.optJSONArray("episodes") != null) {
@@ -147,6 +171,10 @@ public final class ProactiveBackgroundStore {
                     obj.put("pausedUntil", nativePaused);
                     obj.put("pauseReason", prefs(context).getString(KEY_NATIVE_PAUSE_REASON, ""));
                 }
+                String pauseStateRaw = prefs(context).getString(KEY_NATIVE_PAUSE_STATE, null);
+                if (pauseStateRaw != null && !pauseStateRaw.trim().isEmpty()) {
+                    obj.put("pauseState", new JSONObject(pauseStateRaw));
+                }
                 String nativeEpisodes = prefs(context).getString(KEY_NATIVE_EPISODES, null);
                 if (nativeEpisodes != null) {
                     obj.put("episodes", new JSONArray(nativeEpisodes));
@@ -164,15 +192,40 @@ public final class ProactiveBackgroundStore {
     }
 
     public static void updateNativePausedUntil(Context context, long candidateUntilMs, String reason) {
-        if (candidateUntilMs <= System.currentTimeMillis()) return;
+        updateNativePausedUntil(context, candidateUntilMs, reason, null, "ai_inferred");
+    }
+
+    public static void updateNativePausedUntil(
+        Context context,
+        long candidateUntilMs,
+        String reason,
+        String sourceAiId,
+        String category
+    ) {
+        long now = System.currentTimeMillis();
+        if (candidateUntilMs <= now) return;
         synchronized (LOCK) {
             SharedPreferences sp = prefs(context);
             long existing = sp.getLong(KEY_NATIVE_PAUSED_UNTIL, 0L);
             if (candidateUntilMs > existing) {
-                sp.edit()
+                String finalReason = reason != null ? reason : "AI开启临时免打扰";
+                SharedPreferences.Editor ed = sp.edit()
                     .putLong(KEY_NATIVE_PAUSED_UNTIL, candidateUntilMs)
-                    .putString(KEY_NATIVE_PAUSE_REASON, reason != null ? reason : "AI开启临时免打扰")
-                    .commit();
+                    .putString(KEY_NATIVE_PAUSE_REASON, finalReason);
+                try {
+                    JSONObject ps = new JSONObject();
+                    ps.put("pausedUntil", candidateUntilMs);
+                    ps.put("reason", finalReason);
+                    if (sourceAiId != null && !sourceAiId.isEmpty()) {
+                        ps.put("sourceAiId", sourceAiId);
+                    }
+                    ps.put("category", category != null ? category : "ai_inferred");
+                    ps.put("createdAt", now);
+                    ps.put("updatedAt", now);
+                    ed.putString(KEY_NATIVE_PAUSE_STATE, ps.toString());
+                } catch (Exception ignored) {
+                }
+                ed.commit();
             }
         }
     }
@@ -362,6 +415,108 @@ public final class ProactiveBackgroundStore {
         }
     }
 
+    public static boolean attachMessageIdsToApiLog(Context context, String requestId, JSONArray messageIds) {
+        if (context == null || requestId == null || requestId.isEmpty() || messageIds == null || messageIds.length() == 0) {
+            return false;
+        }
+        synchronized (LOCK) {
+            try {
+                SharedPreferences sp = prefs(context);
+                JSONArray queue = new JSONArray(sp.getString(KEY_PENDING_API_LOGS, "[]"));
+                boolean updated = false;
+                for (int i = 0; i < queue.length(); i++) {
+                    JSONObject existing = queue.optJSONObject(i);
+                    if (existing != null && requestId.equals(existing.optString("requestId", ""))) {
+                        existing.put("messageIds", messageIds);
+                        queue.put(i, existing);
+                        updated = true;
+                        break;
+                    }
+                }
+                if (updated) {
+                    return sp.edit().putString(KEY_PENDING_API_LOGS, queue.toString()).commit();
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "attachMessageIdsToApiLog failed: " + e.getClass().getSimpleName());
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Upsert a privacy-safe AI activity log record keyed by eventId (or id).
+     * Guarantees 1 proactive attempt (eventId) = 1 AiActivityLog record across its lifecycle.
+     */
+    public static boolean upsertPendingActivityLog(Context context, JSONObject logObj) {
+        if (context == null || logObj == null) return false;
+        String eventId = logObj.optString("eventId", "").trim();
+        String logId = logObj.optString("id", "").trim();
+        if (eventId.isEmpty() && logId.isEmpty()) return false;
+
+        synchronized (LOCK) {
+            try {
+                SharedPreferences sp = prefs(context);
+                JSONArray queue = new JSONArray(sp.getString(KEY_PENDING_ACTIVITY_LOGS, "[]"));
+                int existingIdx = -1;
+                JSONObject existing = null;
+
+                for (int i = 0; i < queue.length(); i++) {
+                    JSONObject item = queue.optJSONObject(i);
+                    if (item == null) continue;
+                    if (!eventId.isEmpty() && eventId.equals(item.optString("eventId", ""))) {
+                        existingIdx = i;
+                        existing = item;
+                        break;
+                    }
+                    if (!logId.isEmpty() && logId.equals(item.optString("id", ""))) {
+                        existingIdx = i;
+                        existing = item;
+                        break;
+                    }
+                }
+
+                if (existing != null && existingIdx >= 0) {
+                    JSONObject merged = new JSONObject(existing.toString());
+                    Iterator<String> keys = logObj.keys();
+                    while (keys.hasNext()) {
+                        String k = keys.next();
+                        if ("id".equals(k) || "createdAt".equals(k) || "timestamp".equals(k)) continue;
+                        Object val = logObj.opt(k);
+                        if (val != null && val != JSONObject.NULL) {
+                            merged.put(k, val);
+                        }
+                    }
+                    boolean apiMade = existing.optBoolean("apiCallMade", false) || logObj.optBoolean("apiCallMade", false);
+                    merged.put("apiCallMade", apiMade);
+                    if (!apiMade) {
+                        merged.put("tokenUsed", 0);
+                    } else if (logObj.has("tokenUsed") && logObj.optInt("tokenUsed", 0) > 0) {
+                        merged.put("tokenUsed", logObj.optInt("tokenUsed", 0));
+                    }
+                    if ("SENT".equals(logObj.optString("status", ""))) {
+                        merged.remove("failureReason");
+                        merged.remove("blockReason");
+                    }
+                    queue.put(existingIdx, merged);
+                } else {
+                    queue.put(logObj);
+                }
+
+                JSONArray trimmed = queue;
+                if (queue.length() > 300) {
+                    trimmed = new JSONArray();
+                    for (int i = queue.length() - 300; i < queue.length(); i++) {
+                        trimmed.put(queue.optJSONObject(i));
+                    }
+                }
+                return sp.edit().putString(KEY_PENDING_ACTIVITY_LOGS, trimmed.toString()).commit();
+            } catch (Exception e) {
+                Log.w(TAG, "upsertPendingActivityLog failed: " + e.getClass().getSimpleName());
+                return false;
+            }
+        }
+    }
+
     /**
      * Drain all pending inbox messages and return full delta payload for WebView merge.
      */
@@ -373,8 +528,13 @@ public final class ProactiveBackgroundStore {
                 JSONArray queue = new JSONArray(sp.getString(KEY_PENDING_INBOX, "[]"));
                 result.put("messages", queue);
                 result.put("apiLogs", new JSONArray(sp.getString(KEY_PENDING_API_LOGS, "[]")));
+                result.put("activityLogs", new JSONArray(sp.getString(KEY_PENDING_ACTIVITY_LOGS, "[]")));
                 result.put("pausedUntil", sp.getLong(KEY_NATIVE_PAUSED_UNTIL, 0L));
                 result.put("pauseReason", sp.getString(KEY_NATIVE_PAUSE_REASON, ""));
+                String pauseStateRaw = sp.getString(KEY_NATIVE_PAUSE_STATE, null);
+                if (pauseStateRaw != null && !pauseStateRaw.trim().isEmpty()) {
+                    result.put("pauseState", new JSONObject(pauseStateRaw));
+                }
                 result.put("episodes", new JSONArray(sp.getString(KEY_NATIVE_EPISODES, "[]")));
                 result.put("runtimeState", new JSONObject(sp.getString(KEY_NATIVE_RUNTIME, "{}")));
                 result.put("quotaExhaustedUntil", sp.getLong(KEY_QUOTA_EXHAUSTED_UNTIL, 0L));
@@ -388,6 +548,7 @@ public final class ProactiveBackgroundStore {
                 sp.edit()
                     .putString(KEY_PENDING_INBOX, "[]")
                     .putString(KEY_PENDING_API_LOGS, "[]")
+                    .putString(KEY_PENDING_ACTIVITY_LOGS, "[]")
                     .commit();
             } catch (Exception e) {
                 Log.w(TAG, "drainPendingInbox error: " + e.getClass().getSimpleName());

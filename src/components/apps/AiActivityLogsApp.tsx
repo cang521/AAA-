@@ -5,36 +5,80 @@ import {
   FileText,
   Shield,
   ShieldCheck,
-  ShieldAlert,
   AlertTriangle,
   CheckCircle2,
   XCircle,
   Clock,
   Trash2,
-  Filter,
   Search,
   ChevronRight,
-  Info,
   X,
-  Smartphone,
   Sparkles,
-  Sliders,
-  History,
-  Lock,
+  PauseCircle,
+  Ban,
+  Cpu,
+  Hash,
 } from 'lucide-react';
 import {
   AiActivityLog,
   ActivityEventType,
-  ActivityPermissionResult,
-  ActivityExecutionResult,
 } from '../../lib/agent/types';
-import { activityLogger } from '../../lib/agent/ActivityLogger';
+import { activityLogger, ACTIVITY_LOGS_STORAGE_KEY } from '../../lib/agent/ActivityLogger';
 import { loadCharacters } from '../../lib/storage';
 import { AiCharacter } from '../../types';
 
 interface AiActivityLogsAppProps {
   onBackToLauncher: () => void;
   onOpenPermissions?: () => void;
+}
+
+type StatusFilterKey = 'all' | 'success' | 'blocked' | 'failed' | 'deferred';
+
+const TRIGGER_TYPE_LABELS: Record<string, string> = {
+  inactivity: '长时间未联系',
+  weather: '天气关怀',
+  menstrual: '经期关怀',
+  morning_greeting: '时段问候',
+  noon_greeting: '时段问候',
+  night_greeting: '时段问候',
+  important_event: '重要日程',
+  followup_topic: '待跟进事项',
+  low_battery: '设备低电量',
+  late_night: '用眼休息关怀',
+  life_state_followup: '生活状态跟进',
+  followup_step: '二次轻量追问',
+  proactive: '主动消息',
+};
+
+const TRIGGER_SOURCE_LABELS: Record<string, string> = {
+  ANDROID_BACKGROUND: 'Android 后台巡检',
+  WEB_FOREGROUND: '前台巡检',
+  SCHEDULED_FOLLOWUP: '定时追问',
+};
+
+function isLogSuccess(log: AiActivityLog): boolean {
+  if (log.status) return log.status === 'SENT';
+  return (
+    (log.permissionResult === 'ALLOW' || log.permissionResult === 'PASSED') &&
+    log.executionResult === 'SUCCESS'
+  );
+}
+
+function isLogBlocked(log: AiActivityLog): boolean {
+  if (log.status) return log.status === 'BLOCKED' || log.status === 'GENERATED_BUT_BLOCKED';
+  return log.permissionResult === 'DENY' || log.permissionResult === 'BLOCKED';
+}
+
+function isLogFailed(log: AiActivityLog): boolean {
+  if (log.status) return log.status === 'API_FAILED' || log.status === 'SEND_FAILED';
+  return (
+    (log.permissionResult === 'ALLOW' || log.permissionResult === 'PASSED') &&
+    log.executionResult === 'FAILED'
+  );
+}
+
+function isLogDeferred(log: AiActivityLog): boolean {
+  return log.status === 'DEFERRED' || log.status === 'PENDING';
 }
 
 export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
@@ -48,54 +92,77 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
 
   // Filters
   const [dateFilter, setDateFilter] = useState<'today' | '3days' | 'all'>('today');
+  const [statusFilter, setStatusFilter] = useState<StatusFilterKey>('all');
   const [aiFilter, setAiFilter] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
   useEffect(() => {
     setCharacters(loadCharacters());
+    activityLogger.reloadFromStorage();
     setLogs(activityLogger.getAllLogs());
 
     const unsub = activityLogger.subscribe(() => {
       setLogs(activityLogger.getAllLogs());
     });
 
-    return unsub;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === ACTIVITY_LOGS_STORAGE_KEY) {
+        activityLogger.reloadFromStorage();
+      }
+    };
+    window.addEventListener('storage', onStorage);
+
+    return () => {
+      unsub();
+      window.removeEventListener('storage', onStorage);
+    };
   }, []);
 
   // Filter logs based on selection
   const filteredLogs = logs.filter((log) => {
-    // Date filter
-    const now = Date.now();
-    const logDate = new Date(log.timestamp);
+    const ts = log.updatedAt || log.timestamp;
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
     if (dateFilter === 'today') {
-      if (log.timestamp < today.getTime()) return false;
+      if (ts < today.getTime()) return false;
     } else if (dateFilter === '3days') {
       const threeDaysAgo = today.getTime() - 2 * 24 * 60 * 60 * 1000;
-      if (log.timestamp < threeDaysAgo) return false;
+      if (ts < threeDaysAgo) return false;
     }
 
-    // AI filter
+    if (statusFilter === 'success' && !isLogSuccess(log)) return false;
+    if (statusFilter === 'blocked' && !isLogBlocked(log)) return false;
+    if (statusFilter === 'failed' && !isLogFailed(log)) return false;
+    if (statusFilter === 'deferred' && !isLogDeferred(log)) return false;
+
     if (aiFilter !== 'all' && log.aiId !== aiFilter) {
       return false;
     }
 
-    // Type filter
     if (typeFilter !== 'all' && log.eventType !== typeFilter) {
       return false;
     }
 
-    // Search query
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
-      const matchAction = log.requestedAction.toLowerCase().includes(q);
-      const matchTrigger = log.trigger.toLowerCase().includes(q);
+      const matchAction = (log.requestedAction || '').toLowerCase().includes(q);
+      const matchTrigger = (log.triggerReason || log.trigger || '').toLowerCase().includes(q);
       const matchAi = (log.aiName || '').toLowerCase().includes(q);
-      const matchReason = (log.failureReason || '').toLowerCase().includes(q);
-      if (!matchAction && !matchTrigger && !matchAi && !matchReason) {
+      const matchReason = (log.blockReason || log.failureReason || '').toLowerCase().includes(q);
+      const matchIds = [
+        log.eventId,
+        log.requestId,
+        log.episodeId,
+        ...(log.messageIds || []),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+        .includes(q);
+
+      if (!matchAction && !matchTrigger && !matchAi && !matchReason && !matchIds) {
         return false;
       }
     }
@@ -103,57 +170,78 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
     return true;
   });
 
-  // Today Statistics
+  // Today Statistics (100% real data, zero fake seeds)
   const todayLogs = activityLogger.getTodayLogs();
-  const allowedCount = todayLogs.filter(
-    (l) => l.permissionResult === 'ALLOW' || l.permissionResult === 'PASSED'
-  ).length;
-  const blockedCount = todayLogs.filter(
-    (l) => l.permissionResult === 'DENY' || l.permissionResult === 'BLOCKED'
-  ).length;
-  const askPendingCount = todayLogs.filter((l) => l.permissionResult === 'ASK_PENDING').length;
+  const successCount = todayLogs.filter(isLogSuccess).length;
+  const blockedCount = todayLogs.filter(isLogBlocked).length;
+  const failedOrDeferredCount = todayLogs.filter((l) => isLogFailed(l) || isLogDeferred(l)).length;
 
-  const renderResultBadge = (
-    permRes: ActivityPermissionResult,
-    execRes: ActivityExecutionResult
-  ) => {
-    if (permRes === 'ALLOW' || permRes === 'PASSED') {
-      if (execRes === 'SUCCESS') {
-        return (
-          <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 text-[10px] font-medium flex items-center gap-1 shrink-0">
-            <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-            <span>执行允许</span>
-          </span>
-        );
-      }
+  const renderStatusBadge = (log: AiActivityLog) => {
+    if (log.status === 'SENT' || (!log.status && isLogSuccess(log))) {
       return (
-        <span className="px-2 py-0.5 rounded-full bg-orange-500/15 text-orange-400 border border-orange-500/30 text-[10px] font-medium flex items-center gap-1 shrink-0">
-          <AlertTriangle className="w-3 h-3 text-orange-400" />
-          <span>允许但执行失败</span>
+        <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 text-[10px] font-medium flex items-center gap-1 shrink-0">
+          <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+          <span>已发送</span>
         </span>
       );
     }
 
-    if (permRes === 'DENY' || permRes === 'BLOCKED') {
+    if (log.status === 'GENERATED_BUT_BLOCKED') {
       return (
-        <span className="px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-400 border border-rose-500/30 text-[10px] font-medium flex items-center gap-1 shrink-0">
+        <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-medium flex items-center gap-1 shrink-0">
+          <Ban className="w-3 h-3 text-amber-400" />
+          <span>已生成但被拦截</span>
+        </span>
+      );
+    }
+
+    if (log.status === 'BLOCKED' || isLogBlocked(log)) {
+      return (
+        <span className="px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-400 border border-rose-500/30 text-[10px] font-medium flex items-center gap-1 shrink-0">
           <XCircle className="w-3 h-3 text-rose-400" />
-          <span>权限拦截</span>
+          <span>未发送·被拦截</span>
         </span>
       );
     }
 
-    if (permRes === 'ASK_PENDING') {
+    if (log.status === 'API_FAILED') {
       return (
-        <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-medium flex items-center gap-1 shrink-0">
-          <Clock className="w-3 h-3 text-amber-400" />
-          <span>等待询问用户</span>
+        <span className="px-2 py-0.5 rounded-md bg-orange-500/15 text-orange-300 border border-orange-500/30 text-[10px] font-medium flex items-center gap-1 shrink-0">
+          <AlertTriangle className="w-3 h-3 text-orange-400" />
+          <span>API失败</span>
+        </span>
+      );
+    }
+
+    if (log.status === 'SEND_FAILED' || isLogFailed(log)) {
+      return (
+        <span className="px-2 py-0.5 rounded-md bg-orange-500/15 text-orange-300 border border-orange-500/30 text-[10px] font-medium flex items-center gap-1 shrink-0">
+          <AlertTriangle className="w-3 h-3 text-orange-400" />
+          <span>发送失败</span>
+        </span>
+      );
+    }
+
+    if (log.status === 'DEFERRED') {
+      return (
+        <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-medium flex items-center gap-1 shrink-0">
+          <PauseCircle className="w-3 h-3 text-amber-400" />
+          <span>暂缓发送</span>
+        </span>
+      );
+    }
+
+    if (log.status === 'PENDING') {
+      return (
+        <span className="px-2 py-0.5 rounded-md bg-zinc-700/40 text-zinc-300 border border-zinc-600/40 text-[10px] font-medium flex items-center gap-1 shrink-0">
+          <Clock className="w-3 h-3 text-zinc-400" />
+          <span>处理中</span>
         </span>
       );
     }
 
     return (
-      <span className="px-2 py-0.5 rounded-full bg-zinc-700/30 text-zinc-400 text-[10px] font-medium">
+      <span className="px-2 py-0.5 rounded-md bg-zinc-700/30 text-zinc-400 text-[10px] font-medium">
         已记录
       </span>
     );
@@ -161,19 +249,31 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
 
   const renderEventTypeTag = (type: ActivityEventType) => {
     switch (type) {
+      case 'PROACTIVE_MESSAGE':
+        return <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 text-[9px] border border-sky-500/30">主动消息</span>;
       case 'PERMISSION_CHECK':
-        return <span className="px-1.5 py-0.2 rounded bg-indigo-500/15 text-indigo-300 text-[9px] border border-indigo-500/30">权限检查</span>;
+        return <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 text-[9px] border border-indigo-500/30">权限检查</span>;
       case 'PERMISSION_CHANGED':
-        return <span className="px-1.5 py-0.2 rounded bg-purple-500/15 text-purple-300 text-[9px] border border-purple-500/30">权限变更</span>;
+        return <span className="px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-300 text-[9px] border border-purple-500/30">权限变更</span>;
       case 'ACTION_REQUEST':
-        return <span className="px-1.5 py-0.2 rounded bg-blue-500/15 text-blue-300 text-[9px] border border-blue-500/30">动作请求</span>;
+        return <span className="px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300 text-[9px] border border-blue-500/30">动作请求</span>;
       case 'CAPABILITY_CHECK':
-        return <span className="px-1.5 py-0.2 rounded bg-teal-500/15 text-teal-300 text-[9px] border border-teal-500/30">能力检测</span>;
+        return <span className="px-1.5 py-0.5 rounded bg-teal-500/15 text-teal-300 text-[9px] border border-teal-500/30">能力检测</span>;
       case 'DIAGNOSTIC':
-        return <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300 text-[9px] border border-amber-500/30">环境诊断</span>;
+        return <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[9px] border border-amber-500/30">环境诊断</span>;
       default:
-        return <span className="px-1.5 py-0.2 rounded bg-zinc-800 text-zinc-400 text-[9px]">事件记录</span>;
+        return <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 text-[9px]">事件记录</span>;
     }
+  };
+
+  const getTriggerTypeLabel = (triggerType?: string) => {
+    if (!triggerType) return '';
+    return TRIGGER_TYPE_LABELS[triggerType] || triggerType;
+  };
+
+  const getTriggerSourceLabel = (triggerSource?: string) => {
+    if (!triggerSource) return '';
+    return TRIGGER_SOURCE_LABELS[triggerSource] || triggerSource;
   };
 
   const handleClearByUser = () => {
@@ -199,7 +299,7 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
           </div>
           <div className="text-left">
             <h2 className="text-sm font-semibold text-zinc-100 leading-tight">AI 活动记录</h2>
-            <p className="text-[10px] text-zinc-400 leading-tight">系统审计中心 · AI不可篡改</p>
+            <p className="text-[10px] text-zinc-400 leading-tight">系统审计中心 · 主动触达全链路</p>
           </div>
         </div>
 
@@ -223,17 +323,15 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
         </div>
       </div>
 
-      {/* Audit Banner & Concept distinction */}
+      {/* Audit Banner & Today Statistics */}
       <div className="p-3 bg-zinc-900/60 border-b border-zinc-800/60 shrink-0 space-y-2.5">
         <div className="p-2.5 rounded-2xl bg-zinc-900 border border-zinc-800 text-[11px] text-zinc-300 leading-relaxed space-y-1">
           <div className="flex items-center gap-1.5 font-semibold text-indigo-300">
             <ShieldCheck className="w-3.5 h-3.5" />
-            <span>AI权限 vs AI活动记录 核心分工：</span>
+            <span>真实主动行为审计（无虚构示例数据）</span>
           </div>
           <p className="text-[10px] text-zinc-400">
-            • <strong className="text-zinc-200">AI权限</strong> 回答：“AI 可以做什么？”<br />
-            • <strong className="text-zinc-200">AI活动记录</strong> 回答：“AI 实际做过什么？”<br />
-            所有记录由系统内核直写，AI 自身绝对无权修改、删除或隐瞒其任何行为。
+            仅记录 AI 主动发起、定时追问、前台/后台巡检拦截及权限变更；普通聊天不混入，被前置拦截的尝试均标注「未调用API｜Token消耗0」。
           </p>
         </div>
 
@@ -241,39 +339,62 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
         <div className="grid grid-cols-4 gap-1.5 text-center">
           <div className="p-2 rounded-xl bg-zinc-900 border border-zinc-800">
             <div className="text-xs font-mono font-bold text-zinc-100">{todayLogs.length}</div>
-            <div className="text-[9px] text-zinc-400 mt-0.5">今日总活动</div>
+            <div className="text-[9px] text-zinc-400 mt-0.5">今日记录</div>
           </div>
           <div className="p-2 rounded-xl bg-zinc-900 border border-emerald-500/20">
-            <div className="text-xs font-mono font-bold text-emerald-400">{allowedCount}</div>
-            <div className="text-[9px] text-emerald-300 mt-0.5">允许执行</div>
+            <div className="text-xs font-mono font-bold text-emerald-400">{successCount}</div>
+            <div className="text-[9px] text-emerald-300 mt-0.5">已发送</div>
           </div>
           <div className="p-2 rounded-xl bg-zinc-900 border border-rose-500/20">
             <div className="text-xs font-mono font-bold text-rose-400">{blockedCount}</div>
-            <div className="text-[9px] text-rose-300 mt-0.5">权限拦截</div>
+            <div className="text-[9px] text-rose-300 mt-0.5">被拦截</div>
           </div>
           <div className="p-2 rounded-xl bg-zinc-900 border border-amber-500/20">
-            <div className="text-xs font-mono font-bold text-amber-300">{askPendingCount}</div>
-            <div className="text-[9px] text-amber-300 mt-0.5">待用户确认</div>
+            <div className="text-xs font-mono font-bold text-amber-300">{failedOrDeferredCount}</div>
+            <div className="text-[9px] text-amber-300 mt-0.5">失败/暂缓</div>
           </div>
         </div>
 
         {/* Filter Controls */}
         <div className="space-y-2">
-          {/* Search bar */}
           <div className="relative">
             <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
             <StableTextInput
               type="text"
-              placeholder="搜索动作名称、触发原因或AI角色..."
+              placeholder="搜索角色、原因、eventId / requestId / messageId..."
               value={searchQuery}
               onValueChange={setSearchQuery}
               className="w-full h-8 pl-8 pr-3 rounded-xl bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-indigo-500"
             />
           </div>
 
-          {/* Quick Filter Pills */}
+          {/* Status Filter Row */}
+          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar text-[10px]">
+            {(
+              [
+                { key: 'all', label: '全部状态' },
+                { key: 'success', label: '成功' },
+                { key: 'blocked', label: '被拦截' },
+                { key: 'failed', label: '失败' },
+                { key: 'deferred', label: '暂缓' },
+              ] as Array<{ key: StatusFilterKey; label: string }>
+            ).map((opt) => (
+              <button
+                key={opt.key}
+                onClick={() => setStatusFilter(opt.key)}
+                className={`px-2.5 py-1 rounded-lg border transition shrink-0 ${
+                  statusFilter === opt.key
+                    ? 'bg-indigo-600/30 border-indigo-500/60 text-indigo-200 font-medium'
+                    : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Date, AI, Type Filters */}
           <div className="flex items-center justify-between gap-1 text-[10px]">
-            {/* Date filter */}
             <div className="flex rounded-lg bg-zinc-950 p-0.5 border border-zinc-800">
               <button
                 onClick={() => setDateFilter('today')}
@@ -295,7 +416,6 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
               </button>
             </div>
 
-            {/* AI Selector */}
             <select
               value={aiFilter}
               onChange={(e) => setAiFilter(e.target.value)}
@@ -309,16 +429,16 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
               ))}
             </select>
 
-            {/* Event Type Filter */}
             <select
               value={typeFilter}
               onChange={(e) => setTypeFilter(e.target.value)}
               className="h-7 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-[10px] text-zinc-300 focus:outline-none"
             >
               <option value="all">全部类型</option>
+              <option value="PROACTIVE_MESSAGE">主动消息</option>
+              <option value="PERMISSION_CHANGED">权限变更</option>
               <option value="ACTION_REQUEST">动作请求</option>
               <option value="PERMISSION_CHECK">权限检查</option>
-              <option value="PERMISSION_CHANGED">权限变更</option>
               <option value="CAPABILITY_CHECK">能力检测</option>
               <option value="DIAGNOSTIC">环境诊断</option>
             </select>
@@ -331,16 +451,25 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
         {filteredLogs.length === 0 ? (
           <div className="py-16 text-center space-y-2">
             <FileText className="w-8 h-8 text-zinc-600 mx-auto" />
-            <p className="text-xs text-zinc-400">暂无符合筛选条件的活动记录</p>
-            <p className="text-[10px] text-zinc-500">所有 AI 的底层行为都将实时透明记录于此处</p>
+            <p className="text-xs text-zinc-400">暂无符合筛选条件的真实活动记录</p>
+            <p className="text-[10px] text-zinc-500">清空或尚未触发主动行为时，列表保持真实空白</p>
           </div>
         ) : (
           filteredLogs.map((log) => {
-            const timeStr = new Date(log.timestamp).toLocaleTimeString();
-            const dateStr = new Date(log.timestamp).toLocaleDateString(undefined, {
+            const displayTs = log.updatedAt || log.timestamp;
+            const timeStr = new Date(displayTs).toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+            });
+            const dateStr = new Date(displayTs).toLocaleDateString(undefined, {
               month: 'short',
               day: 'numeric',
             });
+            const triggerTypeLabel = getTriggerTypeLabel(log.triggerType);
+            const triggerSourceLabel = getTriggerSourceLabel(log.triggerSource);
+            const reasonDetail = log.blockReason || log.failureReason;
+            const noApiCalled = log.apiCallMade === false;
 
             return (
               <div
@@ -348,47 +477,84 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
                 onClick={() => setSelectedLog(log)}
                 className="p-3 rounded-2xl bg-zinc-900 border border-zinc-800/80 space-y-2 hover:border-zinc-700/80 transition cursor-pointer active:scale-[0.99]"
               >
-                {/* Header: AI Name + Time + Status */}
+                {/* Header: AI Name + Tags + Status */}
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-semibold text-zinc-100 flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                    <span className="text-xs font-semibold text-zinc-100 flex items-center gap-1 shrink-0">
                       <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
-                      {log.aiName || 'AI Agent'}
+                      {log.aiName || '系统'}
                     </span>
                     {renderEventTypeTag(log.eventType)}
+                    {triggerTypeLabel && (
+                      <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 text-[9px] border border-zinc-700">
+                        {triggerTypeLabel}
+                      </span>
+                    )}
+                    {triggerSourceLabel && (
+                      <span className="px-1.5 py-0.5 rounded bg-zinc-800/60 text-zinc-400 text-[9px]">
+                        {triggerSourceLabel}
+                      </span>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-1.5">
-                    {renderResultBadge(log.permissionResult, log.executionResult)}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {renderStatusBadge(log)}
                     <span className="text-[10px] text-zinc-500 font-mono">
                       {timeStr}
                     </span>
                   </div>
                 </div>
 
-                {/* Requested Action */}
-                <div className="space-y-0.5">
-                  <div className="text-xs text-zinc-200 font-medium leading-snug">
+                {/* Requested Action & Trigger */}
+                <div className="space-y-1">
+                  <div className="text-xs text-zinc-200 font-medium leading-snug whitespace-pre-wrap break-words">
                     {log.requestedAction}
                   </div>
-                  <div className="text-[10px] text-zinc-400 flex items-start gap-1">
-                    <span className="text-zinc-500 shrink-0">触发情景:</span>
-                    <span className="line-clamp-1">{log.trigger}</span>
+                  <div className="text-[10px] text-zinc-400 leading-relaxed whitespace-pre-wrap break-words">
+                    <span className="text-zinc-500 mr-1">触发情景:</span>
+                    {log.triggerReason || log.trigger}
                   </div>
                 </div>
 
-                {/* Failure / Block Reason if any */}
-                {log.failureReason && (
+                {/* API & Token Consumption Transparency Badge */}
+                <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
+                  {noApiCalled ? (
+                    <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-300 border border-emerald-500/25 font-mono">
+                      未调用API｜Token消耗0
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-md bg-sky-500/10 text-sky-300 border border-sky-500/25 font-mono flex items-center gap-1">
+                      <Cpu className="w-3 h-3" />
+                      已调用API · Token: {typeof log.tokenUsed === 'number' ? log.tokenUsed : 0}
+                    </span>
+                  )}
+
+                  {log.requestId && (
+                    <span className="px-1.5 py-0.5 rounded bg-zinc-950 text-zinc-400 border border-zinc-800 font-mono text-[9px]">
+                      req: {log.requestId.slice(-10)}
+                    </span>
+                  )}
+                  {log.messageIds && log.messageIds.length > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-zinc-950 text-indigo-300 border border-zinc-800 font-mono text-[9px]">
+                      msg: {log.messageIds.length}条
+                    </span>
+                  )}
+                </div>
+
+                {/* Block / Failure Reason */}
+                {reasonDetail && (
                   <div className="p-2 rounded-xl bg-rose-500/10 border border-rose-500/20 text-[10px] text-rose-300 flex items-start gap-1.5">
                     <AlertTriangle className="w-3 h-3 text-rose-400 shrink-0 mt-0.5" />
-                    <span className="line-clamp-2">{log.failureReason}</span>
+                    <span className="whitespace-pre-wrap break-words leading-relaxed">{reasonDetail}</span>
                   </div>
                 )}
 
-                {/* Footer hint */}
+                {/* Footer */}
                 <div className="flex items-center justify-between text-[9px] text-zinc-500 pt-1 border-t border-zinc-800/60">
-                  <span>{dateStr} · 编号: {log.id.slice(-8)}</span>
-                  <span className="flex items-center gap-0.5 text-indigo-400">
+                  <span className="font-mono truncate">
+                    {dateStr} · {log.eventId ? `evt:${log.eventId.slice(-12)}` : `id:${log.id.slice(-8)}`}
+                  </span>
+                  <span className="flex items-center gap-0.5 text-indigo-400 shrink-0">
                     <span>查看详情</span>
                     <ChevronRight className="w-3 h-3" />
                   </span>
@@ -425,52 +591,98 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
               </div>
               <div className="flex justify-between py-1 border-b border-zinc-800/60">
                 <span className="text-zinc-400">发生时间:</span>
-                <span className="font-mono text-zinc-200">{new Date(selectedLog.timestamp).toLocaleString()}</span>
+                <span className="font-mono text-zinc-200">
+                  {new Date(selectedLog.updatedAt || selectedLog.timestamp).toLocaleString()}
+                </span>
               </div>
-              <div className="flex justify-between py-1 border-b border-zinc-800/60">
-                <span className="text-zinc-400">事件类型:</span>
-                <div>{renderEventTypeTag(selectedLog.eventType)}</div>
+              <div className="flex justify-between items-center py-1 border-b border-zinc-800/60">
+                <span className="text-zinc-400">执行状态:</span>
+                {renderStatusBadge(selectedLog)}
               </div>
+              <div className="flex justify-between items-center py-1 border-b border-zinc-800/60">
+                <span className="text-zinc-400">API / Token 消耗:</span>
+                {selectedLog.apiCallMade === false ? (
+                  <span className="font-mono text-emerald-300">未调用API｜Token消耗0</span>
+                ) : (
+                  <span className="font-mono text-sky-300">
+                    已调用API · Token {typeof selectedLog.tokenUsed === 'number' ? selectedLog.tokenUsed : 0}
+                  </span>
+                )}
+              </div>
+
+              {(selectedLog.triggerType || selectedLog.triggerSource) && (
+                <div className="flex justify-between py-1 border-b border-zinc-800/60">
+                  <span className="text-zinc-400">触发类型 / 来源:</span>
+                  <span className="text-zinc-200">
+                    {[getTriggerTypeLabel(selectedLog.triggerType), getTriggerSourceLabel(selectedLog.triggerSource)]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </div>
+              )}
 
               <div className="space-y-1 py-1 border-b border-zinc-800/60">
                 <span className="text-zinc-400 block">请求执行动作:</span>
-                <p className="text-zinc-100 font-medium leading-relaxed">{selectedLog.requestedAction}</p>
+                <p className="text-zinc-100 font-medium leading-relaxed whitespace-pre-wrap break-words">
+                  {selectedLog.requestedAction}
+                </p>
               </div>
 
               <div className="space-y-1 py-1 border-b border-zinc-800/60">
                 <span className="text-zinc-400 block">触发情景 / 上下文:</span>
-                <p className="text-zinc-300 leading-relaxed">{selectedLog.trigger}</p>
+                <p className="text-zinc-300 leading-relaxed whitespace-pre-wrap break-words">
+                  {selectedLog.triggerReason || selectedLog.trigger}
+                </p>
               </div>
 
-              {/* 4-tier checks outcome */}
-              <div className="p-2.5 rounded-xl bg-zinc-950 border border-zinc-800 space-y-1.5 text-[10px]">
-                <div className="font-semibold text-zinc-200 flex items-center gap-1">
-                  <Shield className="w-3.5 h-3.5 text-indigo-400" />
-                  四层安全拦截判定：
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-400">权限判定结果:</span>
-                  <span className="font-semibold">{selectedLog.permissionResult}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-400">实际执行结果:</span>
-                  <span className="font-semibold">{selectedLog.executionResult}</span>
-                </div>
-              </div>
-
-              {selectedLog.failureReason && (
+              {(selectedLog.blockReason || selectedLog.failureReason) && (
                 <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[10px] space-y-1">
                   <span className="font-semibold text-rose-400 block">拦截或失败详细原因：</span>
-                  <p className="leading-relaxed">{selectedLog.failureReason}</p>
+                  <p className="leading-relaxed whitespace-pre-wrap break-words">
+                    {selectedLog.blockReason || selectedLog.failureReason}
+                  </p>
                 </div>
               )}
 
-              {selectedLog.relatedMessageId && (
-                <div className="flex justify-between py-1 border-b border-zinc-800/60">
-                  <span className="text-zinc-400">关联微信消息 ID:</span>
-                  <span className="font-mono text-indigo-300">{selectedLog.relatedMessageId}</span>
+              {/* Correlation IDs */}
+              <div className="p-2.5 rounded-xl bg-zinc-950 border border-zinc-800 space-y-1.5 text-[10px]">
+                <div className="font-semibold text-zinc-200 flex items-center gap-1">
+                  <Hash className="w-3.5 h-3.5 text-indigo-400" />
+                  全链路关联追踪 ID：
                 </div>
-              )}
+                {selectedLog.eventId && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-zinc-400 shrink-0">eventId:</span>
+                    <span className="font-mono text-zinc-200 break-all text-right">{selectedLog.eventId}</span>
+                  </div>
+                )}
+                {selectedLog.requestId && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-zinc-400 shrink-0">requestId:</span>
+                    <span className="font-mono text-sky-300 break-all text-right">{selectedLog.requestId}</span>
+                  </div>
+                )}
+                {selectedLog.episodeId && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-zinc-400 shrink-0">episodeId:</span>
+                    <span className="font-mono text-purple-300 break-all text-right">{selectedLog.episodeId}</span>
+                  </div>
+                )}
+                {(selectedLog.messageIds?.length || selectedLog.relatedMessageId) && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-zinc-400 shrink-0">messageIds:</span>
+                    <span className="font-mono text-indigo-300 break-all text-right">
+                      {selectedLog.messageIds?.join(', ') || selectedLog.relatedMessageId}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between">
+                  <span className="text-zinc-400">权限 / 执行结果:</span>
+                  <span className="font-mono text-zinc-300">
+                    {selectedLog.permissionResult} / {selectedLog.executionResult}
+                  </span>
+                </div>
+              </div>
 
               {selectedLog.metadata && Object.keys(selectedLog.metadata).length > 0 && (
                 <div className="space-y-1 pt-1">

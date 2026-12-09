@@ -5,6 +5,9 @@ export interface UnifiedChatParseResult {
   messages: string[];
   innerThought: string;
   reasoningSummary: string;
+  pauseProactiveMinutes?: number;
+  pauseReason?: string;
+  clearProactivePause?: boolean;
   usedPlainTextFallback: boolean;
 }
 
@@ -116,12 +119,22 @@ export function parseUnifiedChatResponse(rawText: string): UnifiedChatParseResul
     const reasoningSummary = sanitizeUnifiedTextField(
       parsedObj.reasoningSummary ?? parsedObj.reply?.reasoningSummary
     );
+    const rawPauseMinutes = parsedObj.pauseProactiveMinutes;
+    const pauseProactiveMinutes =
+      typeof rawPauseMinutes === 'number' && Number.isFinite(rawPauseMinutes) && rawPauseMinutes > 0
+        ? Math.min(10080, Math.max(10, Math.round(rawPauseMinutes)))
+        : undefined;
+    const pauseReason = sanitizeUnifiedTextField(parsedObj.pauseReason) || undefined;
+    const clearProactivePause = parsedObj.clearProactivePause === true && !pauseProactiveMinutes;
 
     return {
       parsedObj,
       messages: msgs,
       innerThought,
       reasoningSummary,
+      ...(pauseProactiveMinutes ? { pauseProactiveMinutes } : {}),
+      ...(pauseReason ? { pauseReason } : {}),
+      ...(clearProactivePause ? { clearProactivePause } : {}),
       usedPlainTextFallback: false,
     };
   }

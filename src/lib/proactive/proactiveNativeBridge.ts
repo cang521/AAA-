@@ -18,6 +18,8 @@ import {
   saveProactiveRuntimeState,
   loadProactiveEpisodes,
   saveProactiveEpisodes,
+  loadProactivePauseState,
+  saveProactivePauseState,
   normalizeProactiveEpisode,
   registerProactiveStoreNativeHooks,
   markMessageIdExecuted,
@@ -27,6 +29,7 @@ import { loadCharacters, loadUserProfile, loadApiConfig } from '../storage';
 import { mutateCharactersAtomic } from '../characterPersistence';
 import { getRecentChatMessages, hasChatMessage, saveChatMessage } from '../chatDb';
 import { permissionManager } from '../agent/PermissionManager';
+import { activityLogger } from '../agent/ActivityLogger';
 import { getLifeEventsSync } from '../lifeState/lifeStateStore';
 import { aiReplyTaskManager } from '../aiReply/AiReplyTaskManager';
 import { getAllOfflineAiIds } from '../offline/offlineInteractionState';
@@ -201,11 +204,13 @@ export async function syncProactiveStateToNative(opts?: {
       weatherSnapshot = null;
     }
 
+    const pauseState = loadProactivePauseState();
     const snapshot = {
       syncedAt: Date.now(),
       settings,
-      pausedUntil: settings.pausedUntil || 0,
-      pauseReason: settings.pauseReason || '',
+      pausedUntil: Math.max(settings.pausedUntil || 0, pauseState?.pausedUntil || 0),
+      pauseReason: pauseState?.reason || settings.pauseReason || '',
+      pauseState,
       pauseExplicitlyCleared: Boolean(opts?.pauseExplicitlyCleared),
       doNotDisturbToday: permissionManager.isDoNotDisturbToday(),
       doNotDisturbDate: todayStr,
@@ -302,14 +307,19 @@ export async function drainAndMergeNativeInbox(): Promise<{
     const payload = JSON.parse(res.payloadJson);
     const inboxMessages: ChatMessage[] = Array.isArray(payload.messages) ? payload.messages : [];
     const nativeApiLogs: ApiLog[] = Array.isArray(payload.apiLogs) ? payload.apiLogs : [];
+    const nativeActivityLogs: any[] = Array.isArray(payload.activityLogs) ? payload.activityLogs : [];
     const unreadDeltaByChar = new Map<string, number>();
     let mergedCount = 0;
 
     // Native WorkManager calls the provider while WebView is closed. Merge those
-    // durable records into the same monitor store before processing messages.
+    // durable records (API logs + AI activity logs) idempotently before processing messages.
     for (const nativeLog of nativeApiLogs) {
       if (!nativeLog || !nativeLog.id || !nativeLog.appName) continue;
       persistApiLog(nativeLog);
+    }
+
+    if (nativeActivityLogs.length > 0) {
+      activityLogger.importNativeActivityLogs(nativeActivityLogs);
     }
 
     // 1. Idempotently write background messages into ChatDB IndexedDB
@@ -365,15 +375,35 @@ export async function drainAndMergeNativeInbox(): Promise<{
       });
     }
 
-    // 3. Reconcile pausedUntil (keep max) without overwriting user's other settings
-    const nativePausedUntil = typeof payload.pausedUntil === 'number' ? payload.pausedUntil : 0;
+    // 3. Reconcile pausedUntil & ProactivePauseState (keep max) without overwriting user's other settings
+    const nativePauseState = payload.pauseState && typeof payload.pauseState === 'object' ? payload.pauseState : null;
+    const nativePausedUntil = Math.max(
+      typeof payload.pausedUntil === 'number' ? payload.pausedUntil : 0,
+      typeof nativePauseState?.pausedUntil === 'number' ? nativePauseState.pausedUntil : 0
+    );
     if (nativePausedUntil > Date.now()) {
       const settings = loadProactiveSettings();
-      if (!settings.pausedUntil || nativePausedUntil > settings.pausedUntil) {
+      const localPauseState = loadProactivePauseState();
+      const localMax = Math.max(settings.pausedUntil || 0, localPauseState?.pausedUntil || 0);
+      if (nativePausedUntil > localMax) {
+        const mergedReason =
+          nativePauseState?.reason ||
+          payload.pauseReason ||
+          settings.pauseReason ||
+          'AI后台开启临时免打扰';
+        saveProactivePauseState({
+          pausedUntil: nativePausedUntil,
+          reason: mergedReason,
+          sourceMessageId: nativePauseState?.sourceMessageId || localPauseState?.sourceMessageId,
+          sourceAiId: nativePauseState?.sourceAiId || localPauseState?.sourceAiId,
+          createdAt: nativePauseState?.createdAt || localPauseState?.createdAt || Date.now(),
+          updatedAt: Date.now(),
+          category: nativePauseState?.category || localPauseState?.category || 'ai_inferred',
+        });
         saveProactiveSettings({
           ...settings,
           pausedUntil: nativePausedUntil,
-          pauseReason: payload.pauseReason || settings.pauseReason || 'AI后台开启临时免打扰',
+          pauseReason: mergedReason,
         });
       }
     }

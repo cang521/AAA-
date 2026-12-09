@@ -40,6 +40,8 @@ import {
 import { getLifeEventsSync, updateLifeEvent } from '../lifeState/lifeStateStore';
 import { deviceContextManager } from '../agent/DeviceContextManager';
 import { permissionManager } from '../agent/PermissionManager';
+import { activityLogger } from '../agent/ActivityLogger';
+import { attachMessageIdsToApiLog } from '../apiLogger';
 import { nativeNotificationService } from '../NativeNotificationService';
 import { aiReplyTaskManager } from '../aiReply/AiReplyTaskManager';
 import { sanitizeReplyText } from '../thinkCleaner';
@@ -361,17 +363,6 @@ class ProactiveEngine {
         return { triggeredCount: 0 };
       }
 
-      // Strict early local exits BEFORE touching any network or AI API
-      if (permissionManager.isDoNotDisturbToday()) {
-        return { triggeredCount: 0 };
-      }
-      if (settings.pausedUntil && settings.pausedUntil > Date.now()) {
-        return { triggeredCount: 0 };
-      }
-      if (proactiveGate.isQuotaExhausted() || proactiveGate.isInBackoff()) {
-        return { triggeredCount: 0 };
-      }
-
       const runtimeState = loadProactiveRuntimeState();
       const now = new Date();
       const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
@@ -399,19 +390,7 @@ class ProactiveEngine {
       let triggeredCount = 0;
 
       for (const char of characters) {
-        // Per-AI Offline Mode Mutual Exclusion: skip ONLY AIs currently in offline mode (0 API calls)
-        if (isAiInOfflineMode(char.id)) {
-          continue;
-        }
-
         const perAiConfig = settings.perAiConfigs[char.id];
-        const isCharAllowed =
-          perAiConfig?.enabled !== undefined
-            ? perAiConfig.enabled
-            : settings.allowAllCharacters || settings.allowedCharacterIds.includes(char.id);
-
-        if (!isCharAllowed) continue;
-
         let charRuntime = getCharacterProactiveRuntime(char.id, runtimeState);
 
         if (!charRuntime.lastUserMsgAt || !charRuntime.lastConversationAt) {
@@ -426,10 +405,6 @@ class ProactiveEngine {
           } catch (e) {
             console.warn('[proactiveEngine] Failed to query latest interaction timestamps:', e);
           }
-        }
-
-        if (charRuntime.dailyProactiveCount >= (settings.dailyCap || 3)) {
-          continue;
         }
 
         // Evaluate active episode wait schedule (if episode opted for WAIT)
@@ -715,7 +690,9 @@ class ProactiveEngine {
           continue;
         }
 
-        // 1. Unified Gate Check
+        const triggerReason = this.describeCandidate(selected);
+
+        // 1. Unified Preflight Gate Check (BEFORE any network/API call)
         const gateCheck = proactiveGate.canSendProactiveMessage({
           aiId: char.id,
           triggerType: selected.triggerType,
@@ -726,7 +703,27 @@ class ProactiveEngine {
         });
 
         if (!gateCheck.allowed) {
-          // Record gate block into active episode if one already exists (without creating a new episode just for a gate block)
+          // Record pre-API BLOCKED attempt with apiCallMade=false, tokenUsed=0 (never pollutes when no candidate exists)
+          activityLogger.upsertByEventId({
+            eventId: selected.eventId,
+            aiId: char.id,
+            aiName: char.name,
+            triggerType: selected.triggerType,
+            triggerSource: 'WEB_FOREGROUND',
+            triggerReason,
+            requestedAction: `主动发起聊天 (${selected.triggerType})`,
+            status: 'BLOCKED',
+            blockReason: gateCheck.reason || '被 ProactiveGate 拦截',
+            failureReason: gateCheck.reason || '被 ProactiveGate 拦截',
+            apiCallMade: false,
+            tokenUsed: 0,
+            episodeId: existingActiveEpisode?.episodeId,
+            metadata: {
+              blockCategory: gateCheck.blockCategory,
+              priority: selected.priority,
+            },
+          });
+
           if (existingActiveEpisode) {
             appendRejectedAttemptToEpisode(existingActiveEpisode.episodeId, {
               triggerType: selected.triggerType,
@@ -757,8 +754,29 @@ class ProactiveEngine {
           });
         }
 
+        // Record PENDING entry keyed by eventId (single record for entire attempt lifecycle)
+        activityLogger.upsertByEventId({
+          eventId: selected.eventId,
+          aiId: char.id,
+          aiName: char.name,
+          triggerType: selected.triggerType,
+          triggerSource: 'WEB_FOREGROUND',
+          triggerReason,
+          requestedAction: `主动发起聊天 (${selected.triggerType})`,
+          status: 'PENDING',
+          apiCallMade: false,
+          tokenUsed: 0,
+          episodeId: episode.episodeId,
+        });
+
         // 3. Plan -> Review (with max 1 retry upon local review rejection) -> Execute -> Reflect
         let approvedDecision: ProactivePlanDecision | null = null;
+        let lastRequestId: string | undefined;
+        let totalTokenUsed = 0;
+        let anyApiCallMade = false;
+        let lastApiErrorMessage: string | undefined;
+        let lastDecisionOutcome: 'deferred' | 'api_failed' | undefined;
+        let lastRejectReason: string | undefined;
         const maxAttempts = 2;
 
         for (let attemptIdx = 0; attemptIdx < maxAttempts; attemptIdx++) {
@@ -771,11 +789,19 @@ class ProactiveEngine {
             latestEpisode
           );
 
+          if (generated.requestId) lastRequestId = generated.requestId;
+          if (generated.apiCallMade) anyApiCallMade = true;
+          if (typeof generated.tokenUsed === 'number' && Number.isFinite(generated.tokenUsed)) {
+            totalTokenUsed += generated.tokenUsed;
+          }
+
           if (!generated.decision) {
+            lastDecisionOutcome = 'api_failed';
+            lastApiErrorMessage = generated.errorMessage || '模型生成失败、网络异常或返回非合法 JSON';
             appendRejectedAttemptToEpisode(latestEpisode.episodeId, {
               triggerType: selected.triggerType,
               candidateText: '',
-              rejectReason: generated.errorMessage || '模型生成失败、网络异常或返回非合法 JSON',
+              rejectReason: lastApiErrorMessage,
               suggestedNextAction: '等待下一次后台巡检再评估',
               source: 'model_plan',
             });
@@ -787,7 +813,12 @@ class ProactiveEngine {
             applyAiTemporaryPause(
               generated.decision.pauseProactiveMinutes,
               generated.decision.decisionSummary ||
-                `AI开启临时免打扰 (${generated.decision.pauseProactiveMinutes}分钟)`
+                `AI开启临时免打扰 (${generated.decision.pauseProactiveMinutes}分钟)`,
+              Date.now(),
+              {
+                sourceAiId: char.id,
+                category: 'ai_inferred',
+              }
             );
           }
 
@@ -796,6 +827,10 @@ class ProactiveEngine {
             generated.decision.structuredAction === 'cancel' ||
             generated.decision.structuredAction === 'close'
           ) {
+            lastDecisionOutcome = 'deferred';
+            lastRejectReason =
+              generated.decision.decisionSummary ||
+              `模型返回 ${generated.decision.structuredAction}，结束本次主动流程`;
             appendRejectedAttemptToEpisode(
               latestEpisode.episodeId,
               {
@@ -803,9 +838,7 @@ class ProactiveEngine {
                 candidateText: '',
                 candidateIntent: generated.decision.intent,
                 proposedAction: 'END_EPISODE',
-                rejectReason:
-                  generated.decision.decisionSummary ||
-                  `模型返回 ${generated.decision.structuredAction}，结束本次主动流程`,
+                rejectReason: lastRejectReason,
                 source: 'model_plan',
               },
               {
@@ -820,6 +853,8 @@ class ProactiveEngine {
           }
 
           if (generated.decision.structuredAction === 'defer') {
+            lastDecisionOutcome = 'deferred';
+            lastRejectReason = generated.decision.decisionSummary || '模型决定暂缓发送 (defer)';
             const followUpAtMs = generated.decision.followUpAt || null;
             appendRejectedAttemptToEpisode(
               latestEpisode.episodeId,
@@ -828,7 +863,7 @@ class ProactiveEngine {
                 candidateText: '',
                 candidateIntent: generated.decision.intent,
                 proposedAction: 'WAIT',
-                rejectReason: generated.decision.decisionSummary || '模型决定暂缓发送 (defer)',
+                rejectReason: lastRejectReason,
                 suggestedNextAction: generated.decision.suggestedNextAction,
                 source: 'model_plan',
               },
@@ -873,6 +908,8 @@ class ProactiveEngine {
           }
 
           if (generated.decision.action === 'WAIT' || generated.decision.action === 'END_EPISODE') {
+            lastDecisionOutcome = 'deferred';
+            lastRejectReason = review.rejectReason || `模型决策为 ${generated.decision.action}`;
             appendRejectedAttemptToEpisode(
               latestEpisode.episodeId,
               {
@@ -880,7 +917,7 @@ class ProactiveEngine {
                 candidateText: '',
                 candidateIntent: generated.decision.intent,
                 proposedAction: generated.decision.action,
-                rejectReason: review.rejectReason || `模型决策为 ${generated.decision.action}`,
+                rejectReason: lastRejectReason,
                 suggestedNextAction: generated.decision.suggestedNextAction || review.suggestedNextAction,
                 source: 'model_plan',
               },
@@ -902,6 +939,8 @@ class ProactiveEngine {
 
           const isFinalAttempt = attemptIdx >= maxAttempts - 1;
           const waitDelayMins = review.nextCheckDelayMinutes || 90;
+          lastDecisionOutcome = 'deferred';
+          lastRejectReason = review.rejectReason || '未通过本地语义复核';
           appendRejectedAttemptToEpisode(
             latestEpisode.episodeId,
             {
@@ -909,7 +948,7 @@ class ProactiveEngine {
               candidateText: generated.decision.candidateText || '',
               candidateIntent: generated.decision.intent,
               proposedAction: generated.decision.action,
-              rejectReason: review.rejectReason || '未通过本地语义复核',
+              rejectReason: lastRejectReason,
               suggestedNextAction: review.suggestedNextAction,
               source: 'local_review',
             },
@@ -928,8 +967,68 @@ class ProactiveEngine {
           );
         }
 
+        if (!approvedDecision) {
+          if (lastDecisionOutcome === 'api_failed') {
+            activityLogger.upsertByEventId({
+              eventId: selected.eventId,
+              aiId: char.id,
+              aiName: char.name,
+              triggerType: selected.triggerType,
+              triggerSource: 'WEB_FOREGROUND',
+              triggerReason,
+              requestedAction: `主动发起聊天 (${selected.triggerType})`,
+              status: 'API_FAILED',
+              failureReason: lastApiErrorMessage || '主动消息 API 调用失败',
+              apiCallMade: anyApiCallMade,
+              tokenUsed: anyApiCallMade ? totalTokenUsed : 0,
+              requestId: lastRequestId,
+              episodeId: episode.episodeId,
+            });
+          } else if (lastDecisionOutcome === 'deferred') {
+            activityLogger.upsertByEventId({
+              eventId: selected.eventId,
+              aiId: char.id,
+              aiName: char.name,
+              triggerType: selected.triggerType,
+              triggerSource: 'WEB_FOREGROUND',
+              triggerReason,
+              requestedAction: `主动发起聊天 (${selected.triggerType})`,
+              status: 'DEFERRED',
+              failureReason: lastRejectReason || '本次主动联系已暂缓或取消',
+              apiCallMade: anyApiCallMade,
+              tokenUsed: anyApiCallMade ? totalTokenUsed : 0,
+              requestId: lastRequestId,
+              episodeId: episode.episodeId,
+            });
+          }
+          continue;
+        }
+
         if (approvedDecision && (approvedDecision.messages?.length || approvedDecision.candidateText.trim())) {
           const currentEp = getActiveProactiveEpisode(char.id) || episode;
+
+          // Post-API / Pre-dispatch safety check: stop delivery if user state / DND changed mid-request
+          const postGate = proactiveGate.canSendAfterGeneration(char.id, selected.priority);
+          if (!postGate.allowed) {
+            activityLogger.upsertByEventId({
+              eventId: selected.eventId,
+              aiId: char.id,
+              aiName: char.name,
+              triggerType: selected.triggerType,
+              triggerSource: 'WEB_FOREGROUND',
+              triggerReason,
+              requestedAction: `主动发起聊天 (${selected.triggerType})`,
+              status: 'GENERATED_BUT_BLOCKED',
+              blockReason: postGate.reason,
+              failureReason: `API已生成，但用户状态在请求期间发生变化，因此停止发送：${postGate.reason}`,
+              apiCallMade: anyApiCallMade,
+              tokenUsed: anyApiCallMade ? totalTokenUsed : 0,
+              requestId: lastRequestId,
+              episodeId: currentEp.episodeId,
+            });
+            continue;
+          }
+
           const explicitMessages =
             approvedDecision.messages && approvedDecision.messages.length > 0
               ? approvedDecision.messages
@@ -967,6 +1066,23 @@ class ProactiveEngine {
                 : dispatchRes.messageId
                 ? [dispatchRes.messageId]
                 : [];
+
+            attachMessageIdsToApiLog(lastRequestId, persistedIds);
+            activityLogger.upsertByEventId({
+              eventId: selected.eventId,
+              aiId: char.id,
+              aiName: char.name,
+              triggerType: selected.triggerType,
+              triggerSource: 'WEB_FOREGROUND',
+              triggerReason,
+              requestedAction: `主动发送消息 (${persistedIds.length}条)`,
+              status: 'SENT',
+              apiCallMade: anyApiCallMade,
+              tokenUsed: anyApiCallMade ? totalTokenUsed : 0,
+              requestId: lastRequestId,
+              messageIds: persistedIds,
+              episodeId: currentEp.episodeId,
+            });
 
             const nowSent = Date.now();
             const followUpEnabled = settings.followUpEnabled !== false;
@@ -1032,6 +1148,22 @@ class ProactiveEngine {
                 });
               }
             }
+          } else {
+            activityLogger.upsertByEventId({
+              eventId: selected.eventId,
+              aiId: char.id,
+              aiName: char.name,
+              triggerType: selected.triggerType,
+              triggerSource: 'WEB_FOREGROUND',
+              triggerReason,
+              requestedAction: `主动发起聊天 (${selected.triggerType})`,
+              status: 'SEND_FAILED',
+              failureReason: dispatchRes.reason || '发送主动消息失败',
+              apiCallMade: anyApiCallMade,
+              tokenUsed: anyApiCallMade ? totalTokenUsed : 0,
+              requestId: lastRequestId,
+              episodeId: currentEp.episodeId,
+            });
           }
         }
       }
@@ -1049,6 +1181,32 @@ class ProactiveEngine {
     }
   }
 
+  private describeCandidate(candidate: ProactiveTriggerCandidate): string {
+    const d = candidate.eventData || {};
+    switch (candidate.triggerType) {
+      case 'weather_alert':
+        return d.weatherEventTitle || d.weatherSummary || '天气变化提醒';
+      case 'menstrual_care':
+        return `经期预计 ${d.daysBefore ?? 2} 天后到来，准备关心`;
+      case 'important_event':
+        return `重要日程提醒：${d.eventTitle || '约定'} (${d.eventDate || ''})`;
+      case 'followup_topic':
+        return `待跟进话题：${d.topicTitle || '此前约定事项'}`;
+      case 'inactivity_timeout':
+        return `距离上次真实聊天已约 ${d.hoursInactive ?? 12} 小时`;
+      case 'greeting':
+        return `${d.greetingType === 'morning' ? '早安' : d.greetingType === 'noon' ? '午间' : '晚安'}时段问候`;
+      case 'device_life_event':
+        return `手机电量低 (${d.batteryLevel ?? 15}%) 提醒`;
+      case 'app_usage':
+        return `连续使用手机约 ${d.durationMinutes ?? 120} 分钟关怀`;
+      case 'life_event_followup':
+        return `生活状态连续跟进：${d.title || '近况关心'}`;
+      default:
+        return candidate.triggerType;
+    }
+  }
+
   /**
    * Execute a pre-generated unreplied follow-up step (+15m -> +60m after previous) locally.
    * Performs ALL 9 local pre-send checks and makes ZERO AI API calls!
@@ -1063,6 +1221,11 @@ class ProactiveEngine {
       return { sent: false, reason: '未找到对应主动会话' };
     }
 
+    const characters = loadCharacters();
+    const charName = characters.find((c) => c.id === ep.characterId)?.name || ep.characterId;
+    const stepEventId = `${ep.eventId || episodeId}_step_${stepId}`;
+    const stepTriggerReason = `未回复定时追问 (${stepId}${ep.currentTopic ? ` · ${ep.currentTopic}` : ''})`;
+
     const gateCheck = await proactiveGate.canSendFollowUpStep({
       episodeId,
       aiId: ep.characterId,
@@ -1071,6 +1234,22 @@ class ProactiveEngine {
     });
 
     if (!gateCheck.allowed) {
+      activityLogger.upsertByEventId({
+        eventId: stepEventId,
+        aiId: ep.characterId,
+        aiName: charName,
+        triggerType: ep.triggerSource || 'followup_topic',
+        triggerSource: 'SCHEDULED_FOLLOWUP',
+        triggerReason: stepTriggerReason,
+        requestedAction: `执行定时追问 (${stepId})`,
+        status: 'BLOCKED',
+        blockReason: gateCheck.reason,
+        failureReason: gateCheck.reason,
+        apiCallMade: false,
+        tokenUsed: 0,
+        episodeId,
+        timestamp: nowMs,
+      });
       return { sent: false, reason: gateCheck.reason };
     }
 
@@ -1104,10 +1283,42 @@ class ProactiveEngine {
     });
 
     if (!dispatchRes.sent) {
+      activityLogger.upsertByEventId({
+        eventId: stepEventId,
+        aiId: ep.characterId,
+        aiName: charName,
+        triggerType: ep.triggerSource || 'followup_topic',
+        triggerSource: 'SCHEDULED_FOLLOWUP',
+        triggerReason: stepTriggerReason,
+        requestedAction: `执行定时追问 (${stepId})`,
+        status: 'SEND_FAILED',
+        failureReason: dispatchRes.reason || '发送定时追问失败',
+        apiCallMade: false,
+        tokenUsed: 0,
+        episodeId,
+        timestamp: nowMs,
+      });
       return { sent: false, reason: dispatchRes.reason };
     }
 
     markStepIdExecuted(episodeId, stepId);
+
+    const sentMsgIds = dispatchRes.messageIds || deterministicMessageIds;
+    activityLogger.upsertByEventId({
+      eventId: stepEventId,
+      aiId: ep.characterId,
+      aiName: charName,
+      triggerType: ep.triggerSource || 'followup_topic',
+      triggerSource: 'SCHEDULED_FOLLOWUP',
+      triggerReason: stepTriggerReason,
+      requestedAction: `执行定时追问 (${stepId} · ${sentMsgIds.length}条)`,
+      status: 'SENT',
+      apiCallMade: false,
+      tokenUsed: 0,
+      messageIds: sentMsgIds,
+      episodeId,
+      timestamp: nowMs,
+    });
 
     // Determine whether a 2nd follow-up step (+60m after previous) remains
     let nextStepScheduled: string | undefined;
@@ -1119,15 +1330,13 @@ class ProactiveEngine {
       {
         status: 'sent',
         executedAt: nowMs,
-        messageIds: dispatchRes.messageIds || deterministicMessageIds,
+        messageIds: sentMsgIds,
       },
       {
         sentCount: ep.sentCount + 1,
         proactiveMessageIds: [
           ...ep.proactiveMessageIds,
-          ...(dispatchRes.messageIds || deterministicMessageIds).filter(
-            (id) => !ep.proactiveMessageIds.includes(id)
-          ),
+          ...sentMsgIds.filter((id) => !ep.proactiveMessageIds.includes(id)),
         ],
         status: remainingStep ? 'waiting_for_user' : 'completed',
         closedAt: remainingStep ? undefined : nowMs,
@@ -1171,17 +1380,26 @@ class ProactiveEngine {
     decision?: ProactivePlanDecision;
     episodeId?: string;
     errorMessage?: string;
+    requestId?: string;
+    tokenUsed?: number;
+    apiCallMade?: boolean;
   }> {
+    const requestId = `proactive_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    let apiInvoked = false;
     try {
       const episode = episodeOverride ?? getActiveProactiveEpisode(character.id);
       const { structuredMessages } = await this.buildEpisodeStructuredContext(character.id, episode);
       const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
 
       await ensureBackendReady(`proactive:${character?.id || 'ai'}`);
+      apiInvoked = true;
       const res = await apiFetch('/api/gemini/proactive-generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          requestId,
+          eventId: candidate.eventId,
+          episodeId: episode?.episodeId,
           character,
           triggerType: candidate.triggerType,
           eventData: candidate.eventData,
@@ -1195,6 +1413,15 @@ class ProactiveEngine {
       });
 
       const data = await res.json().catch(() => null);
+      const respRequestId = typeof data?.requestId === 'string' && data.requestId ? data.requestId : requestId;
+      const respTokenUsed =
+        typeof data?.tokenUsed === 'number'
+          ? data.tokenUsed
+          : typeof data?.usage?.totalTokens === 'number'
+          ? data.usage.totalTokens
+          : typeof data?.usage?.promptTokens === 'number' && typeof data?.usage?.completionTokens === 'number'
+          ? data.usage.promptTokens + data.usage.completionTokens
+          : undefined;
 
       if (
         res.status === 429 ||
@@ -1206,12 +1433,24 @@ class ProactiveEngine {
       ) {
         console.warn('[proactiveEngine] 检测到 AI 模型配额超限(429 RESOURCE_EXHAUSTED)，开启 30 分钟避让保护');
         proactiveGate.markQuotaExhausted(30 * 60 * 1000);
-        return { text: '', errorMessage: '模型配额超限，已开启本地冷却保护' };
+        return {
+          text: '',
+          errorMessage: '模型配额超限，已开启本地冷却保护',
+          requestId: respRequestId,
+          tokenUsed: respTokenUsed,
+          apiCallMade: apiInvoked,
+        };
       }
 
       if (res.status === 503 || data?.isServiceBusy || data?.error?.includes('503')) {
         proactiveGate.recordServiceBusyBackoff();
-        return { text: '', errorMessage: '当前模型繁忙，请稍后重试' };
+        return {
+          text: '',
+          errorMessage: '当前模型繁忙，请稍后重试',
+          requestId: respRequestId,
+          tokenUsed: respTokenUsed,
+          apiCallMade: apiInvoked,
+        };
       }
 
       if (!data || !data.success || data.schemaError) {
@@ -1219,6 +1458,9 @@ class ProactiveEngine {
           text: '',
           thinkingProcess: data?.thinkingProcess,
           errorMessage: data?.error || '模型返回结构校验未通过，已安全丢弃',
+          requestId: respRequestId,
+          tokenUsed: respTokenUsed,
+          apiCallMade: apiInvoked,
         };
       }
 
@@ -1228,6 +1470,9 @@ class ProactiveEngine {
           text: '',
           thinkingProcess: data?.thinkingProcess,
           errorMessage: validated.error || '结构化 JSON 校验失败',
+          requestId: respRequestId,
+          tokenUsed: respTokenUsed,
+          apiCallMade: apiInvoked,
         };
       }
 
@@ -1274,15 +1519,28 @@ class ProactiveEngine {
         thinkingProcess: data.thinkingProcess || undefined,
         decision,
         episodeId: episode?.episodeId,
+        requestId: respRequestId,
+        tokenUsed: respTokenUsed,
+        apiCallMade: apiInvoked,
       };
     } catch (e: any) {
       const msg = String(e?.message || '');
       if (/503|overloaded|busy/i.test(msg)) {
         proactiveGate.recordServiceBusyBackoff();
-        return { text: '', errorMessage: '当前模型繁忙，请稍后重试' };
+        return {
+          text: '',
+          errorMessage: '当前模型繁忙，请稍后重试',
+          requestId,
+          apiCallMade: apiInvoked,
+        };
       }
       console.warn('[proactiveEngine] API call failed for proactive generation');
-      return { text: '', errorMessage: '网络暂不可用，事件已保留' };
+      return {
+        text: '',
+        errorMessage: '网络暂不可用，事件已保留',
+        requestId,
+        apiCallMade: apiInvoked,
+      };
     }
   }
 

@@ -182,14 +182,41 @@ export type ActivityExecutionResult =
   | 'REJECTED'
   | 'NOT_ATTEMPTED';
 
+export type ProactiveActivityStatus =
+  | 'PENDING'
+  | 'SENT'
+  | 'BLOCKED'
+  | 'DEFERRED'
+  | 'API_FAILED'
+  | 'SEND_FAILED'
+  | 'GENERATED_BUT_BLOCKED';
+
+export type ProactiveTriggerSource =
+  | 'ANDROID_BACKGROUND'
+  | 'WEB_FOREGROUND'
+  | 'SCHEDULED_FOLLOWUP';
+
 export interface AiActivityLog {
   id: string;
+  eventId?: string;
   aiId: string;
   aiName: string;
   timestamp: number;
+  createdAt?: number;
+  updatedAt?: number;
   eventType: ActivityEventType;
   requestedAction: string;
   trigger: string;
+  triggerType?: string;
+  triggerSource?: ProactiveTriggerSource | string;
+  triggerReason?: string;
+  status?: ProactiveActivityStatus;
+  blockReason?: string;
+  apiCallMade?: boolean;
+  tokenUsed?: number;
+  requestId?: string;
+  messageIds?: string[];
+  episodeId?: string;
   permissionResult: ActivityPermissionResult;
   executionResult: ActivityExecutionResult;
   failureReason?: string;

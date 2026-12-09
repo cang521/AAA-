@@ -856,6 +856,11 @@ function deriveRequestMeta(init?: RequestInit): {
   contextSummarizedCount?: number;
   contextEstimatedTokens?: number;
   contextCompressed?: boolean;
+  eventId?: string;
+  episodeId?: string;
+  aiId?: string;
+  aiName?: string;
+  triggerType?: string;
 } {
   if (init?.body && typeof init.body === 'string') {
     try {
@@ -881,6 +886,16 @@ function deriveRequestMeta(init?: RequestInit): {
         contextSummarizedCount: typeof cm?.summarizedCount === 'number' ? cm.summarizedCount : undefined,
         contextEstimatedTokens: typeof cm?.estimatedTokens === 'number' ? cm.estimatedTokens : undefined,
         contextCompressed: typeof cm?.didCompress === 'boolean' ? cm.didCompress : undefined,
+        eventId: typeof parsed.eventId === 'string' ? parsed.eventId : undefined,
+        episodeId:
+          typeof parsed.episodeId === 'string'
+            ? parsed.episodeId
+            : typeof parsed.episode?.episodeId === 'string'
+            ? parsed.episode.episodeId
+            : undefined,
+        aiId: typeof parsed.character?.id === 'string' ? parsed.character.id : undefined,
+        aiName: typeof parsed.character?.name === 'string' ? parsed.character.name : undefined,
+        triggerType: typeof parsed.triggerType === 'string' ? parsed.triggerType : undefined,
       };
     } catch {}
   }
@@ -980,6 +995,11 @@ async function logModelApiResponse(
           contextSummarizedCount: data.apiLog?.contextSummarizedCount ?? data.log?.contextSummarizedCount ?? respCm?.summarizedCount ?? meta.contextSummarizedCount,
           contextEstimatedTokens: data.apiLog?.contextEstimatedTokens ?? data.log?.contextEstimatedTokens ?? respCm?.estimatedTokens ?? meta.contextEstimatedTokens,
           contextCompressed: data.apiLog?.contextCompressed ?? data.log?.contextCompressed ?? respCm?.didCompress ?? meta.contextCompressed,
+          eventId: data.apiLog?.eventId ?? data.log?.eventId ?? data.eventId ?? meta.eventId,
+          episodeId: data.apiLog?.episodeId ?? data.log?.episodeId ?? data.episodeId ?? meta.episodeId,
+          aiId: data.apiLog?.aiId ?? data.log?.aiId ?? meta.aiId,
+          aiName: data.apiLog?.aiName ?? data.log?.aiName ?? meta.aiName,
+          triggerType: data.apiLog?.triggerType ?? data.log?.triggerType ?? data.triggerType ?? meta.triggerType,
           ...reasoningMeta,
           ...unifiedMeta,
         };
@@ -1058,6 +1078,11 @@ async function logModelApiResponse(
           status: 'failed',
           httpStatus: parsedApiLog.httpStatus ?? resp.status,
           requestId: parsedApiLog.requestId || parsedRequestId,
+          eventId: parsedApiLog.eventId ?? meta.eventId,
+          episodeId: parsedApiLog.episodeId ?? meta.episodeId,
+          aiId: parsedApiLog.aiId ?? meta.aiId,
+          aiName: parsedApiLog.aiName ?? meta.aiName,
+          triggerType: parsedApiLog.triggerType ?? meta.triggerType,
         });
       } else {
         recordApiLog({
@@ -1075,6 +1100,11 @@ async function logModelApiResponse(
           protocol: parsedProtocol,
           causeCode: parsedCauseCode,
           mayHaveBeenCharged: parsedMayHaveBeenCharged,
+          eventId: meta.eventId,
+          episodeId: meta.episodeId,
+          aiId: meta.aiId,
+          aiName: meta.aiName,
+          triggerType: meta.triggerType,
           purpose: `${derivePurpose(apiPath, init)} (请求异常 ${resp.status})`,
         });
       }

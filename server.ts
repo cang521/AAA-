@@ -174,6 +174,12 @@ function buildApiLogObject(params: {
   hasMemoryOperations?: boolean;
   memoryOperationsCount?: number;
   hasLifeStatePatch?: boolean;
+  eventId?: string;
+  episodeId?: string;
+  messageIds?: string[];
+  aiId?: string;
+  aiName?: string;
+  triggerType?: string;
 }) {
   const isFailed = params.status === 'failed' || Boolean(params.error);
   const isOfficial =
@@ -250,6 +256,14 @@ function buildApiLogObject(params: {
     ...(typeof params.hasLifeStatePatch === 'boolean'
       ? { hasLifeStatePatch: params.hasLifeStatePatch }
       : {}),
+    ...(params.eventId ? { eventId: sanitizeSensitiveText(params.eventId, 120) } : {}),
+    ...(params.episodeId ? { episodeId: sanitizeSensitiveText(params.episodeId, 120) } : {}),
+    ...(Array.isArray(params.messageIds) && params.messageIds.length > 0
+      ? { messageIds: params.messageIds.map((m) => String(m)).filter(Boolean) }
+      : {}),
+    ...(params.aiId ? { aiId: sanitizeSensitiveText(params.aiId, 80) } : {}),
+    ...(params.aiName ? { aiName: sanitizeSensitiveText(params.aiName, 80) } : {}),
+    ...(params.triggerType ? { triggerType: sanitizeSensitiveText(params.triggerType, 60) } : {}),
   };
 }
 
@@ -4725,6 +4739,7 @@ app.post('/api/gemini/chat', async (req, res) => {
     earlierContextSummary,
     contextMetrics: clientContextMetrics,
     crossChannelTransitionContext,
+    proactiveActivityContext,
     recalledMemoriesSummary,
     userProfile,
     systemTime,
@@ -4915,6 +4930,10 @@ ${devicesSummary}
       contextPrompt += `\n${crossChannelTransitionContext.trim()}\n`;
     }
 
+    if (proactiveActivityContext && typeof proactiveActivityContext === 'string' && proactiveActivityContext.trim()) {
+      contextPrompt += `\n${proactiveActivityContext.trim()}\n`;
+    }
+
     if (isUnifiedMode) {
       contextPrompt += `\n【🎨 真实图像生成工具调用能力 (generate_image)】:
 仅当用户**明确要求你画图、生成图片、制作图片、做头像、画场景、拍一张发过来、画一只/画一幅……**时，才在 JSON 的 "actions" 数组中返回：
@@ -4925,13 +4944,16 @@ ${devicesSummary}
 在真实微信聊天中，真人通常把回复拆成 1~4 条简短自然的口语气泡（每条简明随性，不要书面化大段独白）。
 
 【🧩 单次统一结构化输出协议（必须严格遵守）】:
-你必须一次性完成「微信聊天回复」「角色心理活动」「回复推理说明」与可选的「长期记忆更新判断」「生活状态更新判断」，只输出一个合法的 JSON 对象（不要用 Markdown 代码块包裹，不要输出任何 JSON 之外的多余文字或思考前缀）：
+你必须一次性完成「微信聊天回复」「角色心理活动」「回复推理说明」与可选的「长期记忆更新判断」「生活状态更新判断」「主动消息临时免打扰判断」，只输出一个合法的 JSON 对象（不要用 Markdown 代码块包裹，不要输出任何 JSON 之外的多余文字或思考前缀）：
 {
   "messages": ["第1条自然微信气泡", "可选第2条气泡"],
   "innerThought": "角色此刻真实的心理活动文本",
   "reasoningSummary": "AI结合人设、记忆、上下文得出本轮回复的简洁推理摘要",
   "memoryOperations": [],
   "lifeStatePatch": {},
+  "pauseProactiveMinutes": 0,
+  "pauseReason": "",
+  "clearProactivePause": false,
   "actions": []
 }
 
@@ -4961,7 +4983,11 @@ ${devicesSummary}
    - 严禁填写“无”“正常”“暂无”等占位值；玩笑/角色扮演夸张台词不要写入。`
           : `当前已关闭自动生活状态提取，本字段必须始终输出 {}。`
       }
-6. "actions"：无画图指令时必须为 []。
+6. "pauseProactiveMinutes" / "pauseReason" / "clearProactivePause"（单次同步主动消息临时免打扰判断，默认 0、""、false）：
+   - 当用户当前明确表示在上班、开会、上课、睡觉、忙碌、或明确说多久/几点后再联系（例如“我在上班，三个小时后再联系”-> 180，“我在睡觉”-> 420，“在上班”-> 180，“开会一小时”-> 60）时，设置正整数 "pauseProactiveMinutes"（10~10080）与简短 "pauseReason"。
+   - 当用户明确表示“下班了 / 睡醒了 / 不忙了 / 有空了 / 可以聊了 / 解除免打扰”时，设置 "clearProactivePause": true 且 "pauseProactiveMinutes": 0。
+   - 其他普通对话保持 "pauseProactiveMinutes": 0、"pauseReason": ""、"clearProactivePause": false。
+7. "actions"：无画图指令时必须为 []。
 `;
     } else {
       contextPrompt += `\n【🎨 真实图像生成工具调用能力 (generate_image)】:
@@ -5324,6 +5350,9 @@ ${devicesSummary}
     let validatedMemoryOps: ReturnType<typeof sanitizeAndValidateMemoryOperations> = [];
     let validatedLifeStatePatch = sanitizeLifeStatePatch({});
     let contextSummaryPatch: string | undefined;
+    let pauseProactiveMinutes = 0;
+    let pauseReason = '';
+    let clearProactivePause = false;
     let finalBubbles: string[] = [];
     let innerThought = '';
     let reasoningSummary = '';
@@ -5427,6 +5456,17 @@ ${devicesSummary}
         if (typeof parsedObj.contextSummaryPatch === 'string' && parsedObj.contextSummaryPatch.trim()) {
           contextSummaryPatch = parsedObj.contextSummaryPatch.trim().slice(0, 400);
         }
+        if (
+          typeof parsedObj.pauseProactiveMinutes === 'number' &&
+          Number.isFinite(parsedObj.pauseProactiveMinutes) &&
+          parsedObj.pauseProactiveMinutes > 0
+        ) {
+          pauseProactiveMinutes = Math.min(10080, Math.max(10, Math.round(parsedObj.pauseProactiveMinutes)));
+        }
+        if (typeof parsedObj.pauseReason === 'string' && parsedObj.pauseReason.trim()) {
+          pauseReason = parsedObj.pauseReason.trim().slice(0, 80);
+        }
+        clearProactivePause = parsedObj.clearProactivePause === true && pauseProactiveMinutes === 0;
         if (allowMemoryInReply) {
           const rawMemoryOps = Array.isArray(parsedObj.memoryOperations)
             ? parsedObj.memoryOperations
@@ -5494,6 +5534,9 @@ ${devicesSummary}
       hasReasoningSummary,
       memoryOperations: validatedMemoryOps,
       lifeStatePatch: validatedLifeStatePatch,
+      pauseProactiveMinutes,
+      pauseReason,
+      clearProactivePause,
       ...(contextSummaryPatch ? { contextSummaryPatch } : {}),
       thinkingProcess,
       reasoningAvailable: effectiveReasoningAvailable,
@@ -8114,6 +8157,19 @@ app.post('/api/gemini/rps-answer-question', async (req, res) => {
 });
 
 app.post('/api/gemini/proactive-generate', async (req, res) => {
+  const startTime = Date.now();
+  const requestId =
+    typeof req.body?.requestId === 'string' && req.body.requestId.trim()
+      ? req.body.requestId.trim()
+      : `proactive_${startTime}_${Math.random().toString(36).slice(2, 7)}`;
+  const reqEventId = typeof req.body?.eventId === 'string' ? req.body.eventId.trim() : undefined;
+  const reqEpisodeId =
+    typeof req.body?.episodeId === 'string' && req.body.episodeId.trim()
+      ? req.body.episodeId.trim()
+      : typeof req.body?.episode?.episodeId === 'string'
+      ? req.body.episode.episodeId
+      : undefined;
+
   try {
     const {
       character,
@@ -8318,7 +8374,17 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
       }
     }
 
+    const usageTotalTokens =
+      typeof detailedProactive.usage?.totalTokens === 'number'
+        ? detailedProactive.usage.totalTokens
+        : typeof detailedProactive.usage?.promptTokens === 'number' &&
+          typeof detailedProactive.usage?.completionTokens === 'number'
+        ? detailedProactive.usage.promptTokens + detailedProactive.usage.completionTokens
+        : undefined;
+
     if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+      const durationMs = Date.now() - startTime;
+      const endpointType = proactiveCfg.apiProtocol === 'openai_compatible' ? 'chat_completions' : 'generate_content';
       return res.json({
         success: false,
         schemaError: true,
@@ -8327,6 +8393,33 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
         reasoningAvailable: proactiveReasoningAvailable,
         reasoningSource: proactiveReasoningSource,
         triggerType,
+        requestId,
+        usage: detailedProactive.usage,
+        tokenUsed: usageTotalTokens,
+        isRealTokens: Boolean(detailedProactive.isRealTokens),
+        apiLog: buildApiLogObject({
+          appName: '主动关怀提醒',
+          provider: proactiveCfg.providerType,
+          modelName: detailedProactive.modelUsed || selectedModel,
+          interfaceType: 'proactive-generate',
+          category: 'text_generation',
+          status: 'failed',
+          httpStatus: 200,
+          requestId,
+          durationMs,
+          usage: detailedProactive.usage,
+          isRealTokens: detailedProactive.isRealTokens,
+          errorType: 'SCHEMA_ERROR',
+          error: '模型返回非合法 JSON 结构，已安全拦截',
+          purpose: `主动消息生成 (${character?.name || 'AI'} · ${triggerType})`,
+          protocol: proactiveCfg.apiProtocol,
+          endpointType,
+          eventId: reqEventId,
+          episodeId: reqEpisodeId,
+          aiId: character?.id,
+          aiName: character?.name,
+          triggerType,
+        }),
       });
     }
 
@@ -8370,6 +8463,8 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
         : [];
 
     if (structuredAction === 'send' && messages.length === 0) {
+      const durationMs = Date.now() - startTime;
+      const endpointType = proactiveCfg.apiProtocol === 'openai_compatible' ? 'chat_completions' : 'generate_content';
       return res.json({
         success: false,
         schemaError: true,
@@ -8378,6 +8473,33 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
         reasoningAvailable: proactiveReasoningAvailable,
         reasoningSource: proactiveReasoningSource,
         triggerType,
+        requestId,
+        usage: detailedProactive.usage,
+        tokenUsed: usageTotalTokens,
+        isRealTokens: Boolean(detailedProactive.isRealTokens),
+        apiLog: buildApiLogObject({
+          appName: '主动关怀提醒',
+          provider: proactiveCfg.providerType,
+          modelName: detailedProactive.modelUsed || selectedModel,
+          interfaceType: 'proactive-generate',
+          category: 'text_generation',
+          status: 'failed',
+          httpStatus: 200,
+          requestId,
+          durationMs,
+          usage: detailedProactive.usage,
+          isRealTokens: detailedProactive.isRealTokens,
+          errorType: 'EMPTY_MESSAGE',
+          error: '模型返回 send 但缺少有效消息正文',
+          purpose: `主动消息生成 (${character?.name || 'AI'} · ${triggerType})`,
+          protocol: proactiveCfg.apiProtocol,
+          endpointType,
+          eventId: reqEventId,
+          episodeId: reqEpisodeId,
+          aiId: character?.id,
+          aiName: character?.name,
+          triggerType,
+        }),
       });
     }
 
@@ -8450,6 +8572,9 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
     const followUpAt = parsedJson.followUpAt ?? null;
     const candidateText = messages.join('\n');
 
+    const durationMs = Date.now() - startTime;
+    const endpointType = proactiveCfg.apiProtocol === 'openai_compatible' ? 'chat_completions' : 'generate_content';
+
     res.json({
       success: true,
       action: legacyAction,
@@ -8471,6 +8596,36 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
       reasoningAvailable: proactiveReasoningAvailable,
       reasoningSource: proactiveReasoningSource,
       triggerType,
+      requestId,
+      usage: detailedProactive.usage,
+      tokenUsed: usageTotalTokens,
+      isRealTokens: Boolean(detailedProactive.isRealTokens),
+      apiLog: buildApiLogObject({
+        appName: '主动关怀提醒',
+        provider: proactiveCfg.providerType,
+        modelName: detailedProactive.modelUsed || selectedModel,
+        interfaceType: 'proactive-generate',
+        category: 'text_generation',
+        status: 'success',
+        httpStatus: 200,
+        requestId,
+        durationMs,
+        usage: detailedProactive.usage,
+        isRealTokens: detailedProactive.isRealTokens,
+        purpose: `主动消息生成 (${character?.name || 'AI'} · ${triggerType})`,
+        protocol: proactiveCfg.apiProtocol,
+        endpointType,
+        headersReceived: true,
+        upstreamRequestSent: true,
+        reasoningAvailable: proactiveReasoningAvailable,
+        reasoningSource: proactiveReasoningSource,
+        reasoningCharCount: proactiveThinking.length,
+        eventId: reqEventId,
+        episodeId: reqEpisodeId,
+        aiId: character?.id,
+        aiName: character?.name,
+        triggerType,
+      }),
     });
   } catch (error: any) {
     const msg = String(error?.message || '');
@@ -8479,6 +8634,7 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
       return res.status(503).json({
         success: false,
         isServiceBusy: true,
+        requestId,
         error: '当前模型繁忙，请稍后重试',
       });
     }

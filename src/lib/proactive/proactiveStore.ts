@@ -5,14 +5,16 @@ import {
   ProactiveFollowUpStep,
   ProactiveRejectedAttempt,
   ProactiveAction,
+  ProactivePauseState,
 } from '../../types';
 import { clampAiPauseMinutes } from './proactiveSchema';
-import { parseUserBusyPauseIntent } from './proactiveBusyParser';
-export type { ProactiveSettings };
+import { parseUserBusyPauseIntent, isExplicitUserFreeIntent } from './proactiveBusyParser';
+export type { ProactiveSettings, ProactivePauseState };
 
 export const PROACTIVE_SETTINGS_KEY = 'phone_proactive_settings_v2';
 export const PROACTIVE_RUNTIME_STATE_KEY = 'phone_proactive_runtime_state_v2';
 export const PROACTIVE_EPISODES_KEY = 'phone_proactive_episodes_v1';
+export const PROACTIVE_PAUSE_STATE_KEY = 'phone_proactive_pause_state_v1';
 
 const MAX_EXECUTED_IDS = 300;
 
@@ -179,6 +181,61 @@ export function saveProactiveSettings(
   }
 }
 
+export function loadProactivePauseState(): ProactivePauseState | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(PROACTIVE_PAUSE_STATE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.pausedUntil === 'number' && parsed.pausedUntil > 0) {
+        return parsed as ProactivePauseState;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  const settings = loadProactiveSettings();
+  if (settings.pausedUntil && settings.pausedUntil > Date.now()) {
+    return {
+      pausedUntil: settings.pausedUntil,
+      reason: settings.pauseReason || '临时免打扰生效中',
+      createdAt: Date.now(),
+    };
+  }
+  return null;
+}
+
+export function getActiveProactivePauseState(nowMs: number = Date.now()): ProactivePauseState | null {
+  const settings = loadProactiveSettings();
+  const state = loadProactivePauseState();
+  const effectiveUntil = Math.max(settings.pausedUntil || 0, state?.pausedUntil || 0);
+  if (!effectiveUntil || effectiveUntil <= nowMs) {
+    return null;
+  }
+  return {
+    pausedUntil: effectiveUntil,
+    reason: state?.reason || settings.pauseReason || '临时免打扰生效中',
+    sourceMessageId: state?.sourceMessageId,
+    sourceAiId: state?.sourceAiId,
+    createdAt: state?.createdAt || nowMs,
+    updatedAt: state?.updatedAt || nowMs,
+    category: state?.category,
+  };
+}
+
+export function saveProactivePauseState(state: ProactivePauseState | null): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    if (!state || !state.pausedUntil || state.pausedUntil <= 0) {
+      localStorage.removeItem(PROACTIVE_PAUSE_STATE_KEY);
+    } else {
+      localStorage.setItem(PROACTIVE_PAUSE_STATE_KEY, JSON.stringify(state));
+    }
+  } catch (e) {
+    console.error('Failed to save proactive pause state', e);
+  }
+}
+
 /**
  * Apply AI-requested temporary DND (clamped to 15 min .. 24h).
  * NEVER shortens an already-longer active pausedUntil!
@@ -186,19 +243,34 @@ export function saveProactiveSettings(
 export function applyAiTemporaryPause(
   rawMinutes: number,
   reason: string = 'AI开启临时免打扰',
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  meta?: { sourceMessageId?: string; sourceAiId?: string; category?: ProactivePauseState['category'] }
 ): { applied: boolean; pausedUntil?: number; clampedMinutes: number } {
   const clampedMinutes = clampAiPauseMinutes(rawMinutes);
   if (clampedMinutes <= 0) {
     return { applied: false, clampedMinutes: 0 };
   }
   const settings = loadProactiveSettings();
+  const prevState = loadProactivePauseState();
   const targetUntil = nowMs + clampedMinutes * 60000;
-  const existing = settings.pausedUntil && settings.pausedUntil > nowMs ? settings.pausedUntil : 0;
+  const existing = Math.max(
+    settings.pausedUntil && settings.pausedUntil > nowMs ? settings.pausedUntil : 0,
+    prevState?.pausedUntil && prevState.pausedUntil > nowMs ? prevState.pausedUntil : 0
+  );
 
   if (targetUntil <= existing) {
     return { applied: false, pausedUntil: existing, clampedMinutes };
   }
+
+  saveProactivePauseState({
+    pausedUntil: targetUntil,
+    reason,
+    sourceMessageId: meta?.sourceMessageId,
+    sourceAiId: meta?.sourceAiId,
+    createdAt: prevState && existing > nowMs ? prevState.createdAt : nowMs,
+    updatedAt: nowMs,
+    category: meta?.category || 'ai_inferred',
+  });
 
   saveProactiveSettings({
     ...settings,
@@ -216,27 +288,44 @@ export function applyAiTemporaryPause(
 export function applyUserTemporaryPause(
   targetUntilMs: number,
   reason: string = '用户开启临时免打扰',
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  meta?: { sourceMessageId?: string; sourceAiId?: string; category?: ProactivePauseState['category'] }
 ): { applied: boolean; pausedUntil?: number } {
   if (!Number.isFinite(targetUntilMs) || targetUntilMs <= nowMs) {
     return { applied: false };
   }
   const settings = loadProactiveSettings();
-  const existing = settings.pausedUntil && settings.pausedUntil > nowMs ? settings.pausedUntil : 0;
+  const prevState = loadProactivePauseState();
+  const existing = Math.max(
+    settings.pausedUntil && settings.pausedUntil > nowMs ? settings.pausedUntil : 0,
+    prevState?.pausedUntil && prevState.pausedUntil > nowMs ? prevState.pausedUntil : 0
+  );
   const nextUntil = Math.max(existing, targetUntilMs);
+  const finalReason = nextUntil === targetUntilMs ? reason : settings.pauseReason || prevState?.reason || reason;
+
+  saveProactivePauseState({
+    pausedUntil: nextUntil,
+    reason: finalReason,
+    sourceMessageId: meta?.sourceMessageId || prevState?.sourceMessageId,
+    sourceAiId: meta?.sourceAiId || prevState?.sourceAiId,
+    createdAt: prevState && existing > nowMs ? prevState.createdAt : nowMs,
+    updatedAt: nowMs,
+    category: meta?.category || prevState?.category || 'busy',
+  });
 
   saveProactiveSettings({
     ...settings,
     pausedUntil: nextUntil,
-    pauseReason: nextUntil === targetUntilMs ? reason : settings.pauseReason || reason,
+    pauseReason: finalReason,
   });
   return { applied: nextUntil === targetUntilMs, pausedUntil: nextUntil };
 }
 
 /**
- * Manually clear temporary DND early (only via explicit user action in Settings).
+ * Manually clear temporary DND early (via explicit user action in Settings or explicit free phrase in chat).
  */
 export function clearTemporaryPause(): void {
+  saveProactivePauseState(null);
   const settings = loadProactiveSettings();
   saveProactiveSettings(
     {
@@ -864,17 +953,26 @@ export function settleActiveEpisodeByUserMessage(
     }
   }
 
-  // Parse user message for busy/work/sleep/explicit temporary pause intent
+  // Parse user message for busy/work/sleep/explicit temporary pause or explicit free/unlock intent
   if (typeof userText === 'string' && userText.trim().length > 0) {
-    const busyIntent = parseUserBusyPauseIntent(userText, timestamp);
-    if (busyIntent.matched && busyIntent.pauseUntilMs) {
-      applyUserTemporaryPause(
-        busyIntent.pauseUntilMs,
-        busyIntent.reason || '用户表示暂时没空',
-        timestamp
-      );
-    } else if (settled) {
-      notifyProactiveStateMutated();
+    if (isExplicitUserFreeIntent(userText)) {
+      clearTemporaryPause();
+    } else {
+      const busyIntent = parseUserBusyPauseIntent(userText, timestamp);
+      if (busyIntent.matched && busyIntent.pauseUntilMs) {
+        applyUserTemporaryPause(
+          busyIntent.pauseUntilMs,
+          busyIntent.reason || '用户表示暂时没空',
+          timestamp,
+          {
+            sourceMessageId: userMessageId,
+            sourceAiId: characterId,
+            category: busyIntent.category || 'busy',
+          }
+        );
+      } else if (settled) {
+        notifyProactiveStateMutated();
+      }
     }
   } else if (settled) {
     notifyProactiveStateMutated();

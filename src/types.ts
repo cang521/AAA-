@@ -666,6 +666,22 @@ export interface ApiLog {
   hasMemoryOperations?: boolean;
   memoryOperationsCount?: number;
   hasLifeStatePatch?: boolean;
+  eventId?: string;
+  episodeId?: string;
+  messageIds?: string[];
+  aiId?: string;
+  aiName?: string;
+  triggerType?: string;
+}
+
+export interface ProactivePauseState {
+  pausedUntil: number;
+  reason: string;
+  sourceMessageId?: string;
+  sourceAiId?: string;
+  createdAt: number;
+  updatedAt?: number;
+  category?: 'work' | 'sleep' | 'meeting' | 'busy' | 'explicit_time' | 'ai_inferred' | 'manual';
 }
 
 export interface AppUsageDetail {
