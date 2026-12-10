@@ -32,13 +32,11 @@ export function createDrawResultFromPreset(preset: TheaterPreset): TheaterDrawRe
   const roleA: TheaterDrawRole = {
     name: deriveRoleName(preset.userRole?.name, roleAIdentity, '角色A'),
     description: roleAIdentity,
-    secretTemplate: preset.userRole?.secretTemplate || '',
   };
 
   const roleB: TheaterDrawRole = {
     name: deriveRoleName(preset.aiRole?.name, roleBIdentity, '角色B'),
     description: roleBIdentity,
-    secretTemplate: preset.aiRole?.secretTemplate || '',
   };
 
   return {
@@ -117,7 +115,7 @@ export function resolveDrawnRoleAssignment(
     avatar: '',
     gender: 'other',
     identity: selectedUserConfig.description,
-    secret: selectedUserConfig.secretTemplate || '',
+    secret: '',
     description: selectedUserConfig.description,
   };
 
@@ -127,7 +125,7 @@ export function resolveDrawnRoleAssignment(
     avatar: aiCharacter.avatar,
     gender: 'other',
     identity: aiTheaterIdentity,
-    secret: selectedAiConfig.secretTemplate || '',
+    secret: '',
     description: aiCharacter.persona,
   };
 
@@ -169,7 +167,7 @@ export function buildDrawnScenarioPrompt(params: {
   const initialSceneText = drawResult.initialScene || '两人于此相遇，故事悄然拉开帷幕。';
 
   return `你正在主持名为「小剧场」的沉浸式双人互动角色扮演游戏。
-请严格遵循以下最终确认的双方角色分配生成开局剧本设定与双盲秘密：
+请严格遵循以下最终确认的双方角色分配生成开局剧本设定：
 
 剧场主题：${drawResult.title}
 背景设定：${backgroundText}
@@ -178,11 +176,9 @@ export function buildDrawnScenarioPrompt(params: {
 初始场景：${initialSceneText}
 
 用户扮演：${resolvedUserRole.name}${selectedUserConfig.description && !resolvedUserRole.name.includes(selectedUserConfig.description) ? `（${selectedUserConfig.description}）` : ''}
-- 用户角色秘密模板：${resolvedUserRole.secret || '由你结合角色与当前局面补全一条隐秘动机'}
 
 AI扮演：${aiCharacter.name} 在本剧中饰演「${selectedAiConfig.name}」（${resolvedAiRole.identity}）
 - AI原生性格口吻：${aiCharacter.persona || '生动沉浸、有独立主见'}
-- AI角色秘密模板：${resolvedAiRole.secret || '由你结合角色与当前局面补全一条隐秘动机'}
 ${worldBookPrompt}
 【严格角色扮演边界】：
 1. 你（${aiCharacter.name}）本轮必须严格且仅扮演上述“AI扮演”的角色（${selectedAiConfig.name}），绝不能抢占或冒充“用户扮演”的角色（${resolvedUserRole.name}）。
@@ -198,11 +194,9 @@ ${worldBookPrompt}
   "currentTime": "${initialTimeText.replace(/"/g, '\\"')}",
   "currentLocation": "${initialLocationText.replace(/"/g, '\\"')}",
   "chapter": "第一章：命运的交汇",
-  "userSecret": "用户扮演角色（${resolvedUserRole.name}）在此次剧情中的核心隐藏秘密或动机（50-100字）",
-  "aiSecret": "AI扮演角色（${selectedAiConfig.name}）在此次剧情中的核心隐藏秘密或动机（50-100字）",
   "openingMessage": {
     "content": "AI所扮演角色（${selectedAiConfig.name}）的统一格式开场白：将（神态、动作、环境、氛围描写）放在全角括号（）内，与开场台词自然分段混排在同一个字符串中，不要替用户角色行动",
-    "thoughts": "AI所扮演角色此时内心的隐秘思绪（对自己秘密的盘算或对用户的暗中观察）"
+    "thoughts": "AI所扮演角色此时符合当前关系与人设的内心思绪"
   }
 }`;
 }

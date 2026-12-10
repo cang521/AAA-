@@ -136,7 +136,7 @@ export function resolveRoleAssignment(
     avatar: '',
     gender: userGender,
     identity: assignedToUser.identity,
-    secret: assignedToUser.secretTemplate,
+    secret: '',
     description: assignedToUser.identity,
   };
 
@@ -146,7 +146,7 @@ export function resolveRoleAssignment(
     avatar: aiCharacter.avatar,
     gender: aiGenderFinal,
     identity: assignedToAi.identity,
-    secret: assignedToAi.secretTemplate,
+    secret: '',
     description: aiCharacter.persona,
   };
 
@@ -220,7 +220,7 @@ function cleanAndParseJson<T = any>(rawText: string, contextDescription: string)
 }
 
 /**
- * 生成开局剧本与双盲秘密（统一单气泡开场白）
+ * 生成开局剧本（统一单气泡开场白）
  */
 export async function generateInitialTheaterScenario(
   character: AiCharacter,
@@ -275,7 +275,7 @@ export async function generateInitialTheaterScenario(
     userRole = legacyResolved.userRole;
     aiRole = legacyResolved.aiRole;
     prompt = `你正在主持名为「小剧场」的沉浸式双人互动角色扮演游戏。
-请根据以下预设、双方角色分配与人设，生成专属开局剧本设定与双方秘密。
+请根据以下预设、双方角色分配与人设，生成专属开局剧本设定。
 
 【预设标题】${preset.title}
 【预设分类】${preset.categoryName || preset.tags?.join('、') || '角色扮演'}
@@ -287,14 +287,12 @@ export async function generateInitialTheaterScenario(
 - 名字：${userRole.name}
 - 身份：${userRole.identity}
 - 性别：${userRole.gender === 'female' ? '女' : userRole.gender === 'male' ? '男' : '自定义'}
-- 秘密模板：${userRole.secret}
 
 【AI角色分配与性格】
 - 名字：${character.name}
 - 剧场身份：${aiRole.identity}
 - 性别：${aiRole.gender === 'female' ? '女' : aiRole.gender === 'male' ? '男' : '自定义'}
 - 原生性格口吻：${character.persona || '生动沉浸、有独立主见'}
-- 秘密模板：${aiRole.secret}
 ${worldBookPrompt}
 【生成任务】
 请生成具有文学质感、戏剧张力与互动的开场。要求返回严格的纯 JSON 格式：
@@ -305,11 +303,9 @@ ${worldBookPrompt}
   "currentTime": "${preset.initialTime || '暮色时分'}",
   "currentLocation": "${preset.initialLocation || '隐秘之地'}",
   "chapter": "第一章：命运的交汇",
-  "userSecret": "用户角色在此次剧情中的核心隐藏秘密或动机（50-100字）",
-  "aiSecret": "AI角色在此次剧情中的核心隐藏秘密或动机（50-100字）",
   "openingMessage": {
     "content": "AI角色的统一格式开场白：将（神态、动作、环境描写）包裹在全角括号（）内，与第一句开场台词自然分段混排在同一个字符串中",
-    "thoughts": "AI角色此时内心的隐秘思绪（对自己秘密的盘算或对用户的暗中观察）"
+    "thoughts": "AI角色此时符合当前关系与人设的内心思绪"
   }
 }`;
   }
@@ -363,15 +359,8 @@ ${worldBookPrompt}
 
   const parsed = cleanAndParseJson(data.text, '开局剧本解析');
 
-  const finalUserRole: TheaterRole = {
-    ...userRole,
-    secret: parsed.userSecret || userRole.secret,
-  };
-
-  const finalAiRole: TheaterRole = {
-    ...aiRole,
-    secret: parsed.aiSecret || aiRole.secret,
-  };
+  const finalUserRole: TheaterRole = { ...userRole, secret: '' };
+  const finalAiRole: TheaterRole = { ...aiRole, secret: '' };
 
   const unifiedOpeningText = buildUnifiedTheaterReplyText(
     parsed.openingMessage?.content,
@@ -501,7 +490,6 @@ export async function sendTheaterChatMessage(
 【AI扮演的角色】
 - 名字：${resolvedAiRole.name}
 - 剧场身份：${resolvedAiRole.identity}
-- 你的专属隐秘秘密与动机：${resolvedAiRole.secret}
 - 角色原本人设与说话风格：${characterPersona}
 
 【用户扮演的角色】
