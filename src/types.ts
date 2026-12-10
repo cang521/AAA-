@@ -1758,7 +1758,6 @@ export interface TheaterPresetRoleConfig {
   name?: string;
   identity: string;
   gender: TheaterGender;
-  secretTemplate: string;
   roleType?: 'user' | 'ai' | 'both';
 }
 
@@ -1782,7 +1781,6 @@ export interface TheaterPreset {
 export interface TheaterDrawRole {
   name: string;
   description: string;
-  secretTemplate?: string;
 }
 
 export interface TheaterDrawResult {
