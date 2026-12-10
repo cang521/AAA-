@@ -30,9 +30,7 @@ export const TheaterCreateCustomModal: React.FC<TheaterCreateCustomModalProps> =
   const [summary, setSummary] = useState<string>('');
   const [worldBackground, setWorldBackground] = useState<string>('');
   const [userRoleIdentity, setUserRoleIdentity] = useState<string>('');
-  const [userSecret, setUserSecret] = useState<string>('');
   const [aiRoleIdentity, setAiRoleIdentity] = useState<string>('');
-  const [aiSecret, setAiSecret] = useState<string>('');
   const [aiGender, setAiGender] = useState<'female' | 'male' | 'any'>('any');
   const [initialScene, setInitialScene] = useState<string>('');
   const [initialTime, setInitialTime] = useState<string>('黄昏');
@@ -64,13 +62,11 @@ export const TheaterCreateCustomModal: React.FC<TheaterCreateCustomModalProps> =
         name: userNickname,
         identity: userRoleIdentity.trim() || '自定义角色',
         gender: 'any',
-        secretTemplate: userSecret.trim() || '怀揣着只有自己知晓的隐秘真相。',
         roleType: 'both',
       },
       aiRole: {
         identity: aiRoleIdentity.trim() || '神秘同行者',
         gender: aiGender === 'any' ? (activeCharacter.gender === 'female' ? 'female' : 'male') : aiGender,
-        secretTemplate: aiSecret.trim() || '在本次剧场中抱有不可告人的初衷。',
         roleType: 'both',
       },
       worldBackground: worldBackground.trim(),
@@ -102,7 +98,7 @@ export const TheaterCreateCustomModal: React.FC<TheaterCreateCustomModalProps> =
             </div>
             <div>
               <h2 className="text-base sm:text-lg font-bold text-slate-800 dark:text-zinc-100">✍️ 自定义剧场</h2>
-              <p className="text-xs text-slate-500 dark:text-zinc-400">设定专属双人关系、世界背景与开局秘密</p>
+              <p className="text-xs text-slate-500 dark:text-zinc-400">设定专属双人关系、世界背景与初始场景</p>
             </div>
           </div>
           <button
@@ -200,7 +196,7 @@ export const TheaterCreateCustomModal: React.FC<TheaterCreateCustomModalProps> =
               </div>
             </div>
 
-            {/* Dual Identity & Secrets */}
+            {/* Dual Identity */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
               <div className="p-3.5 rounded-2xl bg-sky-50/40 dark:bg-zinc-900 border border-sky-100 dark:border-zinc-800 space-y-2">
                 <span className="text-xs font-bold text-sky-700 dark:text-sky-400 block">你的角色设定</span>
@@ -210,13 +206,6 @@ export const TheaterCreateCustomModal: React.FC<TheaterCreateCustomModalProps> =
                   value={userRoleIdentity}
                   onChange={e => setUserRoleIdentity(e.target.value)}
                   className="w-full px-3 py-1.5 rounded-lg border border-sky-100 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs"
-                />
-                <textarea
-                  rows={2}
-                  placeholder="你的秘密/真实目的（如：其实是为了替师门复仇）"
-                  value={userSecret}
-                  onChange={e => setUserSecret(e.target.value)}
-                  className="w-full px-3 py-1.5 rounded-lg border border-sky-100 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs resize-none"
                 />
               </div>
 
@@ -228,13 +217,6 @@ export const TheaterCreateCustomModal: React.FC<TheaterCreateCustomModalProps> =
                   value={aiRoleIdentity}
                   onChange={e => setAiRoleIdentity(e.target.value)}
                   className="w-full px-3 py-1.5 rounded-lg border border-sky-100 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs"
-                />
-                <textarea
-                  rows={2}
-                  placeholder="AI的隐秘目的或心防（模型会据此进行双盲推演）"
-                  value={aiSecret}
-                  onChange={e => setAiSecret(e.target.value)}
-                  className="w-full px-3 py-1.5 rounded-lg border border-sky-100 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs resize-none"
                 />
               </div>
             </div>

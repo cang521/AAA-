@@ -664,7 +664,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
           <div className="w-full max-w-md bg-white dark:bg-zinc-900 rounded-3xl p-6 shadow-2xl border border-[#CFE8F7] dark:border-zinc-800 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-extrabold text-[#24445C] dark:text-zinc-100 flex items-center gap-2">
-                <Shield className="w-5 h-5 text-[#3182CE]" /> 双人角色设定与秘密档案
+                <Shield className="w-5 h-5 text-[#3182CE]" /> 双人角色设定
               </h3>
               <button
                 type="button"
@@ -684,10 +684,6 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
                   <strong>身份：</strong>
                   {resolvedUserRole.identity}
                 </div>
-                <div className="text-xs text-[#6F8798] dark:text-zinc-400 leading-relaxed">
-                  <strong>你的隐藏秘密：</strong>
-                  {resolvedUserRole.secret}
-                </div>
               </div>
 
               <div className="p-4 rounded-2xl bg-[#F6FBFF] dark:bg-zinc-950 border border-[#CFE8F7] dark:border-zinc-800 space-y-1.5">
@@ -697,10 +693,6 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
                 <div className="text-xs text-[#24445C] dark:text-zinc-300">
                   <strong>身份：</strong>
                   {resolvedAiRole.identity}
-                </div>
-                <div className="text-xs text-[#6F8798] dark:text-zinc-400 leading-relaxed">
-                  <strong>AI 隐秘动机：</strong>
-                  {resolvedAiRole.secret}
                 </div>
               </div>
             </div>

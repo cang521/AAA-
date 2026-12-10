@@ -189,7 +189,7 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
         {isInitializing && (
           <div className="p-6 rounded-3xl bg-white dark:bg-zinc-900 border border-[#CFE8F7] dark:border-zinc-800 flex items-center justify-center gap-3 text-sm font-bold text-[#2B6CB0] dark:text-sky-400 shadow-md animate-pulse">
             <RefreshCw className="w-5 h-5 animate-spin text-[#3182CE]" />
-            <span>AI 正在构思属于你们的世界与双盲秘密...</span>
+            <span>AI 正在构思属于你们的世界与初始场景...</span>
           </div>
         )}
 
