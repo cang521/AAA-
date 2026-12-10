@@ -1,14 +1,19 @@
 import React, { useState } from 'react';
-import { AiCharacter, TheaterPreset } from '../../../types';
+import { AiCharacter, TheaterDrawResult, TheaterPreset } from '../../../types';
 import { BUILTIN_THEATER_PRESETS } from '../../../lib/theater/theaterPresets';
 import { validateGenderCompatibility } from '../../../lib/theater/theaterEngine';
-import { Search, Sparkles, ShieldAlert, BookOpen, Users, Compass, ArrowRight, X } from 'lucide-react';
+import { Search, Sparkles, ShieldAlert, BookOpen, Users, Compass, ArrowRight, ArrowLeft, X } from 'lucide-react';
 
 interface TheaterCustomSelectModalProps {
   characters: AiCharacter[];
   userNickname: string;
   onClose: () => void;
-  onStartSession: (character: AiCharacter, preset: TheaterPreset) => void;
+  onStartSession: (
+    character: AiCharacter,
+    preset: TheaterPreset,
+    drawResult?: TheaterDrawResult,
+    conquestEnabled?: boolean
+  ) => void;
 }
 
 export const TheaterCustomSelectModal: React.FC<TheaterCustomSelectModalProps> = ({
@@ -22,6 +27,7 @@ export const TheaterCustomSelectModal: React.FC<TheaterCustomSelectModalProps> =
   const allPresets = BUILTIN_THEATER_PRESETS;
   const [selectedPreset, setSelectedPreset] = useState<TheaterPreset | null>(null);
   const [genderWarning, setGenderWarning] = useState<string | null>(null);
+  const [conquestEnabled, setConquestEnabled] = useState<boolean>(false);
 
   const activeCharacter = characters.find(c => c.id === selectedCharId) || characters[0];
 
@@ -55,7 +61,7 @@ export const TheaterCustomSelectModal: React.FC<TheaterCustomSelectModalProps> =
 
   const handleConfirmStart = () => {
     if (!selectedPreset || !activeCharacter) return;
-    onStartSession(activeCharacter, selectedPreset);
+    onStartSession(activeCharacter, selectedPreset, undefined, conquestEnabled);
   };
 
   return (
@@ -131,7 +137,7 @@ export const TheaterCustomSelectModal: React.FC<TheaterCustomSelectModalProps> =
         {/* Content Body: Continuous 1-70 List + Detail Panel */}
         <div className="flex-1 flex overflow-hidden">
           {/* Left: Continuous List of 70 Presets */}
-          <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-2.5 divide-y divide-transparent">
+          <div className={`${selectedPreset ? 'hidden md:block' : 'block'} flex-1 overflow-y-auto p-4 sm:p-5 space-y-2.5 divide-y divide-transparent`}>
             <div className="text-[11px] font-medium text-slate-400 px-1 pb-1">
               共有 {filteredPresets.length} 个剧场预设（连续编号 1—70）
             </div>
@@ -188,10 +194,17 @@ export const TheaterCustomSelectModal: React.FC<TheaterCustomSelectModalProps> =
             })}
           </div>
 
-          {/* Right: Selected Preset Inspector (Desktop) or Preview Bar */}
+          {/* Right: Selected Preset Inspector */}
           {selectedPreset && (
-            <div className="w-80 sm:w-96 border-l border-sky-100 dark:border-zinc-800 bg-sky-50/20 dark:bg-zinc-950 p-5 flex flex-col justify-between overflow-y-auto shrink-0">
+            <div className="w-full md:w-96 md:border-l border-sky-100 dark:border-zinc-800 bg-sky-50/20 dark:bg-zinc-950 p-5 flex flex-col justify-between overflow-y-auto shrink-0">
               <div className="space-y-4">
+                <button
+                  type="button"
+                  onClick={() => setSelectedPreset(null)}
+                  className="md:hidden inline-flex items-center gap-1 text-xs font-bold text-sky-600 dark:text-sky-400"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" /> 返回预设列表
+                </button>
                 <div>
                   <span className="text-xs font-bold font-mono text-sky-600 dark:text-sky-400">
                     PRESET #{selectedPreset.index || '01'}
@@ -233,9 +246,33 @@ export const TheaterCustomSelectModal: React.FC<TheaterCustomSelectModalProps> =
                     <span className="text-[11px] leading-relaxed">{genderWarning}</span>
                   </div>
                 )}
+
+                <div className="p-3 rounded-xl bg-white dark:bg-zinc-900 border border-sky-100 dark:border-zinc-800 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-800 dark:text-zinc-100">
+                      攻略模式：{conquestEnabled ? '开启' : '关闭'}
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-zinc-400">
+                      默认关闭，开启后启用攻略数值与策略
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={conquestEnabled}
+                    onClick={() => setConquestEnabled((prev) => !prev)}
+                    className={`px-3 py-1 rounded-xl text-[11px] font-bold shrink-0 transition border ${
+                      conquestEnabled
+                        ? 'bg-sky-500 text-white border-sky-500'
+                        : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300 border-slate-200 dark:border-zinc-700'
+                    }`}
+                  >
+                    {conquestEnabled ? '已开启' : '关闭'}
+                  </button>
+                </div>
               </div>
 
-              <div className="pt-4 border-t border-sky-100 dark:border-zinc-800">
+              <div className="pt-4 border-t border-sky-100 dark:border-zinc-800 mt-4">
                 <button
                   onClick={handleConfirmStart}
                   className="w-full py-3.5 rounded-2xl bg-sky-500 hover:bg-sky-600 text-white font-bold text-sm shadow-md shadow-sky-500/20 transition flex items-center justify-center gap-2"

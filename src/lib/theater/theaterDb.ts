@@ -96,6 +96,22 @@ function loadTheaterSessionsFromLocalStorage(): TheaterSession[] {
 }
 
 export async function deleteTheaterSessionFromDb(sessionId: string): Promise<void> {
+  // Always clean fallback storage if present
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem('theater_sessions_fallback');
+      if (raw) {
+        const list = JSON.parse(raw);
+        if (Array.isArray(list)) {
+          const next = list.filter((s: any) => s?.id !== sessionId);
+          localStorage.setItem('theater_sessions_fallback', JSON.stringify(next));
+        }
+      }
+    }
+  } catch (e) {
+    console.warn('Failed to clean theater fallback storage:', e);
+  }
+
   try {
     const db = await openTheaterDb();
     return new Promise((resolve, reject) => {

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { AiCharacter, TheaterPreset } from '../../../types';
+import { AiCharacter, TheaterDrawResult, TheaterPreset } from '../../../types';
 import { loadCustomPresetsFromDb, saveCustomPresetToDb, deleteCustomPresetFromDb } from '../../../lib/theater/theaterDb';
 import { BookPlus, Users, Sparkles, X, Plus, Trash2, ArrowRight, Compass } from 'lucide-react';
 
@@ -7,7 +7,12 @@ interface TheaterCreateCustomModalProps {
   characters: AiCharacter[];
   userNickname: string;
   onClose: () => void;
-  onStartSession: (character: AiCharacter, preset: TheaterPreset) => void;
+  onStartSession: (
+    character: AiCharacter,
+    preset: TheaterPreset,
+    drawResult?: TheaterDrawResult,
+    conquestEnabled?: boolean
+  ) => void;
 }
 
 export const TheaterCreateCustomModal: React.FC<TheaterCreateCustomModalProps> = ({
@@ -33,6 +38,7 @@ export const TheaterCreateCustomModal: React.FC<TheaterCreateCustomModalProps> =
   const [initialTime, setInitialTime] = useState<string>('黄昏');
   const [initialLocation, setInitialLocation] = useState<string>('静谧走廊');
   const [tagsInput, setTagsInput] = useState<string>('原创, 专属');
+  const [conquestEnabled, setConquestEnabled] = useState<boolean>(false);
 
   const activeCharacter = characters.find(c => c.id === selectedCharId) || characters[0];
 
@@ -76,7 +82,7 @@ export const TheaterCreateCustomModal: React.FC<TheaterCreateCustomModalProps> =
     };
 
     await saveCustomPresetToDb(newPreset);
-    onStartSession(activeCharacter, newPreset);
+    onStartSession(activeCharacter, newPreset, undefined, conquestEnabled);
   };
 
   const handleDeleteCustom = async (presetId: string) => {
@@ -294,6 +300,31 @@ export const TheaterCreateCustomModal: React.FC<TheaterCreateCustomModalProps> =
               </div>
             </div>
 
+            {/* Conquest Mode Toggle */}
+            <div className="p-3.5 rounded-2xl bg-sky-50/40 dark:bg-zinc-900 border border-sky-100 dark:border-zinc-800 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-slate-800 dark:text-zinc-100">
+                  攻略模式：{conquestEnabled ? '开启' : '关闭'}
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
+                  开启后启用独立攻略数值、策略推进与攻略完成弹窗（默认关闭）
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={conquestEnabled}
+                onClick={() => setConquestEnabled((prev) => !prev)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold shrink-0 transition border ${
+                  conquestEnabled
+                    ? 'bg-sky-500 text-white border-sky-500 shadow-sm'
+                    : 'bg-white dark:bg-zinc-800 text-slate-600 dark:text-zinc-300 border-slate-200 dark:border-zinc-700'
+                }`}
+              >
+                {conquestEnabled ? '已开启' : '关闭'}
+              </button>
+            </div>
+
             {/* Submit */}
             <div className="pt-3 border-t border-sky-100 dark:border-zinc-800 flex justify-end gap-3">
               <button
@@ -316,6 +347,24 @@ export const TheaterCreateCustomModal: React.FC<TheaterCreateCustomModalProps> =
         ) : (
           /* Manage existing custom presets */
           <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-3">
+            <div className="p-3 rounded-2xl bg-sky-50/40 dark:bg-zinc-900 border border-sky-100 dark:border-zinc-800 flex items-center justify-between gap-3">
+              <span className="text-xs font-bold text-slate-700 dark:text-zinc-200">
+                开局攻略模式：{conquestEnabled ? '开启' : '关闭'}
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={conquestEnabled}
+                onClick={() => setConquestEnabled((prev) => !prev)}
+                className={`px-3 py-1 rounded-xl text-xs font-bold shrink-0 transition border ${
+                  conquestEnabled
+                    ? 'bg-sky-500 text-white border-sky-500'
+                    : 'bg-white dark:bg-zinc-800 text-slate-600 dark:text-zinc-300 border-slate-200 dark:border-zinc-700'
+                }`}
+              >
+                {conquestEnabled ? '已开启' : '关闭'}
+              </button>
+            </div>
             {existingCustom.map(preset => (
               <div
                 key={preset.id}
@@ -331,7 +380,7 @@ export const TheaterCreateCustomModal: React.FC<TheaterCreateCustomModalProps> =
 
                 <div className="flex items-center gap-2 shrink-0">
                   <button
-                    onClick={() => onStartSession(activeCharacter, preset)}
+                    onClick={() => onStartSession(activeCharacter, preset, undefined, conquestEnabled)}
                     className="px-3 py-1.5 rounded-xl bg-sky-500 text-white text-xs font-bold hover:bg-sky-600 transition flex items-center gap-1"
                   >
                     开始 <ArrowRight className="w-3 h-3" />

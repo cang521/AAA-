@@ -7,15 +7,18 @@ import { FolderArchive, Play, Trash2, Clock, Sparkles, BookOpen, Heart, X } from
 interface TheaterArchivesViewProps {
   onClose: () => void;
   onSelectSession: (session: TheaterSession) => void;
+  onSessionDeleted?: (sessionId: string) => void;
 }
 
 export const TheaterArchivesView: React.FC<TheaterArchivesViewProps> = ({
   onClose,
   onSelectSession,
+  onSessionDeleted,
 }) => {
   const [sessions, setSessions] = useState<TheaterSession[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [memoirModalSession, setMemoirModalSession] = useState<TheaterSession | null>(null);
+  const [pendingDeleteSession, setPendingDeleteSession] = useState<TheaterSession | null>(null);
 
   useEffect(() => {
     loadTheaterSessionsFromDb().then(list => {
@@ -24,11 +27,18 @@ export const TheaterArchivesView: React.FC<TheaterArchivesViewProps> = ({
     });
   }, []);
 
-  const handleDelete = async (e: React.MouseEvent, id: string) => {
+  const handleRequestDelete = (e: React.MouseEvent, targetSession: TheaterSession) => {
     e.stopPropagation();
-    if (!confirm('确定要删除该剧场存档吗？删除后将无法恢复。')) return;
+    setPendingDeleteSession(targetSession);
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!pendingDeleteSession) return;
+    const id = pendingDeleteSession.id;
     await deleteTheaterSessionFromDb(id);
-    setSessions(sessions.filter(s => s.id !== id));
+    setSessions(prev => prev.filter(s => s.id !== id));
+    setPendingDeleteSession(null);
+    onSessionDeleted?.(id);
   };
 
   return (
@@ -87,6 +97,13 @@ export const TheaterArchivesView: React.FC<TheaterArchivesViewProps> = ({
                       <span className="text-xs text-rose-500 flex items-center gap-1 font-bold">
                         <Heart className="w-3 h-3 fill-rose-500" /> 亲密度 {session.intimacy}
                       </span>
+                      {session.conquestState?.enabled && (
+                        <span className="px-2 py-0.5 rounded-full bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 text-[10px] font-bold">
+                          {session.conquestState.missionCompleted
+                            ? '攻略已完成'
+                            : `攻略 ${session.conquestState.stats.strategyProgress}/100`}
+                        </span>
+                      )}
                     </div>
 
                     <h3 className="text-sm font-bold text-slate-800 dark:text-zinc-100 group-hover:text-sky-600 transition truncate">
@@ -119,9 +136,10 @@ export const TheaterArchivesView: React.FC<TheaterArchivesViewProps> = ({
                       <Play className="w-3.5 h-3.5 fill-white" /> {isEnded ? '回顾' : '继续'}
                     </button>
                     <button
-                      onClick={(e) => handleDelete(e, session.id)}
+                      onClick={(e) => handleRequestDelete(e, session)}
                       className="w-8 h-8 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 dark:bg-rose-950/40 flex items-center justify-center transition"
                       title="删除存档"
+                      aria-label={`删除存档 ${session.title}`}
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -160,6 +178,43 @@ export const TheaterArchivesView: React.FC<TheaterArchivesViewProps> = ({
                 className="px-5 py-2.5 rounded-xl bg-sky-500 text-white text-xs font-bold hover:bg-sky-600 transition shadow-sm"
               >
                 关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {pendingDeleteSession && (
+        <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn">
+          <div className="w-full max-w-sm bg-white dark:bg-zinc-900 rounded-3xl p-5 shadow-2xl border border-sky-100 dark:border-zinc-800 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-slate-800 dark:text-zinc-100">确认删除剧场存档</h3>
+              <button
+                type="button"
+                onClick={() => setPendingDeleteSession(null)}
+                className="w-7 h-7 rounded-full bg-slate-100 dark:bg-zinc-800 flex items-center justify-center text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-zinc-300 leading-relaxed">
+              删除后，本次剧情、消息记录及攻略数据将无法恢复，是否继续？
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteSession(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-500 dark:text-zinc-300"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDelete}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition"
+              >
+                确认删除
               </button>
             </div>
           </div>

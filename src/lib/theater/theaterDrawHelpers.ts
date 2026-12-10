@@ -6,6 +6,7 @@ import type {
   TheaterRole,
   TheaterSession,
 } from '../../types';
+import { normalizeConquestState } from './theaterConquest';
 
 function deriveRoleName(explicitName: string | undefined, identity: string, fallback: string): string {
   const cleanExplicit = typeof explicitName === 'string' ? explicitName.trim() : '';
@@ -200,8 +201,7 @@ ${worldBookPrompt}
   "userSecret": "用户扮演角色（${resolvedUserRole.name}）在此次剧情中的核心隐藏秘密或动机（50-100字）",
   "aiSecret": "AI扮演角色（${selectedAiConfig.name}）在此次剧情中的核心隐藏秘密或动机（50-100字）",
   "openingMessage": {
-    "text": "AI所扮演角色（${selectedAiConfig.name}）的第一句开场白台词（严格契合人设、身份与语气，避免机械套话）",
-    "action": "AI所扮演角色的神态、眼神、肢体动作描写（不要替用户角色行动）",
+    "content": "AI所扮演角色（${selectedAiConfig.name}）的统一格式开场白：将（神态、动作、环境、氛围描写）放在全角括号（）内，与开场台词自然分段混排在同一个字符串中，不要替用户角色行动",
     "thoughts": "AI所扮演角色此时内心的隐秘思绪（对自己秘密的盘算或对用户的暗中观察）"
   }
 }`;
@@ -261,5 +261,6 @@ export function normalizeTheaterSession(session: TheaterSession): TheaterSession
     characterId: session.selectedAiId || session.characterId,
     userRole,
     aiRole,
+    conquestState: normalizeConquestState(session.conquestState),
   };
 }

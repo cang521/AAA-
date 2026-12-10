@@ -1825,6 +1825,43 @@ export interface TheaterItem {
   description: string;
 }
 
+export interface TheaterConquestStats {
+  strategyProgress: number; // 攻略值 0..100
+  favor: number;            // 好感 0..100
+  trust: number;            // 信任 0..100
+  disgust: number;          // 厌恶 0..100
+  guard: number;            // 戒备 0..100
+}
+
+export type TheaterConquestLogSource =
+  | 'system_init'
+  | 'user_manual'
+  | 'plot_change'
+  | 'mission_completed';
+
+export interface TheaterConquestLogEntry {
+  id: string;
+  timestamp: number;
+  source: TheaterConquestLogSource;
+  summary: string;
+  reason?: string;
+  beforeStats?: TheaterConquestStats;
+  afterStats?: TheaterConquestStats;
+}
+
+export interface TheaterConquestState {
+  enabled: boolean;
+  initialStats: TheaterConquestStats;
+  stats: TheaterConquestStats;
+  preTurnStatsSnapshot?: TheaterConquestStats | null;
+  preTurnMissionCompleted?: boolean;
+  preTurnMissionCompletedAt?: number;
+  currentStrategy?: string;
+  missionCompleted: boolean;
+  missionCompletedAt?: number;
+  logs: TheaterConquestLogEntry[];
+}
+
 export interface TheaterSession {
   id: string;
   characterId: string;
@@ -1848,6 +1885,7 @@ export interface TheaterSession {
   tasks: TheaterTask[];
   inventory: TheaterItem[];
   intimacy: number;
+  conquestState?: TheaterConquestState;
   status: 'playing' | 'paused' | 'ended';
   memoirSummary?: string;
   lastError?: {

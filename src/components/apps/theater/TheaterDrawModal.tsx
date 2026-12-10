@@ -11,7 +11,8 @@ interface TheaterDrawModalProps {
   onStartSession: (
     character: AiCharacter,
     preset: TheaterPreset,
-    drawResult?: TheaterDrawResult
+    drawResult?: TheaterDrawResult,
+    conquestEnabled?: boolean
   ) => void;
 }
 
@@ -27,6 +28,7 @@ export const TheaterDrawModal: React.FC<TheaterDrawModalProps> = ({
   } | null>(null);
   const [isDrawing, setIsDrawing] = useState<boolean>(false);
   const [hasRedrawn, setHasRedrawn] = useState<boolean>(false);
+  const [conquestEnabled, setConquestEnabled] = useState<boolean>(false);
 
   const activeCharacter = characters.find((c) => c.id === selectedCharId) || characters[0];
 
@@ -74,7 +76,7 @@ export const TheaterDrawModal: React.FC<TheaterDrawModalProps> = ({
     if (drawResult.userRoleKey !== 'A' && drawResult.userRoleKey !== 'B') {
       return;
     }
-    onStartSession(activeCharacter, preset, drawResult);
+    onStartSession(activeCharacter, preset, drawResult, conquestEnabled);
   };
 
   const drawResult = drawnState?.drawResult || null;
@@ -317,6 +319,31 @@ export const TheaterDrawModal: React.FC<TheaterDrawModalProps> = ({
                     })}
                   </div>
                 </div>
+              </div>
+
+              {/* Conquest Mode Toggle (Default OFF) */}
+              <div className="p-3.5 rounded-2xl bg-white dark:bg-zinc-900 border border-sky-100 dark:border-zinc-800 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-800 dark:text-zinc-100 flex items-center gap-1.5">
+                    <span>攻略模式：{conquestEnabled ? '开启' : '关闭'}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
+                    开启后将启用独立攻略数值、策略推进与攻略完成弹窗（默认关闭）
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={conquestEnabled}
+                  onClick={() => setConquestEnabled((prev) => !prev)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold shrink-0 transition border ${
+                    conquestEnabled
+                      ? 'bg-sky-500 text-white border-sky-500 shadow-sm'
+                      : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300 border-slate-200 dark:border-zinc-700'
+                  }`}
+                >
+                  {conquestEnabled ? '已开启' : '关闭'}
+                </button>
               </div>
 
               {/* Action Buttons */}

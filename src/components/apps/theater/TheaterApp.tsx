@@ -1,16 +1,21 @@
 import React, { useState, useEffect } from 'react';
 import { AiCharacter, TheaterDrawResult, TheaterPreset, TheaterSession } from '../../../types';
 import { loadCharactersFromStorage } from '../../../lib/characterPersistence';
-import { loadTheaterSessionsFromDb, saveTheaterSessionToDb } from '../../../lib/theater/theaterDb';
+import {
+  deleteTheaterSessionFromDb,
+  loadTheaterSessionsFromDb,
+  saveTheaterSessionToDb,
+} from '../../../lib/theater/theaterDb';
 import { generateInitialTheaterScenario } from '../../../lib/theater/theaterEngine';
 import { normalizeTheaterSession } from '../../../lib/theater/theaterDrawHelpers';
+import { createInitialConquestState } from '../../../lib/theater/theaterConquest';
 import { TheaterDrawModal } from './TheaterDrawModal';
 import { TheaterCustomSelectModal } from './TheaterCustomSelectModal';
 import { TheaterCreateCustomModal } from './TheaterCreateCustomModal';
 import { TheaterArchivesView } from './TheaterArchivesView';
 import { TheaterGamePlayView } from './TheaterGamePlayView';
 import {
-  Shuffle, FolderArchive, Play, ArrowLeft, Drama, BookPlus, Sparkles, RefreshCw
+  Shuffle, FolderArchive, Play, ArrowLeft, Drama, BookPlus, RefreshCw, Trash2, X
 } from 'lucide-react';
 
 interface TheaterAppProps {
@@ -28,19 +33,34 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
   const [recentSessions, setRecentSessions] = useState<TheaterSession[]>([]);
   const [isInitializing, setIsInitializing] = useState<boolean>(false);
   const [initError, setInitError] = useState<string | null>(null);
+  const [pendingDeleteSession, setPendingDeleteSession] = useState<TheaterSession | null>(null);
+
+  const refreshRecentSessions = () => {
+    loadTheaterSessionsFromDb().then(list => {
+      setRecentSessions(list.filter(s => s.status === 'playing').map(normalizeTheaterSession));
+    });
+  };
 
   useEffect(() => {
     const chars = loadCharactersFromStorage();
     setCharacters(chars);
-    loadTheaterSessionsFromDb().then(list => {
-      setRecentSessions(list.filter(s => s.status === 'playing').map(normalizeTheaterSession));
-    });
+    refreshRecentSessions();
   }, []);
+
+  const handleConfirmDeleteRecent = async () => {
+    if (!pendingDeleteSession) return;
+    const targetId = pendingDeleteSession.id;
+    await deleteTheaterSessionFromDb(targetId);
+    setRecentSessions(prev => prev.filter(s => s.id !== targetId));
+    setPendingDeleteSession(null);
+    refreshRecentSessions();
+  };
 
   const handleStartSession = async (
     character: AiCharacter,
     preset: TheaterPreset,
-    drawResult?: TheaterDrawResult
+    drawResult?: TheaterDrawResult,
+    conquestEnabled: boolean = false
   ) => {
     setShowDrawModal(false);
     setShowCustomModal(false);
@@ -85,12 +105,14 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
         tasks: [],
         inventory: [],
         intimacy: 50,
+        conquestState: createInitialConquestState(Boolean(conquestEnabled)),
         status: 'playing',
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
 
       await saveTheaterSessionToDb(newSession);
+      refreshRecentSessions();
       setActiveSession(normalizeTheaterSession(newSession));
     } catch (e: any) {
       console.warn('Failed to initialize session:', e);
@@ -107,11 +129,14 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
         characters={characters}
         onBack={() => {
           setActiveSession(null);
-          loadTheaterSessionsFromDb().then(list => {
-            setRecentSessions(list.filter(s => s.status === 'playing').map(normalizeTheaterSession));
-          });
+          refreshRecentSessions();
         }}
         onUpdateSession={(updated) => setActiveSession(updated)}
+        onDeletedSession={(deletedId) => {
+          setActiveSession(null);
+          setRecentSessions(prev => prev.filter(s => s.id !== deletedId));
+          refreshRecentSessions();
+        }}
       />
     );
   }
@@ -197,8 +222,22 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
                         {session.currentLocation} · {session.currentTime}
                       </div>
                     </div>
-                    <div className="w-10 h-10 rounded-xl bg-[#EAF6FF] dark:bg-zinc-800 flex items-center justify-center text-[#3182CE] dark:text-sky-400 group-hover:bg-[#3182CE] group-hover:text-white transition shrink-0">
-                      <Play className="w-4 h-4 fill-current" />
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPendingDeleteSession(session);
+                        }}
+                        aria-label={`删除剧场 ${session.title}`}
+                        title="删除本次剧场"
+                        className="w-9 h-9 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-500 hover:bg-rose-100 hover:text-rose-600 flex items-center justify-center transition"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                      <div className="w-10 h-10 rounded-xl bg-[#EAF6FF] dark:bg-zinc-800 flex items-center justify-center text-[#3182CE] dark:text-sky-400 group-hover:bg-[#3182CE] group-hover:text-white transition shrink-0">
+                        <Play className="w-4 h-4 fill-current" />
+                      </div>
                     </div>
                   </div>
                 );
@@ -327,7 +366,48 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
             setShowArchives(false);
             setActiveSession(normalizeTheaterSession(session));
           }}
+          onSessionDeleted={(deletedId) => {
+            setRecentSessions(prev => prev.filter(s => s.id !== deletedId));
+            refreshRecentSessions();
+          }}
         />
+      )}
+
+      {/* Delete Confirmation Modal for Recent Sessions */}
+      {pendingDeleteSession && (
+        <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn">
+          <div className="w-full max-w-sm bg-white dark:bg-zinc-900 rounded-3xl p-5 shadow-2xl border border-[#CFE8F7] dark:border-zinc-800 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-[#24445C] dark:text-zinc-100">确认删除剧场</h3>
+              <button
+                type="button"
+                onClick={() => setPendingDeleteSession(null)}
+                className="w-7 h-7 rounded-full bg-slate-100 dark:bg-zinc-800 flex items-center justify-center text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-[#4A6478] dark:text-zinc-300 leading-relaxed">
+              删除后，本次剧情、消息记录及攻略数据将无法恢复，是否继续？
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteSession(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 text-xs font-bold text-[#6F8798] dark:text-zinc-300"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteRecent}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition"
+              >
+                确认删除
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
     </div>

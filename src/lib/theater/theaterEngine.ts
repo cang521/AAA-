@@ -1,4 +1,12 @@
-import { AiCharacter, TheaterPreset, TheaterRole, TheaterSession, TheaterMessage, TheaterDrawResult } from '../../types';
+import {
+  AiCharacter,
+  TheaterPreset,
+  TheaterRole,
+  TheaterSession,
+  TheaterMessage,
+  TheaterDrawResult,
+  TheaterConquestState,
+} from '../../types';
 import { BUILTIN_THEATER_PRESETS } from './theaterPresets';
 import { getRecentDrawIdsFromDb, addRecentDrawIdToDb } from './theaterDb';
 import { getApiConfigForEngine } from '../apiConfigStore';
@@ -11,6 +19,35 @@ import {
   getResolvedSessionRoles,
   resolveDrawnRoleAssignment,
 } from './theaterDrawHelpers';
+import { applyAiConquestOutcome, buildConquestPromptSection } from './theaterConquest';
+
+/**
+ * 合并剧场动作与台词为统一气泡文本，确保括号内为动作神态描写、括号外为台词。
+ */
+export function buildUnifiedTheaterReplyText(
+  content?: string,
+  legacyText?: string,
+  legacyAction?: string
+): string {
+  const direct = typeof content === 'string' ? content.trim() : '';
+  if (direct) {
+    return direct;
+  }
+
+  const textPart = typeof legacyText === 'string' ? legacyText.trim() : '';
+  const actionRaw = typeof legacyAction === 'string' ? legacyAction.trim() : '';
+
+  if (actionRaw && textPart) {
+    if (textPart.includes(actionRaw)) return textPart;
+    const stripped = actionRaw.replace(/^[（\(]+|[）\)]+$/g, '').trim();
+    return stripped ? `（${stripped}）\n${textPart}` : textPart;
+  }
+  if (actionRaw) {
+    const stripped = actionRaw.replace(/^[（\(]+|[）\)]+$/g, '').trim();
+    return stripped ? `（${stripped}）` : '';
+  }
+  return textPart || '……';
+}
 
 /**
  * 官方抽签池只读取内置 70 条。
@@ -33,9 +70,8 @@ export function validateGenderCompatibility(aiCharacter: AiCharacter, preset: Th
   const userRoleType = preset.userRole?.roleType || 'both';
   const aiRoleType = preset.aiRole?.roleType || 'both';
 
-  // 1. 若双方角色均支持双向互换 (both)，只要有一个角色符合AI性别或为any即可
   if (userRoleType === 'both' && aiRoleType === 'both') {
-    if (!aiIsFemale && !aiIsMale) return true; // 未知/其他性别皆可
+    if (!aiIsFemale && !aiIsMale) return true;
     if (aiIsFemale) {
       return aiRoleGender === 'female' || userRoleGender === 'female' || aiRoleGender === 'any' || userRoleGender === 'any';
     }
@@ -44,7 +80,6 @@ export function validateGenderCompatibility(aiCharacter: AiCharacter, preset: Th
     }
   }
 
-  // 2. 若有明确固定的 aiRole (roleType === 'ai')
   if (aiRoleType === 'ai') {
     if (aiRoleGender === 'female') return aiIsFemale;
     if (aiRoleGender === 'male') return aiIsMale;
@@ -76,7 +111,6 @@ export function resolveRoleAssignment(
   let assignedToAi = aRoleConfig;
   let assignedToUser = uRoleConfig;
 
-  // 如果双方支持双向互换，且预设预设的 userRole 更契合 AI 性别，进行自动智能互换
   if (uRoleConfig.roleType === 'both' && aRoleConfig.roleType === 'both') {
     if (aiIsFemale && uRoleConfig.gender === 'female' && aRoleConfig.gender === 'male') {
       assignedToAi = uRoleConfig;
@@ -86,7 +120,6 @@ export function resolveRoleAssignment(
       assignedToUser = aRoleConfig;
     }
   } else if (aRoleConfig.roleType === 'user' || uRoleConfig.roleType === 'ai') {
-    // 明确颠倒
     assignedToAi = uRoleConfig;
     assignedToUser = aRoleConfig;
   }
@@ -141,8 +174,7 @@ export async function getRandomTheaterPreset(
 }
 
 /**
- * 随机抽取抽签剧场结果：只抽出同一条预设的剧场主题/背景与中立角色A/角色B，
- * 不提前分配用户与AI角色，不按男女匹配或限制。
+ * 随机抽取抽签剧场结果
  */
 export async function drawRandomTheaterResult(): Promise<{
   preset: TheaterPreset;
@@ -163,23 +195,19 @@ function cleanAndParseJson<T = any>(rawText: string, contextDescription: string)
     throw new Error(`${contextDescription}：模型返回内容为空`);
   }
 
-  // 去除 markdown 标记
   let cleaned = rawText
     .replace(/^```json\s*/i, '')
     .replace(/^```\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
 
-  // 尝试直接解析
   try {
     return JSON.parse(cleaned);
   } catch {
-    // 提取第一个 { 到最后一个 }
     const firstBrace = cleaned.indexOf('{');
     const lastBrace = cleaned.lastIndexOf('}');
     if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
       cleaned = cleaned.substring(firstBrace, lastBrace + 1);
-      // 去除尾部多余逗号 (e.g., , } or , ])
       cleaned = cleaned.replace(/,\s*([}\]])/g, '$1');
       try {
         return JSON.parse(cleaned);
@@ -192,7 +220,7 @@ function cleanAndParseJson<T = any>(rawText: string, contextDescription: string)
 }
 
 /**
- * 生成开局剧本与双盲秘密（接入系统统一配置与apiFetch，杜绝假回复）
+ * 生成开局剧本与双盲秘密（统一单气泡开场白）
  */
 export async function generateInitialTheaterScenario(
   character: AiCharacter,
@@ -216,7 +244,6 @@ export async function generateInitialTheaterScenario(
 
   await ensureBackendReady('theater-initial-scenario');
 
-  // 尝试注入该角色相关的世界书词条或性格设定
   let worldBookPrompt = '';
   try {
     const worldBooks = loadWorldBooks();
@@ -281,8 +308,7 @@ ${worldBookPrompt}
   "userSecret": "用户角色在此次剧情中的核心隐藏秘密或动机（50-100字）",
   "aiSecret": "AI角色在此次剧情中的核心隐藏秘密或动机（50-100字）",
   "openingMessage": {
-    "text": "AI角色的第一句开场白台词（严格契合人设、身份与语气，避免机械套话）",
-    "action": "AI角色的神态、眼神、肢体动作描写",
+    "content": "AI角色的统一格式开场白：将（神态、动作、环境描写）包裹在全角括号（）内，与第一句开场台词自然分段混排在同一个字符串中",
     "thoughts": "AI角色此时内心的隐秘思绪（对自己秘密的盘算或对用户的暗中观察）"
   }
 }`;
@@ -347,12 +373,17 @@ ${worldBookPrompt}
     secret: parsed.aiSecret || aiRole.secret,
   };
 
+  const unifiedOpeningText = buildUnifiedTheaterReplyText(
+    parsed.openingMessage?.content,
+    parsed.openingMessage?.text,
+    parsed.openingMessage?.action || preset.initialScene || ''
+  );
+
   const openingMsg: TheaterMessage = {
     id: 'msg_' + Date.now(),
     sender: 'ai',
-    text: parsed.openingMessage?.text || '（凝视着你，语气低沉）“既然来了，便不必多言。”',
+    text: unifiedOpeningText || '（凝视着你，语气低沉）\n既然来了，便不必多言。',
     timestamp: Date.now(),
-    action: parsed.openingMessage?.action || preset.initialScene || '',
     thoughts: parsed.openingMessage?.thoughts || '',
   };
 
@@ -370,7 +401,7 @@ ${worldBookPrompt}
 }
 
 /**
- * 互动对话生成（保留最近60条消息上下文，保护最近30条原文，无假回复，分离台词与动作）
+ * 互动对话生成（严格单次语言API请求：统一人格/场景/对话格式 + 可选攻略模式实时推理与数值变化）
  */
 export async function sendTheaterChatMessage(
   session: TheaterSession,
@@ -383,6 +414,8 @@ export async function sendTheaterChatMessage(
   updatedTime?: string;
   updatedChapter?: string;
   intimacyDelta?: number;
+  updatedConquestState?: TheaterConquestState;
+  newlyCompletedMission?: boolean;
 }> {
   const apiConfig = getApiConfigForEngine();
   const { textApiConfig } = apiConfig;
@@ -391,7 +424,7 @@ export async function sendTheaterChatMessage(
 
   const { userRole: resolvedUserRole, aiRole: resolvedAiRole } = getResolvedSessionRoles(session);
 
-  // 上下文扩展至当前会话最近 60 条消息，保留最近 30 条原文细节
+  // 上下文扩展至当前会话最近 60 条消息
   const allHistory = session.messages || [];
   const maxHistoryCount = 60;
   const recentMessages = allHistory.slice(-maxHistoryCount);
@@ -400,24 +433,64 @@ export async function sendTheaterChatMessage(
     const isAi = m.sender === 'ai';
     const isUser = m.sender === 'user';
     const roleName = isUser ? resolvedUserRole.name : isAi ? resolvedAiRole.name : '【系统/命运】';
-    const actionPart = m.action ? ` [动作/神态: ${m.action}]` : '';
+    const unifiedBody = m.action && !m.text.includes(m.action)
+      ? `（${m.action.replace(/^[（\(]+|[）\)]+$/g, '')}） ${m.text}`
+      : m.text;
     const thoughtsPart = isAi && m.thoughts ? ` [隐秘心声: ${m.thoughts}]` : '';
-    return `${idx + 1}. ${roleName}${actionPart}: ${m.text}${thoughtsPart}`;
+    return `${idx + 1}. ${roleName}: ${unifiedBody}${thoughtsPart}`;
   }).join('\n');
+
+  const formattedUserInput = actionText && !userMessageText.includes(actionText)
+    ? `（${actionText.replace(/^[（\(]+|[）\)]+$/g, '')}）\n${userMessageText}`
+    : userMessageText;
 
   // 检索世界书与记忆
   let worldBookPrompt = '';
   try {
     const worldBooks = loadWorldBooks();
-    const evalResult = evaluateWorldBookContext(session.characterId, userMessageText + ' ' + (actionText || ''), worldBooks);
+    const evalResult = evaluateWorldBookContext(session.characterId, formattedUserInput, worldBooks);
     if (evalResult && evalResult.promptText) {
       worldBookPrompt = `\n【当前场景关联世界书设定】\n${evalResult.promptText}\n`;
     }
   } catch {}
 
   const characterPersona = character?.persona || resolvedAiRole.description || '沉浸式角色扮演';
+  const conquestEnabled = Boolean(session.conquestState?.enabled);
+  const conquestPromptSection = conquestEnabled ? buildConquestPromptSection(session.conquestState) : '';
 
-  const prompt = `你正在参与名为「小剧场」的沉浸式双人互动角色扮演游戏。请完全融入角色，做出深度、生动且具推进力的回应。
+  const responseSchemaSection = conquestEnabled
+    ? `4. 必须返回严格的纯 JSON 格式（content 中不要输出攻略数值或内部策略分析，所有剧情与台词自然融在 content 中）：
+{
+  "content": "（动作/神态/环境/配角反应）与台词自然混排在同一条消息里，支持换行分段",
+  "thoughts": "AI角色此时内心没有说出口的思绪（可选）",
+  "strategy": "AI本轮的内部攻略策略简述（不会直接显示在聊天气泡中）",
+  "statDelta": {
+    "strategyProgress": 0,
+    "favor": 0,
+    "trust": 0,
+    "disgust": 0,
+    "guard": 0
+  },
+  "statChangeReason": "本次数值变化的简短剧情原因",
+  "isMajorPlotNode": false,
+  "missionCompleted": false,
+  "updatedLocation": "新地点（若无变更请留空字符串）",
+  "updatedTime": "新时间（若无变更请留空字符串）",
+  "updatedChapter": "新章节名（若无变更请留空字符串）"
+}`
+    : `3. "intimacyDelta"：整数，范围 -3 到 +3（好感增加 +1~+3，冒犯/冷淡 -1~-3，普通平缓 0）。
+4. 若剧情发生地点移动、时间推移或进入新剧情高潮，更新相应字段，否则留空。
+5. 必须返回严格的纯 JSON 格式：
+{
+  "content": "（动作/神态/环境/配角反应）与台词自然混排在同一条消息里，支持换行分段",
+  "thoughts": "AI角色内心的真实独白与盘算",
+  "updatedLocation": "新地点（若无变更请留空字符串）",
+  "updatedTime": "新时间（若无变更请留空字符串）",
+  "updatedChapter": "新章节名（若无变更请留空字符串）",
+  "intimacyDelta": 1
+}`;
+
+  const prompt = `你正在参与名为「小剧场」的沉浸式双人互动角色扮演游戏。请完全融入角色，做出深度、生动且符合人设的回应。
 
 【当前剧场标题】《${session.title}》
 【世界观设定】${session.worldBackground}
@@ -427,38 +500,32 @@ export async function sendTheaterChatMessage(
 
 【AI扮演的角色】
 - 名字：${resolvedAiRole.name}
-- 身份：${resolvedAiRole.identity}
+- 剧场身份：${resolvedAiRole.identity}
 - 你的专属隐秘秘密与动机：${resolvedAiRole.secret}
-- 性格人设与说话风格：${characterPersona}
+- 角色原本人设与说话风格：${characterPersona}
 
 【用户扮演的角色】
 - 名字：${resolvedUserRole.name}
 - 身份：${resolvedUserRole.identity}
-${worldBookPrompt}
+${worldBookPrompt}${conquestPromptSection ? `\n${conquestPromptSection}\n` : ''}
 【对话历史记录（最近${recentMessages.length}条，请保持剧情与情感递进的连续性）】
 ${formattedHistory}
 
 【用户最新行动与发言】
-用户(${resolvedUserRole.name})${actionText ? ` [动作/神态: ${actionText}]` : ''}: ${userMessageText}
+用户(${resolvedUserRole.name}): ${formattedUserInput}
 
-【回复要求】
+【回复格式与演绎要求】
 1. 必须严格且仅扮演「${resolvedAiRole.name}」（${resolvedAiRole.identity}），绝对不能抢占用户扮演的角色（${resolvedUserRole.name}），也不能替用户描写决定性台词与行动。
-2. 将台词和动作神态分开：
-   - "text"：纯台词发言（不要在台词里重复包裹动作括号）。
-   - "action"：细腻的肢体动作、呼吸神态、眼神交互或环境互动。
-   - "thoughts"：此时此刻你心中的隐秘计算或内心真实独白。
-3. "intimacyDelta"：整数，范围 -3 到 +3（好感增加 +1~+3，冒犯/冷淡 -1~-3，普通平缓 0）。
-4. 若剧情发生地点移动、时间推移或进入新剧情高潮，更新相应字段，否则留空。
-5. 必须返回纯 JSON 格式：
-{
-  "text": "AI角色的对话台词",
-  "action": "AI角色的神态、动作、肢体交互描写",
-  "thoughts": "AI角色内心的真实独白与盘算",
-  "updatedLocation": "新地点（若无变更请留空字符串）",
-  "updatedTime": "新时间（若无变更请留空字符串）",
-  "updatedChapter": "新章节名（若无变更请留空字符串）",
-  "intimacyDelta": 1
-}`;
+2. 严格遵守优先级：角色原本人设 ＞ 当前剧本和世界观 ＞ 已发生剧情${conquestEnabled ? ' ＞ 攻略目标' : ''}。
+3. 统一单条气泡格式要求（重要）：
+   - 将动作、神态、情绪外显、环境氛围、必要配角反应包裹在中文全角括号（）中，角色台词写在括号外，按自然段混排在同一个 "content" 字段内。
+   - 不要拆分成独立“动作框”和“台词框”。
+   - 括号外只保留角色真实说出口的台词，括号内可自然穿插多段动作或环境描写，例如：
+     （指尖无意识敲了两下桌面，抬眼看向你）
+     你倒是比我想象中来得更早。
+     （窗外雨声渐急，他起身将半开的木窗合拢一寸）
+     坐吧，外面风冷。
+${responseSchemaSection}`;
 
   let res: Response;
   try {
@@ -509,18 +576,39 @@ ${formattedHistory}
 
   const parsed = cleanAndParseJson(data.text, '剧场回应解析');
 
+  const unifiedContent = buildUnifiedTheaterReplyText(
+    parsed.content ?? parsed.reply,
+    parsed.text,
+    parsed.action
+  );
+
   let intimacyDelta = 0;
   if (typeof parsed.intimacyDelta === 'number') {
     intimacyDelta = Math.max(-3, Math.min(3, Math.round(parsed.intimacyDelta)));
   }
 
+  let updatedConquestState: TheaterConquestState | undefined = session.conquestState;
+  let newlyCompletedMission = false;
+
+  if (session.conquestState?.enabled) {
+    const outcome = applyAiConquestOutcome(session.conquestState, {
+      rawStatDelta: parsed.statDelta,
+      strategy: parsed.strategy,
+      reason: parsed.statChangeReason || parsed.reason,
+      isMajorPlotNode: Boolean(parsed.isMajorPlotNode),
+      modelMissionCompleted: Boolean(parsed.missionCompleted),
+      userMessageText: formattedUserInput,
+    });
+    updatedConquestState = outcome.nextState;
+    newlyCompletedMission = outcome.newlyCompletedMission;
+  }
+
   const replyMsg: TheaterMessage = {
     id: 'msg_' + Date.now(),
     sender: 'ai',
-    text: parsed.text || '……',
+    text: unifiedContent || '……',
     timestamp: Date.now(),
-    action: parsed.action || '',
-    thoughts: parsed.thoughts || '',
+    thoughts: typeof parsed.thoughts === 'string' ? parsed.thoughts : '',
   };
 
   return {
@@ -529,6 +617,8 @@ ${formattedHistory}
     updatedTime: parsed.updatedTime?.trim() || undefined,
     updatedChapter: parsed.updatedChapter?.trim() || undefined,
     intimacyDelta,
+    updatedConquestState,
+    newlyCompletedMission,
   };
 }
 

@@ -7770,15 +7770,18 @@ app.post('/api/gemini/theater-chat', async (req, res) => {
     const selectedModel = resolvedTheaterCfg.model;
     const selectedProvider = resolvedTheaterCfg.providerType;
 
+    const isMemoirRequest = theaterType === 'memoir';
     const detailedResult = await callAiServiceDetailed({
       prompt,
-      systemInstruction: '你正在参与「小剧场」沉浸式角色扮演。请保持角色口吻，深度代入，输出符合剧情发展的对话与动作。严格按照JSON格式返回。',
+      systemInstruction: isMemoirRequest
+        ? '你是一位细腻优美的小剧场回忆录作家，请直接返回纯文本回忆录，不要输出JSON或代码块。'
+        : '你正在参与「小剧场」沉浸式双人角色扮演。请严格遵守角色原本人设、当前剧本世界观与已发生剧情，在同一条回复中自然穿插（动作/神态/环境/配角反应）与台词，严禁OOC。严格按照JSON格式返回。',
       model: resolvedTheaterCfg.model,
       apiKey: resolvedTheaterCfg.apiKey,
       baseUrl: resolvedTheaterCfg.baseUrl,
       providerType: resolvedTheaterCfg.providerType,
       apiProtocol: resolvedTheaterCfg.apiProtocol,
-      responseMimeType: 'application/json',
+      responseMimeType: isMemoirRequest ? undefined : 'application/json',
       temperature: 0.8,
       maxTokens: 1800,
       customHeaders: resolvedTheaterCfg.customHeaders,
