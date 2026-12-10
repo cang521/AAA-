@@ -9,6 +9,7 @@ import {
 import { generateInitialTheaterScenario } from '../../../lib/theater/theaterEngine';
 import { normalizeTheaterSession } from '../../../lib/theater/theaterDrawHelpers';
 import { createInitialConquestState } from '../../../lib/theater/theaterConquest';
+import { captureSessionSnapshot } from '../../../lib/theater/theaterHistory';
 import { TheaterDrawModal } from './TheaterDrawModal';
 import { TheaterCustomSelectModal } from './TheaterCustomSelectModal';
 import { TheaterCreateCustomModal } from './TheaterCreateCustomModal';
@@ -78,6 +79,7 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
         drawResult
       );
 
+      const initialConquest = createInitialConquestState(Boolean(conquestEnabled));
       const newSession: TheaterSession = {
         id: 'session_' + Date.now(),
         characterId: character.id,
@@ -105,11 +107,15 @@ export const TheaterApp: React.FC<TheaterAppProps> = ({ onBack, userNickname }) 
         tasks: [],
         inventory: [],
         intimacy: 50,
-        conquestState: createInitialConquestState(Boolean(conquestEnabled)),
+        conquestState: initialConquest,
+        tempMemories: [],
         status: 'playing',
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
+      const openingSnapshot = captureSessionSnapshot(newSession);
+      newSession.initialBaselineSnapshot = openingSnapshot;
+      newSession.messages = [{ ...scenario.openingMessage, stateAfter: openingSnapshot }];
 
       await saveTheaterSessionToDb(newSession);
       refreshRecentSessions();

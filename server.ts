@@ -7753,7 +7753,7 @@ app.post('/api/gemini/theater-scenario', async (req, res) => {
 app.post('/api/gemini/theater-chat', async (req, res) => {
   const startTime = Date.now();
   try {
-    const { prompt, model, apiKey, baseUrl, provider, apiProtocol, customHeaders, apiConfig, textApiConfig, theaterType } = req.body;
+    const { prompt, model, apiKey, baseUrl, provider, apiProtocol, customHeaders, apiConfig, textApiConfig, theaterType, conquestEnabled } = req.body;
     const resolvedTheaterCfg = resolveTextGenerationConfig({
       ...(apiConfig || {}),
       textApiConfig: {
@@ -7771,11 +7771,14 @@ app.post('/api/gemini/theater-chat', async (req, res) => {
     const selectedProvider = resolvedTheaterCfg.providerType;
 
     const isMemoirRequest = theaterType === 'memoir';
+    const baseTheaterInstruction = conquestEnabled
+      ? '你正在参与「小剧场」沉浸式双人角色扮演（已开启攻略模式）。必须严格遵守角色原本人设、当前身份权力边界、时代礼制、世界观逻辑以及攻略阶段上限与厌恶值限制，在同一条回复中自然穿插（动作/神态/环境/配角反应）与台词，严禁OOC或越权，严禁说出系统元词。严格按照JSON格式返回。'
+      : '你正在参与「小剧场」沉浸式双人角色扮演。必须严格遵守角色原本人设、当前身份权力边界、时代礼制与世界观逻辑，在同一条回复中自然穿插（动作/神态/环境/配角反应）与台词，严禁OOC或越权。严格按照JSON格式返回。';
     const detailedResult = await callAiServiceDetailed({
       prompt,
       systemInstruction: isMemoirRequest
         ? '你是一位细腻优美的小剧场回忆录作家，请直接返回纯文本回忆录，不要输出JSON或代码块。'
-        : '你正在参与「小剧场」沉浸式双人角色扮演。请严格遵守角色原本人设、当前剧本世界观与已发生剧情，在同一条回复中自然穿插（动作/神态/环境/配角反应）与台词，严禁OOC。严格按照JSON格式返回。',
+        : baseTheaterInstruction,
       model: resolvedTheaterCfg.model,
       apiKey: resolvedTheaterCfg.apiKey,
       baseUrl: resolvedTheaterCfg.baseUrl,

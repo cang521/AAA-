@@ -98,10 +98,18 @@ export const TheaterArchivesView: React.FC<TheaterArchivesViewProps> = ({
                         <Heart className="w-3 h-3 fill-rose-500" /> 亲密度 {session.intimacy}
                       </span>
                       {session.conquestState?.enabled && (
-                        <span className="px-2 py-0.5 rounded-full bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 text-[10px] font-bold">
-                          {session.conquestState.missionCompleted
-                            ? '攻略已完成'
-                            : `攻略 ${session.conquestState.stats.strategyProgress}/100`}
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-50 dark:bg-sky-950/60 text-xs font-bold border border-sky-200 dark:border-sky-800/60">
+                          <span className="text-[#2B6CB0] dark:text-sky-300">
+                            {session.conquestState.missionCompleted
+                              ? '攻略已完成'
+                              : `攻略 ${session.conquestState.stats.strategyProgress}/100`}
+                          </span>
+                          <span className="text-slate-300 dark:text-zinc-600">｜</span>
+                          <span className="text-[#9F1239] dark:text-rose-300">
+                            {session.conquestState.missionFailed
+                              ? '攻略失败'
+                              : `厌恶 ${session.conquestState.stats.disgust}/100`}
+                          </span>
                         </span>
                       )}
                     </div>

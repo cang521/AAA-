@@ -1801,6 +1801,35 @@ export interface TheaterDrawResult {
   userRoleKey?: 'A' | 'B';
 }
 
+export interface TheaterTurnStateDelta {
+  locationDelta?: { before: string; after: string };
+  timeDelta?: { before: string; after: string };
+  chapterDelta?: { before: string; after: string };
+  intimacyDelta?: number;
+  conquestDelta?: Partial<TheaterConquestStats>;
+  plotMemorySummary?: string;
+  strategyBefore?: string;
+  strategyAfter?: string;
+  missionCompletedTriggered?: boolean;
+  missionFailedTriggered?: boolean;
+}
+
+export interface TheaterTempMemoryItem {
+  id: string;
+  messageId: string;
+  summary: string;
+  timestamp: number;
+}
+
+export interface TheaterStateSnapshot {
+  currentLocation: string;
+  currentTime: string;
+  chapter: string;
+  intimacy: number;
+  conquestState?: TheaterConquestState;
+  tempMemories?: TheaterTempMemoryItem[];
+}
+
 export interface TheaterMessage {
   id: string;
   sender: 'user' | 'ai' | 'system' | 'narrator';
@@ -1808,6 +1837,9 @@ export interface TheaterMessage {
   timestamp: number;
   action?: string;
   thoughts?: string;
+  stateBefore?: TheaterStateSnapshot;
+  stateAfter?: TheaterStateSnapshot;
+  stateDelta?: TheaterTurnStateDelta;
 }
 
 export interface TheaterTask {
@@ -1827,7 +1859,7 @@ export interface TheaterConquestStats {
   strategyProgress: number; // 攻略值 0..100
   favor: number;            // 好感 0..100
   trust: number;            // 信任 0..100
-  disgust: number;          // 厌恶 0..100
+  disgust: number;          // 厌恶值 0..100
   guard: number;            // 戒备 0..100
 }
 
@@ -1835,7 +1867,9 @@ export type TheaterConquestLogSource =
   | 'system_init'
   | 'user_manual'
   | 'plot_change'
-  | 'mission_completed';
+  | 'mission_completed'
+  | 'mission_failed'
+  | 'plot_rollback';
 
 export interface TheaterConquestLogEntry {
   id: string;
@@ -1845,6 +1879,7 @@ export interface TheaterConquestLogEntry {
   reason?: string;
   beforeStats?: TheaterConquestStats;
   afterStats?: TheaterConquestStats;
+  messageId?: string;
 }
 
 export interface TheaterConquestState {
@@ -1854,9 +1889,13 @@ export interface TheaterConquestState {
   preTurnStatsSnapshot?: TheaterConquestStats | null;
   preTurnMissionCompleted?: boolean;
   preTurnMissionCompletedAt?: number;
+  preTurnMissionFailed?: boolean;
+  preTurnMissionFailedAt?: number;
   currentStrategy?: string;
   missionCompleted: boolean;
   missionCompletedAt?: number;
+  missionFailed?: boolean;
+  missionFailedAt?: number;
   logs: TheaterConquestLogEntry[];
 }
 
@@ -1884,6 +1923,9 @@ export interface TheaterSession {
   inventory: TheaterItem[];
   intimacy: number;
   conquestState?: TheaterConquestState;
+  tempMemories?: TheaterTempMemoryItem[];
+  initialBaselineSnapshot?: TheaterStateSnapshot;
+  memoirSyncedText?: string;
   status: 'playing' | 'paused' | 'ended';
   memoirSummary?: string;
   lastError?: {

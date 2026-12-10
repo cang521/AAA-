@@ -8,6 +8,7 @@ import {
 import {
   sendTheaterChatMessage,
   generateTheaterMemoirSummary,
+  buildUnifiedTheaterReplyText,
 } from '../../../lib/theater/theaterEngine';
 import {
   saveTheaterSessionToDb,
@@ -20,6 +21,13 @@ import {
   revertCurrentTurnManualEdits,
   resetConquestState,
 } from '../../../lib/theater/theaterConquest';
+import {
+  captureSessionSnapshot,
+  getAvailablePlotNodes,
+  removeSingleAiMessageAndRollback,
+  restoreSessionToPlotNode,
+  truncateAndRollbackSession,
+} from '../../../lib/theater/theaterHistory';
 import { useStableTextEditing } from '../../../hooks/useStableTextEditing';
 import { TheaterFormattedText } from './TheaterFormattedText';
 import { TheaterConquestPanel } from './TheaterConquestPanel';
@@ -37,8 +45,15 @@ import {
   LogOut,
   X,
   MoreVertical,
+  MoreHorizontal,
   Trash2,
   Trophy,
+  Copy,
+  Pencil,
+  RotateCcw,
+  XCircle,
+  BookmarkCheck,
+  Check,
 } from 'lucide-react';
 
 interface TheaterGamePlayViewProps {
@@ -60,6 +75,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   const [hasDraftText, setHasDraftText] = useState<boolean>(false);
   const [draftPreviewText, setDraftPreviewText] = useState<string>('');
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [regeneratingMessageId, setRegeneratingMessageId] = useState<string | null>(null);
   const [lastError, setLastError] = useState<{ message: string; userMessageId?: string } | null>(
     session.lastError || null
   );
@@ -73,6 +89,27 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   const [showMoreMenu, setShowMoreMenu] = useState<boolean>(false);
   const [showDeleteConfirmModal, setShowDeleteConfirmModal] = useState<boolean>(false);
   const [showMissionCompleteModal, setShowMissionCompleteModal] = useState<boolean>(false);
+  const [showMissionFailedModal, setShowMissionFailedModal] = useState<boolean>(false);
+  const [showPlotNodesModal, setShowPlotNodesModal] = useState<boolean>(false);
+
+  // Message Long-Press & Edit / Delete / Regenerate States
+  const [actionMenuMsg, setActionMenuMsg] = useState<TheaterMessage | null>(null);
+  const [editingUserMsg, setEditingUserMsg] = useState<{ id: string; originalText: string } | null>(
+    null
+  );
+  const [pendingUserEditChoice, setPendingUserEditChoice] = useState<{
+    messageId: string;
+    newText: string;
+  } | null>(null);
+  const [pendingLatestUserReplyPrompt, setPendingLatestUserReplyPrompt] = useState<{
+    messageId: string;
+    newText: string;
+  } | null>(null);
+  const [pendingAiDeleteChoice, setPendingAiDeleteChoice] = useState<TheaterMessage | null>(null);
+  const [pendingMiddleRegenConfirm, setPendingMiddleRegenConfirm] = useState<TheaterMessage | null>(
+    null
+  );
+  const [toastText, setToastText] = useState<string | null>(null);
 
   const latestSessionRef = useRef<TheaterSession>(session);
   useEffect(() => {
@@ -82,6 +119,9 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   }, [session]);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pressOriginRef = useRef<{ x: number; y: number } | null>(null);
+
   const { userRole: resolvedUserRole, aiRole: resolvedAiRole } = getResolvedSessionRoles(session);
   const targetAiId = session.selectedAiId || session.characterId;
   const aiChar = characters.find((c) => c.id === targetAiId) || characters[0];
@@ -99,17 +139,75 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isGenerating, lastError]);
 
+  const showToast = (msg: string) => {
+    setToastText(msg);
+    setTimeout(() => {
+      setToastText((prev) => (prev === msg ? null : prev));
+    }, 2200);
+  };
+
   const commitSessionUpdate = async (nextSession: TheaterSession) => {
     latestSessionRef.current = nextSession;
+    setMessages(nextSession.messages || []);
     onUpdateSession(nextSession);
     await saveTheaterSessionToDb(nextSession);
+  };
+
+  const clearLongPressTimer = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    pressOriginRef.current = null;
+  };
+
+  const handleBubblePointerDown = (msg: TheaterMessage, clientX: number, clientY: number) => {
+    if (msg.sender !== 'user' && msg.sender !== 'ai') return;
+    clearLongPressTimer();
+    pressOriginRef.current = { x: clientX, y: clientY };
+    longPressTimerRef.current = setTimeout(() => {
+      longPressTimerRef.current = null;
+      pressOriginRef.current = null;
+      setActionMenuMsg(msg);
+    }, 450);
+  };
+
+  const handleBubblePointerMove = (clientX: number, clientY: number) => {
+    if (!pressOriginRef.current) return;
+    const dx = Math.abs(clientX - pressOriginRef.current.x);
+    const dy = Math.abs(clientY - pressOriginRef.current.y);
+    if (dx > 10 || dy > 10) {
+      clearLongPressTimer();
+    }
+  };
+
+  const handleCopyMessage = async (msg: TheaterMessage) => {
+    const textToCopy = buildUnifiedTheaterReplyText(undefined, msg.text, msg.action);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(textToCopy);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = textToCopy;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      showToast('已复制到剪贴板');
+    } catch {
+      showToast('复制失败，请长按文本或检查权限');
+    }
+    setActionMenuMsg(null);
   };
 
   // Manual conquest stat adjustments: authoritative, saved immediately, 0 API calls
   const handleManualConquestChange = async (patch: Partial<TheaterConquestStats>) => {
     const curr = latestSessionRef.current;
     if (!curr.conquestState?.enabled) return;
-    const { nextState, newlyCompletedMission } = applyManualStatAdjustments(
+    const { nextState, newlyCompletedMission, newlyFailedMission } = applyManualStatAdjustments(
       curr.conquestState,
       patch
     );
@@ -119,7 +217,9 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
       updatedAt: Date.now(),
     };
     await commitSessionUpdate(updatedSession);
-    if (newlyCompletedMission) {
+    if (newlyFailedMission) {
+      setShowMissionFailedModal(true);
+    } else if (newlyCompletedMission) {
       setShowMissionCompleteModal(true);
     }
   };
@@ -136,16 +236,17 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
     await commitSessionUpdate(updatedSession);
   };
 
-  const handleResetConquest = async () => {
+  const handleResetConquest = async (reasonText?: string) => {
     const curr = latestSessionRef.current;
     if (!curr.conquestState?.enabled) return;
-    const nextState = resetConquestState(curr.conquestState);
+    const nextState = resetConquestState(curr.conquestState, Date.now(), reasonText);
     const updatedSession: TheaterSession = {
       ...curr,
       conquestState: nextState,
       updatedAt: Date.now(),
     };
     await commitSessionUpdate(updatedSession);
+    showToast('已重置本局攻略数值');
   };
 
   const handleEnableConquestFromMenu = async () => {
@@ -161,76 +262,290 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
     await commitSessionUpdate(updatedSession);
   };
 
-  const handleSendMessage = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
+  const handleRestorePlotNode = async (messageIndex: number) => {
+    if (isGenerating) return;
     const curr = latestSessionRef.current;
-    const cleanText = composerEditor.getValue().trim();
-    if (!cleanText || isGenerating || curr.status === 'ended') return;
+    const restored = restoreSessionToPlotNode(curr, messageIndex);
+    await commitSessionUpdate(restored);
+    setShowPlotNodesModal(false);
+    setShowMissionFailedModal(false);
+    showToast('已读取并恢复至所选剧情节点');
+  };
 
-    const userMsg: TheaterMessage = {
-      id: 'msg_' + Date.now(),
-      sender: 'user',
-      text: cleanText,
-      timestamp: Date.now(),
-    };
-
-    const updatedMsgs = [...(curr.messages || messages), userMsg];
-    setMessages(updatedMsgs);
-    composerEditor.clear();
-    setDraftPreviewText('');
-    setHasDraftText(false);
+  /**
+   * Execute single AI reply call on top of an already prepared session whose latest message
+   * is the triggering user message (never duplicates the user message).
+   */
+  const executeSingleAiTurn = async (
+    preparedSession: TheaterSession,
+    triggerUserText: string,
+    triggerActionText: string | undefined,
+    userMessageIdForError?: string,
+    targetRegenId?: string
+  ) => {
     setIsGenerating(true);
+    if (targetRegenId) setRegeneratingMessageId(targetRegenId);
     setLastError(null);
-
-    const tempSession: TheaterSession = {
-      ...curr,
-      messages: updatedMsgs,
-      lastError: undefined,
-    };
-    latestSessionRef.current = tempSession;
+    latestSessionRef.current = preparedSession;
 
     try {
-      const res = await sendTheaterChatMessage(tempSession, userMsg.text, undefined, aiChar);
+      const res = await sendTheaterChatMessage(
+        preparedSession,
+        triggerUserText,
+        triggerActionText,
+        aiChar
+      );
       const newAiMsg = res.replyMessage;
-      const finalMsgs = [...updatedMsgs, newAiMsg];
+      const finalMsgs = [...preparedSession.messages, newAiMsg];
+      const newIntimacy = Math.max(
+        0,
+        Math.min(100, preparedSession.intimacy + (res.intimacyDelta || 0))
+      );
 
-      const newIntimacy = Math.max(0, Math.min(100, tempSession.intimacy + (res.intimacyDelta || 0)));
       const updatedSession: TheaterSession = {
-        ...tempSession,
+        ...preparedSession,
         messages: finalMsgs,
-        currentLocation: res.updatedLocation || tempSession.currentLocation,
-        currentTime: res.updatedTime || tempSession.currentTime,
-        chapter: res.updatedChapter || tempSession.chapter,
+        currentLocation: res.updatedLocation || preparedSession.currentLocation,
+        currentTime: res.updatedTime || preparedSession.currentTime,
+        chapter: res.updatedChapter || preparedSession.chapter,
         intimacy: newIntimacy,
-        conquestState: res.updatedConquestState ?? tempSession.conquestState,
+        conquestState: res.updatedConquestState ?? preparedSession.conquestState,
+        tempMemories: res.updatedTempMemories ?? preparedSession.tempMemories,
         lastError: undefined,
         updatedAt: Date.now(),
       };
 
-      setMessages(finalMsgs);
       setLastError(null);
       await commitSessionUpdate(updatedSession);
 
-      if (res.newlyCompletedMission) {
+      if (res.newlyFailedMission) {
+        setShowMissionFailedModal(true);
+      } else if (res.newlyCompletedMission) {
         setShowMissionCompleteModal(true);
       }
     } catch (err: any) {
       console.error('Theater chat error:', err);
       const errInfo = {
         message: err?.message || '生成对话失败，请检查网络或API设置',
-        userMessageId: userMsg.id,
+        userMessageId: userMessageIdForError,
       };
       setLastError(errInfo);
-
       const errSession: TheaterSession = {
-        ...tempSession,
+        ...preparedSession,
         lastError: errInfo,
         updatedAt: Date.now(),
       };
       await commitSessionUpdate(errSession);
     } finally {
       setIsGenerating(false);
+      setRegeneratingMessageId(null);
     }
+  };
+
+  const handleStartEditUserMessage = (msg: TheaterMessage) => {
+    setActionMenuMsg(null);
+    if (isGenerating || latestSessionRef.current.status === 'ended') return;
+    const rawCombined = buildUnifiedTheaterReplyText(undefined, msg.text, msg.action);
+    setEditingUserMsg({ id: msg.id, originalText: rawCombined });
+    composerEditor.setNativeValue(rawCombined, rawCombined.length);
+    setDraftPreviewText(rawCombined);
+    setHasDraftText(rawCombined.trim().length > 0);
+    setTimeout(() => {
+      composerEditor.elementRef.current?.focus();
+    }, 30);
+  };
+
+  const handleCancelEditUserMessage = () => {
+    setEditingUserMsg(null);
+    composerEditor.clear();
+    setDraftPreviewText('');
+    setHasDraftText(false);
+  };
+
+  const handleSaveEditedUserMessageTextOnly = async (messageId: string, newText: string) => {
+    const curr = latestSessionRef.current;
+    const idx = curr.messages.findIndex((m) => m.id === messageId);
+    if (idx < 0) return;
+    const nextMsgs = curr.messages.map((m, i) =>
+      i === idx ? { ...m, text: newText, action: undefined } : m
+    );
+    const updatedSession: TheaterSession = {
+      ...curr,
+      messages: nextMsgs,
+      updatedAt: Date.now(),
+    };
+    await commitSessionUpdate(updatedSession);
+    showToast('已替换原消息内容');
+  };
+
+  const handleRegenerateFromUserMessage = async (
+    messageId: string,
+    overrideNewText?: string
+  ) => {
+    if (isGenerating) return;
+    const curr = latestSessionRef.current;
+    const targetIdx = curr.messages.findIndex((m) => m.id === messageId);
+    if (targetIdx < 0) return;
+
+    // 1. Roll back EVERYTHING after this user message (truncating to keep 0..targetIdx)
+    const rolledBack = truncateAndRollbackSession(curr, targetIdx + 1);
+    const updatedMsgs = rolledBack.messages.map((m, i) =>
+      i === targetIdx && overrideNewText !== undefined
+        ? { ...m, text: overrideNewText, action: undefined }
+        : m
+    );
+    const preparedSession: TheaterSession = {
+      ...rolledBack,
+      messages: updatedMsgs,
+      lastError: undefined,
+      updatedAt: Date.now(),
+    };
+    await commitSessionUpdate(preparedSession);
+
+    const targetUserMsg = updatedMsgs[targetIdx];
+    await executeSingleAiTurn(
+      preparedSession,
+      targetUserMsg.text,
+      targetUserMsg.action,
+      targetUserMsg.id
+    );
+  };
+
+  const handleRequestRegenerateAiMessage = async (aiMsg: TheaterMessage) => {
+    setActionMenuMsg(null);
+    if (isGenerating || latestSessionRef.current.status === 'ended') return;
+    const curr = latestSessionRef.current;
+    const aiIdx = curr.messages.findIndex((m) => m.id === aiMsg.id);
+    if (aiIdx < 0) return;
+
+    // If there are subsequent messages after this middle AI message, ask confirmation first
+    if (aiIdx < curr.messages.length - 1) {
+      setPendingMiddleRegenConfirm(aiMsg);
+      return;
+    }
+    await executeRegenerateAiMessage(aiMsg);
+  };
+
+  const executeRegenerateAiMessage = async (aiMsg: TheaterMessage) => {
+    if (isGenerating) return;
+    setPendingMiddleRegenConfirm(null);
+    const curr = latestSessionRef.current;
+    const aiIdx = curr.messages.findIndex((m) => m.id === aiMsg.id);
+    if (aiIdx < 0) return;
+
+    // Roll back target AI message AND anything after it before requesting new AI reply
+    const rolledBack = truncateAndRollbackSession(curr, aiIdx);
+    await commitSessionUpdate(rolledBack);
+
+    const precedingUser = [...rolledBack.messages]
+      .reverse()
+      .find((m) => m.sender === 'user');
+
+    const promptInputText = precedingUser
+      ? precedingUser.text
+      : `（请保持场景「${rolledBack.initialScene}」，重新演绎并开启对话）`;
+
+    await executeSingleAiTurn(
+      rolledBack,
+      promptInputText,
+      precedingUser?.action,
+      precedingUser?.id,
+      aiMsg.id
+    );
+  };
+
+  const handleRequestDeleteAiMessage = async (aiMsg: TheaterMessage) => {
+    setActionMenuMsg(null);
+    if (isGenerating) return;
+    const curr = latestSessionRef.current;
+    const aiIdx = curr.messages.findIndex((m) => m.id === aiMsg.id);
+    if (aiIdx < 0) return;
+
+    if (aiIdx === curr.messages.length - 1) {
+      // Latest AI message: immediately delete and roll back its state
+      const rolledBack = truncateAndRollbackSession(curr, aiIdx);
+      await commitSessionUpdate(rolledBack);
+      showToast('已删除该条回复并回滚相关状态');
+      return;
+    }
+
+    // Middle AI message: ask user "仅删除该条" vs "从此处截断"
+    setPendingAiDeleteChoice(aiMsg);
+  };
+
+  const handleDeleteAiSingleOnly = async (aiMsg: TheaterMessage) => {
+    setPendingAiDeleteChoice(null);
+    if (isGenerating) return;
+    const curr = latestSessionRef.current;
+    const rolledBack = removeSingleAiMessageAndRollback(curr, aiMsg.id);
+    await commitSessionUpdate(rolledBack);
+    showToast('已删除该条消息并撤销其状态变化');
+  };
+
+  const handleTruncateFromAiMessage = async (aiMsg: TheaterMessage) => {
+    setPendingAiDeleteChoice(null);
+    if (isGenerating) return;
+    const curr = latestSessionRef.current;
+    const aiIdx = curr.messages.findIndex((m) => m.id === aiMsg.id);
+    if (aiIdx < 0) return;
+    const rolledBack = truncateAndRollbackSession(curr, aiIdx);
+    await commitSessionUpdate(rolledBack);
+    showToast('已从此处截断并回滚后续剧情状态');
+  };
+
+  const handleSendMessage = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const curr = latestSessionRef.current;
+    const cleanText = composerEditor.getValue().trim();
+    if (!cleanText || isGenerating || curr.status === 'ended') return;
+
+    // Case 1: Saving an edited existing user message
+    if (editingUserMsg) {
+      const targetId = editingUserMsg.id;
+      const targetIdx = curr.messages.findIndex((m) => m.id === targetId);
+      setEditingUserMsg(null);
+      composerEditor.clear();
+      setDraftPreviewText('');
+      setHasDraftText(false);
+
+      if (targetIdx < 0) return;
+
+      const hasFollowingMessages = targetIdx < curr.messages.length - 1;
+      if (hasFollowingMessages) {
+        // Ask user: "仅修改文字" vs "从此处重新生成"
+        setPendingUserEditChoice({ messageId: targetId, newText: cleanText });
+      } else {
+        // Latest user message with no reply yet: save in-place, let user optionally trigger AI reply
+        await handleSaveEditedUserMessageTextOnly(targetId, cleanText);
+        setPendingLatestUserReplyPrompt({ messageId: targetId, newText: cleanText });
+      }
+      return;
+    }
+
+    // Case 2: Sending a brand-new user message
+    const baseline = curr.initialBaselineSnapshot || captureSessionSnapshot(curr);
+    const userMsg: TheaterMessage = {
+      id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      sender: 'user',
+      text: cleanText,
+      timestamp: Date.now(),
+      stateBefore: captureSessionSnapshot(curr),
+    };
+
+    const updatedMsgs = [...(curr.messages || messages), userMsg];
+    composerEditor.clear();
+    setDraftPreviewText('');
+    setHasDraftText(false);
+
+    const tempSession: TheaterSession = {
+      ...curr,
+      initialBaselineSnapshot: baseline,
+      messages: updatedMsgs,
+      lastError: undefined,
+      updatedAt: Date.now(),
+    };
+    await commitSessionUpdate(tempSession);
+    await executeSingleAiTurn(tempSession, userMsg.text, undefined, userMsg.id);
   };
 
   const handleRetryLastMessage = async () => {
@@ -238,63 +553,24 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
     const currentMsgs = curr.messages || messages;
     if (isGenerating || currentMsgs.length === 0) return;
 
-    let targetUserMsg = currentMsgs[currentMsgs.length - 1];
+    let targetUserMsg = [...currentMsgs].reverse().find((m) => m.sender === 'user');
     if (lastError?.userMessageId) {
       const found = currentMsgs.find((m) => m.id === lastError.userMessageId);
       if (found) targetUserMsg = found;
     }
     if (!targetUserMsg || targetUserMsg.sender !== 'user') return;
 
-    setIsGenerating(true);
-    setLastError(null);
-
     const tempSession: TheaterSession = {
       ...curr,
       messages: currentMsgs,
       lastError: undefined,
     };
-    latestSessionRef.current = tempSession;
-
-    try {
-      const res = await sendTheaterChatMessage(
-        tempSession,
-        targetUserMsg.text,
-        targetUserMsg.action,
-        aiChar
-      );
-      const newAiMsg = res.replyMessage;
-      const finalMsgs = [...currentMsgs, newAiMsg];
-
-      const newIntimacy = Math.max(0, Math.min(100, tempSession.intimacy + (res.intimacyDelta || 0)));
-      const updatedSession: TheaterSession = {
-        ...tempSession,
-        messages: finalMsgs,
-        currentLocation: res.updatedLocation || tempSession.currentLocation,
-        currentTime: res.updatedTime || tempSession.currentTime,
-        chapter: res.updatedChapter || tempSession.chapter,
-        intimacy: newIntimacy,
-        conquestState: res.updatedConquestState ?? tempSession.conquestState,
-        lastError: undefined,
-        updatedAt: Date.now(),
-      };
-
-      setMessages(finalMsgs);
-      setLastError(null);
-      await commitSessionUpdate(updatedSession);
-
-      if (res.newlyCompletedMission) {
-        setShowMissionCompleteModal(true);
-      }
-    } catch (err: any) {
-      console.error('Retry error:', err);
-      const errInfo = {
-        message: err?.message || '重试依然失败，请检查网络或API密钥配置',
-        userMessageId: targetUserMsg.id,
-      };
-      setLastError(errInfo);
-    } finally {
-      setIsGenerating(false);
-    }
+    await executeSingleAiTurn(
+      tempSession,
+      targetUserMsg.text,
+      targetUserMsg.action,
+      targetUserMsg.id
+    );
   };
 
   const handleComposerKeyDown: React.KeyboardEventHandler<HTMLTextAreaElement> = (e) => {
@@ -325,9 +601,9 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
       sender: 'system',
       text: `🎲 【命运判定】${outcome}`,
       timestamp: Date.now(),
+      stateBefore: captureSessionSnapshot(curr),
     };
     const updated = [...messages, systemMsg];
-    setMessages(updated);
     const updatedSession: TheaterSession = { ...curr, messages: updated, updatedAt: Date.now() };
     await commitSessionUpdate(updatedSession);
   };
@@ -342,13 +618,8 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
 
   const handleConfirmEnd = async () => {
     const curr = latestSessionRef.current;
-    const endedSession: TheaterSession = {
-      ...curr,
-      status: 'ended',
-      memoirSummary,
-      updatedAt: Date.now(),
-    };
-    await commitSessionUpdate(endedSession);
+    const memoryEntryText = `[小剧场经历: ${curr.title}] ${memoirSummary.slice(0, 100)}`;
+    let didSyncMemory = false;
 
     if (saveToMemory && aiChar) {
       try {
@@ -359,14 +630,24 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
           const idx = chars.findIndex((c) => c.id === aiChar.id);
           if (idx >= 0) {
             if (!chars[idx].memories) chars[idx].memories = [];
-            chars[idx].memories.unshift(`[小剧场经历: ${curr.title}] ${memoirSummary.slice(0, 100)}`);
+            chars[idx].memories.unshift(memoryEntryText);
             localStorage.setItem(memKey, JSON.stringify(chars));
+            didSyncMemory = true;
           }
         }
       } catch (e) {
         console.error('Failed to sync theater memoir to AI memory', e);
       }
     }
+
+    const endedSession: TheaterSession = {
+      ...curr,
+      status: 'ended',
+      memoirSummary,
+      memoirSyncedText: didSyncMemory ? memoryEntryText : curr.memoirSyncedText,
+      updatedAt: Date.now(),
+    };
+    await commitSessionUpdate(endedSession);
 
     setShowEndModal(false);
     onBack();
@@ -385,9 +666,18 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   };
 
   const showLiveBracketPreview = /[（\(\)）]/.test(draftPreviewText);
+  const plotNodes = showPlotNodesModal ? getAvailablePlotNodes(latestSessionRef.current) : [];
 
   return (
     <div className="theater-app flex flex-col h-full bg-[#F6FBFF] dark:bg-zinc-950 text-[#24445C] dark:text-zinc-100 select-none overflow-hidden font-sans relative">
+      {/* Inline Toast Notice */}
+      {toastText && (
+        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-70 px-4 py-1.5 rounded-full bg-[#24445C] text-white text-xs font-bold shadow-lg flex items-center gap-1.5 animate-fadeIn">
+          <Check className="w-3.5 h-3.5 text-sky-300" />
+          <span>{toastText}</span>
+        </div>
+      )}
+
       {/* Top Header Bar */}
       <div className="theater-header px-3 sm:px-4 py-2.5 sm:py-3 bg-white/95 dark:bg-zinc-900/90 backdrop-blur border-b border-[#CFE8F7] dark:border-zinc-800 flex items-center justify-between gap-2 shrink-0 shadow-sm z-20">
         <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
@@ -466,7 +756,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
                   className="fixed inset-0 z-20"
                   onClick={() => setShowMoreMenu(false)}
                 />
-                <div className="absolute right-0 mt-1.5 w-44 rounded-2xl bg-white dark:bg-zinc-900 border border-[#CFE8F7] dark:border-zinc-800 shadow-xl py-1.5 z-30">
+                <div className="absolute right-0 mt-1.5 w-48 rounded-2xl bg-white dark:bg-zinc-900 border border-[#CFE8F7] dark:border-zinc-800 shadow-xl py-1.5 z-30">
                   {!session.conquestState?.enabled && session.status !== 'ended' && (
                     <button
                       type="button"
@@ -476,6 +766,16 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
                       <Sparkles className="w-3.5 h-3.5" /> 开启攻略模式
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMoreMenu(false);
+                      setShowPlotNodesModal(true);
+                    }}
+                    className="w-full px-3.5 py-2 text-left text-xs font-bold text-[#2B6CB0] dark:text-sky-300 hover:bg-[#EAF6FF] dark:hover:bg-zinc-800 flex items-center gap-2"
+                  >
+                    <BookmarkCheck className="w-3.5 h-3.5" /> 读取之前的剧情节点
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -493,13 +793,14 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
         </div>
       </div>
 
-      {/* Collapsible Conquest Panel (only when Conquest Mode is enabled, collapsed by default) */}
+      {/* Collapsible Conquest Panel (only when Conquest Mode is enabled) */}
       {session.conquestState?.enabled && (
         <TheaterConquestPanel
           conquestState={session.conquestState}
           onManualChange={handleManualConquestChange}
           onRevertRound={handleRevertRoundConquest}
-          onResetConquest={handleResetConquest}
+          onResetConquest={() => void handleResetConquest()}
+          onOpenPlotNodes={() => setShowPlotNodesModal(true)}
         />
       )}
 
@@ -515,7 +816,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
           </p>
         </div>
 
-        {/* Messages List (Unified single bubble + bracket coloring for both user and AI) */}
+        {/* Messages List */}
         {messages.map((msg) => {
           if (msg.sender === 'system') {
             return (
@@ -530,9 +831,13 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
           const isUser = msg.sender === 'user';
           const avatar = isUser ? '' : aiChar?.avatar;
           const name = isUser ? resolvedUserRole.name : resolvedAiRole.name;
+          const isBeingEdited = editingUserMsg?.id === msg.id;
 
           return (
-            <div key={msg.id} className={`flex items-start gap-2.5 sm:gap-3 ${isUser ? 'flex-row-reverse' : ''}`}>
+            <div
+              key={msg.id}
+              className={`flex items-start gap-2.5 sm:gap-3 group ${isUser ? 'flex-row-reverse' : ''}`}
+            >
               {!isUser && (
                 <img
                   src={avatar}
@@ -545,16 +850,50 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
                   isUser ? 'items-end' : 'items-start'
                 }`}
               >
-                <div className="text-[11px] text-[#6F8798] dark:text-zinc-400 font-medium px-1">
-                  {name} •{' '}
-                  {new Date(msg.timestamp).toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })}
+                <div className="flex items-center gap-1.5 text-[11px] text-[#6F8798] dark:text-zinc-400 font-medium px-1">
+                  <span>
+                    {name} •{' '}
+                    {new Date(msg.timestamp).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActionMenuMsg(msg)}
+                    aria-label="消息操作菜单"
+                    title="消息操作（可长按气泡打开）"
+                    className="p-0.5 rounded-md opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-[#EAF6FF] dark:hover:bg-zinc-800 text-[#6F8798] dark:text-zinc-400 transition"
+                  >
+                    <MoreHorizontal className="w-3.5 h-3.5" />
+                  </button>
                 </div>
 
                 <div
-                  className={`px-4 py-3.5 rounded-3xl text-sm leading-relaxed select-text break-words [overflow-wrap:anywhere] ${
+                  onTouchStart={(e) => {
+                    const t = e.touches[0];
+                    if (t) handleBubblePointerDown(msg, t.clientX, t.clientY);
+                  }}
+                  onTouchMove={(e) => {
+                    const t = e.touches[0];
+                    if (t) handleBubblePointerMove(t.clientX, t.clientY);
+                  }}
+                  onTouchEnd={clearLongPressTimer}
+                  onTouchCancel={clearLongPressTimer}
+                  onMouseDown={(e) => {
+                    if (e.button === 0) handleBubblePointerDown(msg, e.clientX, e.clientY);
+                  }}
+                  onMouseMove={(e) => handleBubblePointerMove(e.clientX, e.clientY)}
+                  onMouseUp={clearLongPressTimer}
+                  onMouseLeave={clearLongPressTimer}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    clearLongPressTimer();
+                    setActionMenuMsg(msg);
+                  }}
+                  className={`px-4 py-3.5 rounded-3xl text-sm leading-relaxed select-none touch-manipulation break-words [overflow-wrap:anywhere] transition ${
+                    isBeingEdited ? 'ring-2 ring-sky-500' : ''
+                  } ${
                     isUser
                       ? 'bg-[#E3F2FD] border border-[#B3DAF7] dark:bg-sky-950/60 dark:border-sky-800 rounded-tr-sm shadow-[0_4px_14px_rgba(99,179,237,0.14)]'
                       : 'bg-white dark:bg-zinc-900 border border-[#CFE8F7] dark:border-zinc-800 rounded-tl-sm shadow-[0_4px_16px_rgba(99,179,237,0.06)]'
@@ -584,7 +923,11 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
             />
             <div className="p-4 rounded-3xl bg-white dark:bg-zinc-900 border border-[#CFE8F7] dark:border-zinc-800 text-[#6F8798] dark:text-zinc-400 text-xs flex items-center gap-2 shadow-sm">
               <RefreshCw className="w-4 h-4 animate-spin text-[#3182CE]" />
-              <span>{resolvedAiRole.name} 正在结合人设与当前剧情构思回应...</span>
+              <span>
+                {regeneratingMessageId
+                  ? `${resolvedAiRole.name} 正在重新构思回复...`
+                  : `${resolvedAiRole.name} 正在结合身份权限、人设与当前剧情构思回应...`}
+              </span>
             </div>
           </div>
         )}
@@ -614,17 +957,34 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
         <div ref={messagesEndRef} />
       </div>
 
-      {/* Unified Bottom Input Bar (Single textarea + single Send button, matches Offline Mode UX) */}
+      {/* Unified Bottom Input Bar */}
       {session.status === 'ended' ? (
         <div className="p-4 bg-white/95 dark:bg-zinc-900 border-t border-[#CFE8F7] dark:border-zinc-800 text-center text-xs text-[#6F8798] dark:text-zinc-400 shrink-0 font-medium">
-          该剧场冒险已完结，可前往「剧场存档」随时回顾完整回忆录。
+          该剧场冒险已完结，可前往「剧场存档」随时回顾完整回忆录，或从右上角菜单读取历史节点继续。
         </div>
       ) : (
         <form
           onSubmit={handleSendMessage}
           className="p-3 sm:p-3.5 bg-white/95 dark:bg-zinc-900/95 backdrop-blur border-t border-[#CFE8F7] dark:border-zinc-800 shrink-0 space-y-2 max-w-3xl mx-auto w-full"
         >
-          {/* Real-time bracket preview using the exact same parser & coloring as sent bubbles */}
+          {/* Active Editing Banner */}
+          {editingUserMsg && (
+            <div className="px-3 py-1.5 rounded-xl bg-[#EAF6FF] dark:bg-sky-950/50 border border-[#B3DAF7] dark:border-sky-800 flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-1.5 min-w-0 text-[#2B6CB0] dark:text-sky-300 font-bold">
+                <Pencil className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">正在修改消息：{editingUserMsg.originalText}</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleCancelEditUserMessage}
+                className="px-2 py-0.5 rounded-lg bg-white dark:bg-zinc-900 text-[#6F8798] dark:text-zinc-300 text-[11px] font-bold border border-[#CFE8F7] dark:border-zinc-700 shrink-0"
+              >
+                取消
+              </button>
+            </div>
+          )}
+
+          {/* Real-time bracket preview */}
           {showLiveBracketPreview && draftPreviewText.trim() && (
             <div className="px-3 py-2 rounded-xl bg-[#F6FBFF] dark:bg-zinc-950 border border-[#CFE8F7] dark:border-zinc-800 text-xs max-h-24 overflow-y-auto">
               <TheaterFormattedText text={draftPreviewText} compact />
@@ -637,7 +997,11 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
               ref={composerEditor.mergedRef}
               rows={1}
               defaultValue=""
-              placeholder={`对 ${resolvedAiRole.name} 说点什么或用（）描写神态动作...`}
+              placeholder={
+                editingUserMsg
+                  ? '编辑后的内容将直接替换原消息...'
+                  : `对 ${resolvedAiRole.name} 说点什么或用（）描写神态动作...`
+              }
               {...composerEditor.eventProps}
               onKeyDown={handleComposerKeyDown}
               disabled={isGenerating}
@@ -652,10 +1016,421 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
                   : 'bg-[#D9EDFC] dark:bg-zinc-800 text-[#6F8798] dark:text-zinc-500 opacity-75'
               } disabled:cursor-not-allowed`}
             >
-              <Send className="w-4 h-4" /> 发送
+              {editingUserMsg ? (
+                <>
+                  <Check className="w-4 h-4" /> 保存
+                </>
+              ) : (
+                <>
+                  <Send className="w-4 h-4" /> 发送
+                </>
+              )}
             </button>
           </div>
         </form>
+      )}
+
+      {/* Long-Press Message Action Sheet */}
+      {actionMenuMsg && (
+        <div
+          className="fixed inset-0 z-60 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs p-4 animate-fadeIn"
+          onClick={() => setActionMenuMsg(null)}
+        >
+          <div
+            className="w-full max-w-sm bg-white dark:bg-zinc-900 rounded-3xl p-4 shadow-2xl border border-[#CFE8F7] dark:border-zinc-800 space-y-2.5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="text-center pb-2 border-b border-[#EAF6FF] dark:border-zinc-800">
+              <div className="text-xs font-extrabold text-[#24445C] dark:text-zinc-100">
+                {actionMenuMsg.sender === 'user' ? '用户消息操作' : 'AI 消息操作'}
+              </div>
+              <p className="text-[11px] text-[#6F8798] dark:text-zinc-400 truncate mt-0.5 px-4">
+                “{actionMenuMsg.text.slice(0, 36)}”
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <button
+                type="button"
+                onClick={() => void handleCopyMessage(actionMenuMsg)}
+                className="w-full py-2.5 px-4 rounded-xl bg-[#F6FBFF] dark:bg-zinc-800 hover:bg-[#EAF6FF] text-[#24445C] dark:text-zinc-100 text-xs font-bold flex items-center justify-center gap-2 transition"
+              >
+                <Copy className="w-4 h-4 text-[#3182CE]" /> 复制
+              </button>
+
+              {actionMenuMsg.sender === 'user' && session.status !== 'ended' && (
+                <>
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => handleStartEditUserMessage(actionMenuMsg)}
+                    className="w-full py-2.5 px-4 rounded-xl bg-[#EAF6FF] dark:bg-sky-950/50 hover:bg-[#D9EDFC] text-[#2B6CB0] dark:text-sky-300 text-xs font-bold flex items-center justify-center gap-2 transition disabled:opacity-45"
+                  >
+                    <Pencil className="w-4 h-4" /> 修改
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => {
+                      const target = actionMenuMsg;
+                      setActionMenuMsg(null);
+                      void handleRegenerateFromUserMessage(target.id);
+                    }}
+                    className="w-full py-2.5 px-4 rounded-xl bg-[#3182CE] hover:bg-[#2B6CB0] text-white text-xs font-bold flex items-center justify-center gap-2 transition disabled:opacity-45"
+                  >
+                    <RotateCcw className="w-4 h-4" /> 从此处重新生成
+                  </button>
+                </>
+              )}
+
+              {actionMenuMsg.sender === 'ai' && (
+                <>
+                  {session.status !== 'ended' && (
+                    <button
+                      type="button"
+                      disabled={isGenerating}
+                      onClick={() => void handleRequestRegenerateAiMessage(actionMenuMsg)}
+                      className="w-full py-2.5 px-4 rounded-xl bg-[#EAF6FF] dark:bg-sky-950/50 hover:bg-[#D9EDFC] text-[#2B6CB0] dark:text-sky-300 text-xs font-bold flex items-center justify-center gap-2 transition disabled:opacity-45"
+                    >
+                      <RotateCcw className="w-4 h-4" /> 重新回复
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => void handleRequestDeleteAiMessage(actionMenuMsg)}
+                    className="w-full py-2.5 px-4 rounded-xl bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100 text-[#9F1239] dark:text-rose-300 text-xs font-bold flex items-center justify-center gap-2 transition disabled:opacity-45"
+                  >
+                    <Trash2 className="w-4 h-4" /> 删除
+                  </button>
+                </>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setActionMenuMsg(null)}
+              className="w-full py-2 rounded-xl bg-slate-100 dark:bg-zinc-950 text-[#6F8798] dark:text-zinc-400 text-xs font-bold transition"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Edited Earlier User Message -> "仅修改文字" vs "从此处重新生成" */}
+      {pendingUserEditChoice && (
+        <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn">
+          <div className="w-full max-w-sm bg-white dark:bg-zinc-900 rounded-3xl p-5 shadow-2xl border border-[#CFE8F7] dark:border-zinc-800 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-[#24445C] dark:text-zinc-100">
+                如何应用本次修改？
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPendingUserEditChoice(null)}
+                className="w-7 h-7 rounded-full bg-slate-100 dark:bg-zinc-800 flex items-center justify-center text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-[#4A6478] dark:text-zinc-300 leading-relaxed">
+              该消息后面已存在后续剧情，请选择保存方式：
+            </p>
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const payload = pendingUserEditChoice;
+                  setPendingUserEditChoice(null);
+                  void handleSaveEditedUserMessageTextOnly(payload.messageId, payload.newText);
+                }}
+                className="w-full py-2.5 px-4 rounded-xl border border-[#CFE8F7] dark:border-zinc-700 bg-[#F6FBFF] dark:bg-zinc-950 hover:bg-[#EAF6FF] text-xs font-bold text-[#24445C] dark:text-zinc-100 text-left space-y-0.5 transition"
+              >
+                <div>仅修改文字</div>
+                <div className="text-[11px] font-normal text-[#6F8798] dark:text-zinc-400">
+                  只修正原消息内容，保留后续剧情与数值
+                </div>
+              </button>
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => {
+                  const payload = pendingUserEditChoice;
+                  setPendingUserEditChoice(null);
+                  void handleRegenerateFromUserMessage(payload.messageId, payload.newText);
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-[#3182CE] hover:bg-[#2B6CB0] text-white text-xs font-bold text-left space-y-0.5 transition"
+              >
+                <div>从此处重新生成</div>
+                <div className="text-[11px] font-normal text-sky-100">
+                  删除并回滚该消息之后的剧情、数值与临时记忆，按新内容重新生成回复
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Edited Latest User Message (no reply after it) -> optional trigger AI reply */}
+      {pendingLatestUserReplyPrompt && (
+        <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn">
+          <div className="w-full max-w-sm bg-white dark:bg-zinc-900 rounded-3xl p-5 shadow-2xl border border-[#CFE8F7] dark:border-zinc-800 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-[#24445C] dark:text-zinc-100">
+                消息已修改
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPendingLatestUserReplyPrompt(null)}
+                className="w-7 h-7 rounded-full bg-slate-100 dark:bg-zinc-800 flex items-center justify-center text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-[#4A6478] dark:text-zinc-300 leading-relaxed">
+              原消息内容已替换保存，是否立即让 {resolvedAiRole.name} 根据修改后的内容重新回复？
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingLatestUserReplyPrompt(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 text-xs font-bold text-[#6F8798] dark:text-zinc-300"
+              >
+                仅保存
+              </button>
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => {
+                  const payload = pendingLatestUserReplyPrompt;
+                  setPendingLatestUserReplyPrompt(null);
+                  void handleRegenerateFromUserMessage(payload.messageId, payload.newText);
+                }}
+                className="px-4 py-2 rounded-xl bg-[#3182CE] hover:bg-[#2B6CB0] text-white text-xs font-bold transition"
+              >
+                立即回复
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Delete Middle AI Message -> "仅删除该条" vs "从此处截断" */}
+      {pendingAiDeleteChoice && (
+        <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn">
+          <div className="w-full max-w-sm bg-white dark:bg-zinc-900 rounded-3xl p-5 shadow-2xl border border-[#CFE8F7] dark:border-zinc-800 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-[#24445C] dark:text-zinc-100">
+                删除中间 AI 回复
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPendingAiDeleteChoice(null)}
+                className="w-7 h-7 rounded-full bg-slate-100 dark:bg-zinc-800 flex items-center justify-center text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-[#4A6478] dark:text-zinc-300 leading-relaxed">
+              该条回复后面还有后续剧情，请选择删除方式（均会同步回滚对应数值与记忆）：
+            </p>
+            <div className="space-y-2">
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => void handleDeleteAiSingleOnly(pendingAiDeleteChoice)}
+                className="w-full py-2.5 px-4 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50/70 dark:bg-rose-950/40 hover:bg-rose-100 text-xs font-bold text-[#9F1239] dark:text-rose-200 text-left space-y-0.5 transition"
+              >
+                <div>仅删除该条</div>
+                <div className="text-[11px] font-normal opacity-80">
+                  移除该条消息并撤销其产生的攻略值、厌恶值与临时记忆，保留其余消息
+                </div>
+              </button>
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => void handleTruncateFromAiMessage(pendingAiDeleteChoice)}
+                className="w-full py-2.5 px-4 rounded-xl bg-[#9F1239] hover:bg-rose-800 text-white text-xs font-bold text-left space-y-0.5 transition"
+              >
+                <div>从此处截断</div>
+                <div className="text-[11px] font-normal text-rose-100">
+                  删除该条及之后的全部剧情，完整回滚至此节点前的状态
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Confirm Regenerate Middle AI Message */}
+      {pendingMiddleRegenConfirm && (
+        <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn">
+          <div className="w-full max-w-sm bg-white dark:bg-zinc-900 rounded-3xl p-5 shadow-2xl border border-[#CFE8F7] dark:border-zinc-800 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-[#24445C] dark:text-zinc-100">
+                确认重新回复？
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPendingMiddleRegenConfirm(null)}
+                className="w-7 h-7 rounded-full bg-slate-100 dark:bg-zinc-800 flex items-center justify-center text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-[#4A6478] dark:text-zinc-300 leading-relaxed">
+              该条 AI 回复后面已有后续剧情。重新回复会先回滚并清除该条及之后的剧情、攻略值/厌恶值变化和临时记忆，再用此前有效上下文重新生成，是否继续？
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingMiddleRegenConfirm(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 text-xs font-bold text-[#6F8798] dark:text-zinc-300"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => void executeRegenerateAiMessage(pendingMiddleRegenConfirm)}
+                className="px-4 py-2 rounded-xl bg-[#3182CE] hover:bg-[#2B6CB0] text-white text-xs font-bold transition"
+              >
+                回滚并重新回复
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Conquest Failed Modal (厌恶值 === 100) */}
+      {showMissionFailedModal && (
+        <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4 animate-fadeIn">
+          <div className="w-full max-w-sm bg-white dark:bg-zinc-900 rounded-3xl p-6 shadow-2xl border border-rose-200 dark:border-rose-800 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold text-[#9F1239] dark:text-rose-300 flex items-center gap-2">
+                <XCircle className="w-5 h-5" /> 攻略失败
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowMissionFailedModal(false)}
+                className="w-7 h-7 rounded-full bg-slate-100 dark:bg-zinc-800 flex items-center justify-center text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-[#4A6478] dark:text-zinc-300 leading-relaxed">
+              当前厌恶值已达到 100，已判定为「攻略失败」。攻略值将停止正常增加，也不会因对方或自己随口道歉而自动恢复。请选择下一步操作：
+            </p>
+
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMissionFailedModal(false);
+                  setShowPlotNodesModal(true);
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-[#3182CE] hover:bg-[#2B6CB0] text-white text-xs font-bold flex items-center justify-center gap-1.5 transition"
+              >
+                <BookmarkCheck className="w-4 h-4" /> 读取之前的剧情节点
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMissionFailedModal(false);
+                  void handleResetConquest('攻略失败后用户选择重新攻略');
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-[#9F1239] hover:bg-rose-800 text-white text-xs font-bold transition"
+              >
+                重新攻略（重置数值为初始状态）
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowMissionFailedModal(false)}
+                className="w-full py-2 rounded-xl border border-slate-200 dark:border-zinc-700 text-xs font-bold text-[#6F8798] dark:text-zinc-300"
+              >
+                暂留当前页面
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Plot Nodes Checkpoint Picker Modal */}
+      {showPlotNodesModal && (
+        <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn">
+          <div className="w-full max-w-md bg-white dark:bg-zinc-900 rounded-3xl p-5 shadow-2xl border border-[#CFE8F7] dark:border-zinc-800 space-y-4 max-h-[82vh] flex flex-col">
+            <div className="flex items-center justify-between shrink-0">
+              <h3 className="text-sm font-extrabold text-[#24445C] dark:text-zinc-100 flex items-center gap-2">
+                <BookmarkCheck className="w-4 h-4 text-[#3182CE]" /> 读取之前的剧情节点
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowPlotNodesModal(false)}
+                className="w-7 h-7 rounded-full bg-slate-100 dark:bg-zinc-800 flex items-center justify-center text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-[11px] text-[#6F8798] dark:text-zinc-400 shrink-0 leading-relaxed">
+              选择任意历史节点后，将彻底删除该节点之后的剧情与临时记忆，并把攻略值、厌恶值、场景状态恢复到当时快照。
+            </p>
+
+            <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+              {plotNodes.length === 0 ? (
+                <div className="text-center py-8 text-xs text-[#6F8798]">暂无可读取的历史节点</div>
+              ) : (
+                plotNodes.map((node) => (
+                  <div
+                    key={node.messageId}
+                    className="p-3 rounded-2xl bg-[#F6FBFF] dark:bg-zinc-950 border border-[#CFE8F7] dark:border-zinc-800 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold text-[#24445C] dark:text-zinc-100">
+                        {node.label}
+                      </span>
+                      <span className="text-[10px] text-[#6F8798] dark:text-zinc-400 font-mono">
+                        {new Date(node.timestamp).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </div>
+                    {session.conquestState?.enabled && (
+                      <div className="flex items-center gap-2 text-[11px] font-bold">
+                        <span className="text-[#2B6CB0] dark:text-sky-300">
+                          攻略值 {node.strategyProgress}/100
+                        </span>
+                        <span className="text-slate-300 dark:text-zinc-600">｜</span>
+                        <span className="text-[#9F1239] dark:text-rose-300">
+                          厌恶值 {node.disgust}/100
+                        </span>
+                        <span className="text-[10px] text-[#6F8798] font-normal truncate">
+                          · {node.location}
+                        </span>
+                      </div>
+                    )}
+                    <p className="text-[11px] text-[#4A6478] dark:text-zinc-300 line-clamp-2">
+                      {node.previewText}
+                    </p>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        disabled={isGenerating}
+                        onClick={() => void handleRestorePlotNode(node.messageIndex)}
+                        className="px-3 py-1.5 rounded-xl bg-[#3182CE] hover:bg-[#2B6CB0] text-white text-[11px] font-bold transition"
+                      >
+                        读取此节点
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Role Card Modal */}
