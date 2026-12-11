@@ -4969,7 +4969,8 @@ ${devicesSummary}
         allowMemoryInReply
           ? `【默认必须为 []】！每轮最多只能输出 1 条高价值操作；普通闲聊、寒暄、情绪碎片（如“我困了”“今天吃啥”）、AI自己的台词、或没有长期价值的话必须输出 []。
    - 仅当本轮用户明确表达了值得长期记住的事实（如“记住我不能吃青霉素”、过敏史、核心偏好、边界底线、重要约定、长期项目/目标）时才输出：
-     [{ "action": "add" | "merge" | "replace", "targetIndex": null | 记忆编号数字, "content": "精炼第三人称陈述句", "category": "core|preference|boundary|health|project|relationship|experience", "importance": 85~100整数, "confidence": 0.85~1.0小数, "reason": "简短原因" }]
+     [{ "action": "add" | "merge" | "replace", "targetIndex": null | 记忆编号数字, "content": "完整第三人称陈述句", "category": "core|preference|boundary|health|project|relationship|experience", "importance": 85~100整数, "confidence": 0.85~1.0小数, "reason": "简短原因" }]
+   - content 不设固定字数上限；必须完整保留事件、关系、约定、时间与场景中的关键信息，不得为了压缩字数而截断或省略重要内容。
    - 严禁“对话提及:”“用户说了:”等机械前缀，严禁“...”截断句，严禁直接照抄无上下文原话。
    - 必须满足 importance >= 85 且 confidence >= 0.85；达不到门槛一律输出 []。
    - 若上方记忆库某条编号后标有 [手动保护]，绝对禁止 merge/replace 它；若记忆库已包含相同信息，不要重复添加，输出 []。
@@ -8951,6 +8952,7 @@ ${isExplicit ? `【当前用户明确请求输入】：\n${safeUserMessage}\n` :
    - "ignore": 不值得记录（无需输出或仅作说明）。
 5. 【格式要求】：
    - content 必须是以“用户”或“双方”开头的第三人称完整陈述句，严禁出现“对话提及:”“用户说了:”“第1句:”等机械前缀，严禁省略号截断。
+   - content 不设固定字数上限；必须保存足以还原事实的完整信息，不得为了简短而截掉关键人物、关系、时间、地点、事件经过或约定。
    - category 只能是以下之一：core | preference | boundary | health | project | relationship | experience。
 
 请严格仅返回 JSON 格式：
@@ -9559,7 +9561,7 @@ app.post('/api/gemini/telepathy-generate-memory', async (req, res) => {
 - 答题详情：
 ${roundsSummary}
 
-请根据玩家在本局中的真实选择与偏好（如喜欢的休闲方式、食物喜好、性格倾向等），提炼生成一条精炼的单条长期记忆（20~50字以内）。
+请根据玩家在本局中的真实选择与偏好（如喜欢的休闲方式、食物喜好、性格倾向等），生成一条完整、具体的单条长期记忆。记忆内容不设固定字数上限，不得为了缩短文字而遗漏关键选择、偏好或互动背景。
 例如：“${userName}在‘心有灵犀’中喜欢选择打游戏作为休闲方式，在陌生海岛旅行更想先大吃一顿。”
 格式要求：客观描述玩家的喜好与互动事实，直接输出内容，不要带引号。`;
 
