@@ -6,6 +6,7 @@ import {
   TheaterMessage,
   TheaterDrawResult,
   TheaterConquestState,
+  TheaterTempMemoryItem,
 } from '../../types';
 import { BUILTIN_THEATER_PRESETS } from './theaterPresets';
 import { getRecentDrawIdsFromDb, addRecentDrawIdToDb } from './theaterDb';
@@ -404,7 +405,9 @@ export async function sendTheaterChatMessage(
   updatedChapter?: string;
   intimacyDelta?: number;
   updatedConquestState?: TheaterConquestState;
+  updatedTempMemories?: TheaterTempMemoryItem[];
   newlyCompletedMission?: boolean;
+  newlyFailedMission?: boolean;
 }> {
   const apiConfig = getApiConfigForEngine();
   const { textApiConfig } = apiConfig;
@@ -577,6 +580,7 @@ ${responseSchemaSection}`;
 
   let updatedConquestState: TheaterConquestState | undefined = session.conquestState;
   let newlyCompletedMission = false;
+  let newlyFailedMission = false;
 
   if (session.conquestState?.enabled) {
     const outcome = applyAiConquestOutcome(session.conquestState, {
@@ -589,6 +593,7 @@ ${responseSchemaSection}`;
     });
     updatedConquestState = outcome.nextState;
     newlyCompletedMission = outcome.newlyCompletedMission;
+    newlyFailedMission = outcome.newlyFailedMission;
   }
 
   const replyMsg: TheaterMessage = {
@@ -607,6 +612,7 @@ ${responseSchemaSection}`;
     intimacyDelta,
     updatedConquestState,
     newlyCompletedMission,
+    newlyFailedMission,
   };
 }
 
