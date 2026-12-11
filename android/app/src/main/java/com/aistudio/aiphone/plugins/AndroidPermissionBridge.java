@@ -131,6 +131,7 @@ public class AndroidPermissionBridge extends Plugin {
     private static final float NOTIF_AVATAR_CORNER_RADIUS = 12f;
 
     private static final ExecutorService AVATAR_EXECUTOR = Executors.newFixedThreadPool(2);
+    private static final ExecutorService SCREEN_VIEW_EXECUTOR = Executors.newFixedThreadPool(2);
     private static final LruCache<String, String> APP_ICON_BASE64_CACHE = new LruCache<>(64);
     private volatile String pendingCameraPhotoPath = null;
     private volatile boolean screenCaptureInFlight = false;
@@ -2323,7 +2324,7 @@ public class AndroidPermissionBridge extends Plugin {
             return;
         }
 
-        bgExecutor.execute(() -> {
+        SCREEN_VIEW_EXECUTOR.execute(() -> {
             byte[] rawBytes = null;
             try {
                 AiAccessibilityService.SingleCaptureResult res = AiAccessibilityService.captureSingleFrameBlocking(9_000L);
@@ -2422,7 +2423,7 @@ public class AndroidPermissionBridge extends Plugin {
         }
 
         call.setKeepAlive(true);
-        bgExecutor.execute(() -> {
+        SCREEN_VIEW_EXECUTOR.execute(() -> {
             String decision = ScreenViewNoticeManager.awaitBackgroundAskDecision(ctx, askId, 35_000L);
             boolean allowed = "ALLOW".equals(decision);
             JSObject ret = new JSObject();

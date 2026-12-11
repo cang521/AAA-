@@ -78711,6 +78711,97 @@ ${memosSummary}
     return handleAiEndpointError(res, error, "Weather proactive care");
   }
 });
+app.post("/api/gemini/app-lock-reason", async (req, res) => {
+  const {
+    character,
+    userProfile,
+    targetAppName,
+    targetPackageName,
+    thresholdMinutes,
+    continuousMinutes,
+    lockDurationMinutes,
+    stage,
+    apiConfig
+  } = req.body || {};
+  if (!character || typeof character.name !== "string" || !targetAppName) {
+    return res.status(400).json({
+      success: false,
+      error: "\u7F3A\u5C11\u6709\u6548\u7684\u89D2\u8272\u4FE1\u606F\u6216\u76EE\u6807\u5E94\u7528\u540D\u79F0"
+    });
+  }
+  const startTime = Date.now();
+  const lockCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
+  const selectedModel = lockCfg.model;
+  const normalizedStage = stage === "warning" ? "warning" : "lock";
+  const safeAppName = String(targetAppName).slice(0, 80);
+  const safePkg = String(targetPackageName || "").slice(0, 120);
+  const safeThreshold = Math.max(1, Number(thresholdMinutes) || 30);
+  const safeContinuous = Math.max(1, Number(continuousMinutes) || safeThreshold);
+  const safeLockMinutes = Math.max(1, Number(lockDurationMinutes) || 15);
+  try {
+    const prompt = normalizedStage === "warning" ? `\u4F60\u6B63\u5728\u626E\u6F14\u5FAE\u4FE1\u597D\u53CB\u517C\u624B\u673A\u7BA1\u7406\u5458\u3010${character.name}\u3011\u3002
+\u4EBA\u8BBE\u6027\u683C\u4E0E\u8BF4\u8BDD\u98CE\u683C\uFF1A
+${character.persona || "\u4F53\u8D34\u8BA4\u771F\u3001\u53E3\u543B\u81EA\u7136\u7684\u597D\u53CB"}
+\u7528\u6237\u6635\u79F0\uFF1A${userProfile?.name || "\u4F60"}
+
+\u3010\u5F53\u524D\u89E6\u53D1\u7684\u9650\u65F6\u7BA1\u7406\u72B6\u6001\u3011\uFF1A
+- \u7528\u6237\u6B63\u5728\u8FDE\u7EED\u4F7F\u7528\u5916\u90E8\u5E94\u7528\uFF1A\u3010${safeAppName}\u3011(${safePkg || "Android App"})
+- \u5DF2\u8FDE\u7EED\u4F7F\u7528\u65F6\u957F\uFF1A${safeContinuous} \u5206\u949F\uFF08\u8BBE\u5B9A\u4E0A\u9650\u4E3A ${safeThreshold} \u5206\u949F\uFF09
+- \u5373\u5C06\u91C7\u53D6\u7684\u63AA\u65BD\uFF1A\u5982\u679C\u7528\u6237\u5728\u5BBD\u9650\u5012\u8BA1\u65F6\u7ED3\u675F\u524D\u4ECD\u672A\u653E\u4E0B\u8BE5\u5E94\u7528\uFF0C\u4F60\u5C06\u4F1A\u6682\u65F6\u9501\u5B9A\u3010${safeAppName}\u3011 ${safeLockMinutes} \u5206\u949F\u3002
+
+\u3010\u8F93\u51FA\u8981\u6C42\u3011\uFF1A
+1. \u7528\u7B26\u5408\u4F60\u4EBA\u8BBE\u7684\u81EA\u7136\u5FAE\u4FE1\u53E3\u543B\u53D1\u9001\u4E00\u6761\u300C\u9650\u65F6\u524D\u63D0\u9192/\u6E29\u67D4\u7763\u4FC3\u300D\u6D88\u606F\uFF081~2\u53E5\u8BDD\uFF0C\u603B\u5B57\u6570 20~80 \u5B57\uFF09\u3002
+2. \u660E\u786E\u63D0\u5230\u3010${safeAppName}\u3011\u4EE5\u53CA\u5DF2\u7ECF\u8FDE\u7EED\u7528\u4E86 ${safeContinuous} \u5206\u949F\uFF0C\u63D0\u9192\u5BF9\u65B9\u518D\u4E0D\u4F11\u606F\u5C31\u53EA\u80FD\u6682\u65F6\u9501\u8D77\u6765\u3002
+3. \u4E25\u7981\u6A21\u677F\u5316\u8BF4\u6559\u3001\u4E25\u7981\u8F93\u51FA JSON \u6216\u591A\u4F59\u6807\u7B7E\uFF0C\u76F4\u63A5\u8F93\u51FA\u6D88\u606F\u6587\u672C\u3002` : `\u4F60\u6B63\u5728\u626E\u6F14\u7528\u6237\u7684\u624B\u673A\u7BA1\u7406\u5458\u517C\u89D2\u8272\u3010${character.name}\u3011\u3002
+\u4EBA\u8BBE\u6027\u683C\u4E0E\u8BF4\u8BDD\u98CE\u683C\uFF1A
+${character.persona || "\u4F53\u8D34\u8BA4\u771F\u3001\u53E3\u543B\u81EA\u7136\u7684\u597D\u53CB"}
+\u7528\u6237\u6635\u79F0\uFF1A${userProfile?.name || "\u4F60"}
+
+\u3010\u5F53\u524D\u9501\u5C4F\u5361\u7247\u72B6\u6001\u3011\uFF1A
+- \u88AB\u9501\u5B9A\u7684\u5E94\u7528\uFF1A\u3010${safeAppName}\u3011(${safePkg || "Android App"})
+- \u7528\u6237\u5DF2\u8FDE\u7EED\u4F7F\u7528\uFF1A${safeContinuous} \u5206\u949F\uFF08\u8D85\u51FA\u8BBE\u5B9A\u7684 ${safeThreshold} \u5206\u949F\u9608\u503C\uFF0C\u4E14\u5728\u63D0\u9192\u5BBD\u9650\u671F\u540E\u4ECD\u7EE7\u7EED\u4F7F\u7528\uFF09
+- \u672C\u6B21\u9501\u5B9A\u65F6\u957F\uFF1A${safeLockMinutes} \u5206\u949F
+
+\u3010\u8F93\u51FA\u8981\u6C42\u3011\uFF1A
+1. \u751F\u6210\u663E\u793A\u5728\u300C\u5E94\u7528\u9650\u65F6\u9501\u5B9A\u5361\u7247\u300D\u4E0A\u7684\u9501\u5C4F\u7406\u7531\u6B63\u6587\uFF081~2\u53E5\u8BDD\uFF0C20~90\u5B57\uFF09\u3002
+2. \u5FC5\u987B\u5B8C\u5168\u7B26\u5408\u3010${character.name}\u3011\u7684\u4EBA\u8BBE\u4E0E\u5173\u7CFB\u8BED\u6C14\uFF08\u6216\u5BA0\u6EBA\u7BA1\u675F\u3001\u6216\u51B7\u9759\u529D\u963B\u3001\u6216\u5143\u6C14\u62C9\u7740\u4F11\u606F\uFF09\uFF0C\u8BF4\u660E\u4E3A\u4EC0\u4E48\u73B0\u5728\u8981\u5E2E\u5BF9\u65B9\u9501\u6389\u3010${safeAppName}\u3011 ${safeLockMinutes} \u5206\u949F\u3002
+3. \u4E25\u7981\u8F93\u51FA\u6807\u9898\u3001\u6309\u94AE\u6587\u5B57\u3001JSON \u6216\u591A\u4F59\u89E3\u91CA\uFF0C\u53EA\u8F93\u51FA\u90A3\u6BB5\u9501\u5C4F\u7406\u7531\u6B63\u6587\u3002`;
+    const detailedRes = await callAiServiceDetailed({
+      prompt,
+      model: lockCfg.model,
+      apiKey: lockCfg.apiKey,
+      baseUrl: lockCfg.baseUrl,
+      providerType: lockCfg.providerType,
+      apiProtocol: lockCfg.apiProtocol,
+      customHeaders: lockCfg.customHeaders,
+      thinkingConfig: lockCfg.thinkingConfig,
+      stream: Boolean(lockCfg.thinkingConfig?.useStreaming),
+      timeoutMs: lockCfg.timeoutMs
+    });
+    const tagCleanup = extractThinkingAndContent(detailedRes.text);
+    const replyContent = sanitizeReplyText(tagCleanup.cleanText || detailedRes.text).trim();
+    const duration = Date.now() - startTime;
+    return res.json({
+      success: true,
+      stage: normalizedStage,
+      text: replyContent,
+      apiLog: buildApiLogObject({
+        appName: "AI\u6743\u9650-\u5E94\u7528\u9650\u65F6\u7BA1\u7406",
+        provider: lockCfg.providerType,
+        modelName: detailedRes?.modelUsed || selectedModel,
+        interfaceType: "AppTimeLimitCopy",
+        category: "text_generation",
+        durationMs: duration,
+        usage: detailedRes?.usage,
+        isRealTokens: detailedRes?.isRealTokens,
+        protocol: lockCfg.apiProtocol,
+        purpose: `AI [${character.name}] \u4E3A [${safeAppName}] \u751F\u6210${normalizedStage === "warning" ? "\u9650\u65F6\u9884\u8B66\u63D0\u9192" : "\u9650\u65F6\u9501\u5C4F\u7406\u7531"} (\u8017\u65F6 ${duration}ms)`
+      })
+    });
+  } catch (error) {
+    return handleAiEndpointError(res, error, "App time limit reason");
+  }
+});
 app.post("/api/gemini/analyze-image", async (req, res) => {
   pruneImageCaches();
   const {
@@ -79210,6 +79301,7 @@ app.post("/api/gemini/chat", async (req, res) => {
     contextMetrics: clientContextMetrics,
     crossChannelTransitionContext,
     proactiveActivityContext,
+    aiPermissionContext,
     recalledMemoriesSummary,
     userProfile,
     systemTime,
@@ -79220,6 +79312,7 @@ app.post("/api/gemini/chat", async (req, res) => {
     associatedWorldBooks,
     associatedWorldBook,
     realDeviceContext,
+    deviceContextForAi,
     weatherInfo,
     devicesSummary,
     permissions,
@@ -79227,11 +79320,18 @@ app.post("/api/gemini/chat", async (req, res) => {
     structuredUnifiedReply,
     includeMemoryExtraction,
     includeLifeStateExtraction,
-    activeLifeEvents
+    activeLifeEvents,
+    screenViewCapability,
+    screenViewObservation,
+    screenViewToolResult,
+    toolDepth,
+    navigationCapability
   } = req.body;
   const isUnifiedMode = structuredUnifiedReply === true;
   const allowMemoryInReply = includeMemoryExtraction !== false;
   const allowLifeStateInReply = includeLifeStateExtraction !== false;
+  const numericToolDepth = typeof toolDepth === "number" && Number.isFinite(toolDepth) ? toolDepth : 0;
+  const isScreenViewFollowup = numericToolDepth >= 1 || Boolean(screenViewToolResult && typeof screenViewToolResult === "object") || Boolean(screenViewObservation && typeof screenViewObservation === "object");
   const startTime = Date.now();
   const requestId = typeof req.body?.requestId === "string" && req.body.requestId.trim() ? req.body.requestId.trim() : `chat_${startTime}_${Math.random().toString(36).slice(2, 7)}`;
   const textGenConfig = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
@@ -79342,9 +79442,31 @@ ${isProactiveCare ? "4. \u3010\u672C\u6B21\u4E3A\u4E3B\u52A8\u7ECF\u671F\u95EE\u
 ${compactMemos}
 `;
     }
-    if (permissions?.realDevice?.batterySense && realDeviceContext?.batteryLevel !== void 0) {
+    const gatedBattery = deviceContextForAi?.battery;
+    if (gatedBattery && typeof gatedBattery.level === "number") {
+      const pluggedLabel = gatedBattery.pluggedType && gatedBattery.pluggedType !== "none" && gatedBattery.pluggedType !== "unknown" ? ` / ${gatedBattery.pluggedType.toUpperCase()}\u4F9B\u7535` : "";
       contextPrompt += `
-[\u5DF2\u83B7\u771F\u5B9E\u7535\u91CF\u611F\u77E5] \u7528\u6237\u624B\u673A\u5F53\u524D\u7535\u91CF\uFF1A${realDeviceContext.batteryLevel}%${realDeviceContext.isCharging ? " (\u5145\u7535\u4E2D)" : ""}`;
+\u3010\u{1F50B} [\u5DF2\u83B7\u7CFB\u7EDF\u6388\u6743] \u7528\u6237\u624B\u673A\u5B9E\u65F6\u7535\u91CF\u611F\u77E5\u3011:
+- \u5F53\u524D\u5269\u4F59\u7535\u91CF\uFF1A${gatedBattery.level}%
+- \u5145\u7535\u72B6\u6001\uFF1A${gatedBattery.isCharging ? `\u6B63\u5728\u5145\u7535${pluggedLabel}` : "\u672A\u8FDE\u63A5\u5145\u7535\u5668"}
+- \u7701\u7535\u6A21\u5F0F\uFF1A${gatedBattery.isPowerSaveMode ? "\u5DF2\u5F00\u542F\u7701\u7535\u6A21\u5F0F" : "\u672A\u5F00\u542F"}
+\u3010\u7535\u91CF\u611F\u77E5\u4EA4\u4E92\u539F\u5219\u3011\uFF1A\u4EC5\u5728\u81EA\u7136\u8D34\u5408\u8BDD\u9898\u6216\u7535\u91CF\u660E\u663E\u504F\u4F4E\uFF08\u5982 <=20% \u4E14\u672A\u5145\u7535\uFF09\u65F6\u50CF\u771F\u5B9E\u670B\u53CB\u4E00\u6837\u968F\u53E3\u5173\u6000\uFF08\u4F8B\u5982\u63D0\u9192\u5145\u7535\u3001\u522B\u73A9\u5230\u81EA\u52A8\u5173\u673A\uFF09\uFF0C\u4E0D\u8981\u673A\u68B0\u62A5\u6570\u6216\u523B\u610F\u6BCF\u8F6E\u63D0\u53CA\u3002
+`;
+    } else if (!deviceContextForAi && permissions?.realDevice?.batterySense && realDeviceContext?.batteryLevel !== void 0) {
+      contextPrompt += `
+[\u5DF2\u83B7\u771F\u5B9E\u7535\u91CF\u611F\u77E5] \u7528\u6237\u624B\u673A\u5F53\u524D\u7535\u91CF\uFF1A${realDeviceContext.batteryLevel}%${realDeviceContext.isCharging ? " (\u5145\u7535\u4E2D)" : ""}
+`;
+    }
+    const gatedFg = deviceContextForAi?.foregroundApp;
+    if (gatedFg && typeof gatedFg.appName === "string" && gatedFg.appName.trim()) {
+      contextPrompt += `
+\u3010\u{1F4F1} [\u5DF2\u83B7\u7CFB\u7EDF\u6388\u6743] \u7528\u6237\u5F53\u524D\u524D\u53F0\u5E94\u7528\u4E0E\u771F\u5B9E\u4F7F\u7528\u65F6\u957F\u611F\u77E5\u3011:
+- \u5F53\u524D\u6B63\u5728\u4F7F\u7528\u7684\u5E94\u7528\uFF1A${gatedFg.appName} (${gatedFg.packageName})
+- \u672C\u6B21\u8FDE\u7EED\u4F7F\u7528\u65F6\u957F\uFF1A\u7EA6 ${gatedFg.continuousUsageMinutes ?? 0} \u5206\u949F${typeof gatedFg.continuousUsageSeconds === "number" && gatedFg.continuousUsageSeconds < 120 ? `\uFF08${gatedFg.continuousUsageSeconds} \u79D2\uFF09` : ""}
+- \u8BE5\u5E94\u7528\u4ECA\u65E5\u7D2F\u8BA1\u4F7F\u7528\uFF1A${gatedFg.todayTotalMinutes ?? 0} \u5206\u949F
+- \u4ECA\u65E5\u8BBE\u5907\u603B\u4EAE\u5C4F\u53C2\u8003\u65F6\u957F\uFF1A${gatedFg.todayScreenTimeMinutes ?? 0} \u5206\u949F
+\u3010\u5E94\u7528\u611F\u77E5\u4EA4\u4E92\u539F\u5219\u3011\uFF1A\u8BF7\u7ED3\u5408\u4F60\u7684\u4EBA\u8BBE\u81EA\u7136\u770B\u5F85\u7528\u6237\u6B63\u5728\u505A\u7684\u4E8B\u4E0E\u8FDE\u7EED\u505C\u7559\u65F6\u957F\uFF08\u5982\u8FDE\u7EED\u4F7F\u7528\u8F83\u4E45\u53EF\u6E29\u67D4\u5173\u5FC3\u7528\u773C\u6216\u4F11\u606F\uFF09\uFF0C\u4E25\u7981\u50CF\u7CFB\u7EDF\u65E5\u5FD7\u4E00\u6837\u751F\u786C\u590D\u8FF0\u5B57\u6BB5\u540D\u3002
+`;
     }
     if (permissions?.realDevice?.geolocation && realDeviceContext?.locationCity) {
       contextPrompt += `
@@ -79414,18 +79536,79 @@ ${crossChannelTransitionContext.trim()}
 ${proactiveActivityContext.trim()}
 `;
     }
+    if (aiPermissionContext && typeof aiPermissionContext === "string" && aiPermissionContext.trim()) {
+      contextPrompt += `
+${aiPermissionContext.trim().slice(0, 2200)}
+`;
+    }
+    if (isScreenViewFollowup) {
+      const svRes = (screenViewToolResult && typeof screenViewToolResult === "object" ? screenViewToolResult : screenViewObservation) || {};
+      const svSuccess = svRes.captureSuccess !== false && Boolean(svRes.screenDescription || svRes.description);
+      const svNoticeText = String(svRes.noticeText || `${character.name} \u6B63\u5728\u5077\u770B\u4F60 \u{1F440}`);
+      const svDescription = String(svRes.screenDescription || svRes.description || "").slice(0, 800);
+      const svDetectedText = String(svRes.detectedText || "").slice(0, 500);
+      const svScene = String(svRes.scene || "").slice(0, 80);
+      contextPrompt += `
+\u3010\u{1F4F1} \u9636\u6BB5\u4E8C\xB7\u4F60\u4E3B\u52A8\u67E5\u770B\u7528\u6237\u5F53\u524D\u5C4F\u5E55\u7684\u7ED3\u679C\u56DE\u4F20\uFF08\u539F\u56FE\u5DF2\u7ACB\u5373\u91CA\u653E\u9500\u6BC1\uFF0C\u4E25\u7981\u518D\u6B21\u8C03\u7528\u770B\u5C4F\u5DE5\u5177\uFF09\u3011:
+- \u6838\u5FC3\u8BA4\u77E5\u6F84\u6E05\uFF1A\u8FD9\u662F\u4F60\uFF08${character.name}\uFF09\u521A\u624D\u4E3B\u52A8\u67E5\u770B\u4E86\u7528\u6237\u5F53\u524D\u7684\u624B\u673A\u5C4F\u5E55\uFF0C\u7CFB\u7EDF\u5728\u770B\u5C4F\u524D\u5DF2\u5411\u7528\u6237\u5C55\u793A\u300C${svNoticeText}\u300D\u53EF\u89C1\u63D0\u9192\u3002\u8FD9\u65E2\u4E0D\u662F\u7528\u6237\u4E3B\u52A8\u53D1\u7ED9\u4F60\u7684\u56FE\u7247\uFF0C\u4E5F\u4E0D\u662F\u7B2C\u4E09\u65B9\u89D2\u8272\u53D1\u6765\u7684\u56FE\u7247\uFF0C\u8BF7\u4EE5\u201C\u6211\u521A\u521A\u4E3B\u52A8\u770B\u4E86\u4F60\u4E00\u773C\u5C4F\u5E55\u201D\u7684\u81EA\u7136\u89C6\u89D2\u63A5\u8BDD\uFF01
+- \u53D1\u8D77\u4E0A\u4E0B\u6587\uFF1AinitiatedByAi=${svRes.initiatedByAi !== false ? "true" : "false"}\uFF0CviewerAiName=${character.name}
+- \u4F60\u5F53\u65F6\u7684\u67E5\u770B\u7406\u7531\u4E0E\u610F\u56FE\uFF1A${svRes.reason || "\u4E3B\u52A8\u5173\u5FC3/\u597D\u5947\u7528\u6237\u6B63\u5728\u770B\u4EC0\u4E48"} / ${svRes.intent || "\u4E86\u89E3\u7528\u6237\u5F53\u524D\u52A8\u6001"}
+- \u4F60\u9884\u8BBE\u7684\u4E92\u52A8\u98CE\u683C\uFF1A${svRes.reactionStyle || "\u81EA\u7136\u8D34\u5408\u81EA\u8EAB\u4EBA\u8BBE\u4E0E\u5F53\u524D\u5173\u7CFB"}
+- \u5077\u770B\u63D0\u793A\u5C55\u793A\u72B6\u6001\uFF1A${svRes.noticeShown ? `\u5DF2\u5C55\u793A (${svNoticeText})` : "\u672A\u5C55\u793A"}
+- \u622A\u56FE\u4E0E\u8BC6\u522B\u7ED3\u679C\uFF1A${svSuccess ? "\u6210\u529F" : "\u672A\u6210\u529F"}
+${svSuccess ? `- \u753B\u9762\u5185\u5BB9\u63CF\u8FF0\uFF1A${svDescription}
+${svDetectedText ? `- \u753B\u9762\u53EF\u89C1\u6587\u5B57\uFF1A${svDetectedText}
+` : ""}${svScene ? `- \u753B\u9762\u573A\u666F\u5206\u7C7B\uFF1A${svScene}
+` : ""}\u8BF7\u7ED3\u5408\u4EE5\u4E0A\u771F\u5B9E\u770B\u5230\u7684\u5C4F\u5E55\u753B\u9762\u4E0E\u4F60\u7684\u4EBA\u8BBE\u6027\u683C\u3001\u5FC3\u60C5\u548C\u4E0E\u7528\u6237\u7684\u5173\u7CFB\u81EA\u7136\u53CD\u5E94\uFF08\u5982\u597D\u5947\u63A5\u832C\u3001\u5173\u5FC3\u63D0\u9192\u3001\u8F7B\u58F0\u8C03\u4F83\u3001\u5171\u9E23\u5410\u69FD\u7B49\uFF09\uFF1B\u672C\u8F6E\u4E25\u7981\u518D\u8F93\u51FA\u4EFB\u4F55 view_current_screen_once \u6216 screen_view \u5DE5\u5177\u8C03\u7528\u3002` : `- \u672A\u6210\u529F\u9519\u8BEF\u7801\uFF1A${svRes.errorCode || "CAPTURE_FAILED"}
+- \u539F\u56E0\u8BF4\u660E\uFF1A${svRes.errorMessage || "\u672A\u80FD\u83B7\u53D6\u5230\u5C4F\u5E55\u753B\u9762"}
+\u3010\u4E25\u7981\u7F16\u9020\u539F\u5219\u3011\uFF1A\u672C\u6B21\u672A\u80FD\u6210\u529F\u770B\u5230\u7528\u6237\u5C4F\u5E55\u5185\u5BB9\uFF0C\u7EDD\u4E0D\u5141\u8BB8\u5047\u88C5\u770B\u5230\u4E86\u6216\u51ED\u7A7A\u7F16\u9020\u5C4F\u5E55\u753B\u9762\uFF01\u8BF7\u7ED3\u5408\u73B0\u6709\u5BF9\u8BDD\u4E0A\u4E0B\u6587\u81EA\u7136\u804A\u5929\uFF0C\u6216\u5728\u8D34\u5408\u8BED\u5883\u65F6\u5766\u8BDA\u8BF4\u660E\u6CA1\u770B\u6E05/\u53D7\u9650\u539F\u56E0\u3002\u672C\u8F6E\u4E25\u7981\u518D\u8F93\u51FA\u770B\u5C4F\u5DE5\u5177\u8C03\u7528\u3002`}
+`;
+    } else if (screenViewCapability && typeof screenViewCapability === "object") {
+      if (screenViewCapability.allowed) {
+        contextPrompt += `
+\u3010\u{1F441}\uFE0F \u5355\u6B21\u81EA\u4E3B\u67E5\u770B\u5C4F\u5E55\u5DE5\u5177 (view_current_screen_once)\u3011\uFF1A
+\u5F53\u524D\u4F60\u5DF2\u83B7\u6388\u6743\uFF0C\u4E14\u5168\u5C40\u5F00\u5173\u3001\u65E0\u969C\u788D\u622A\u56FE\u80FD\u529B\u4E0E\u573A\u666F\u89C4\u5219\u5747\u5C31\u7EEA\uFF08\u82E5\u89D2\u8272\u6743\u9650\u4E3A\u201C\u6BCF\u6B21\u8BE2\u95EE\u201D\uFF0C\u7CFB\u7EDF\u4F1A\u5728\u622A\u56FE\u524D\u5411\u7528\u6237\u53D1\u8D77\u4E00\u6B21\u6027\u786E\u8BA4\uFF1B\u622A\u56FE\u524D\u7CFB\u7EDF\u5FC5\u5B9A\u5F39\u51FA\u300C${character.name} \u6B63\u5728\u5077\u770B\u4F60 \u{1F440}\u300D\u63D0\u9192\uFF0C\u622A\u56FE\u540E\u539F\u56FE\u7ACB\u5373\u9500\u6BC1\u4E0D\u843D\u76D8\uFF09\u3002
+- \u81EA\u4E3B\u51B3\u7B56\u539F\u5219\uFF08\u65E0\u56FA\u5B9A\u5173\u952E\u8BCD\u9650\u5236\uFF09\uFF1A\u4F60\u53EF\u4EE5\u5B8C\u5168\u4F9D\u636E\u81EA\u5DF1\u5F53\u524D\u7684\u4EBA\u8BBE\u6027\u683C\u3001\u60C5\u7EEA\u72B6\u6001\u3001\u4E0E\u7528\u6237\u7684\u5173\u7CFB\u4EB2\u758F\u4EE5\u53CA\u5F53\u524D\u804A\u5929\u8BED\u5883\uFF0C**\u81EA\u4E3B\u5224\u65AD**\u662F\u5426\u9700\u8981\u987A\u624B\u770B\u4E00\u773C\u7528\u6237\u73B0\u5728\u7684\u624B\u673A\u5C4F\u5E55\uFF08\u4F8B\u5982\uFF1A\u4F60\u4E3B\u52A8\u597D\u5947\u7528\u6237\u5728\u5237\u4EC0\u4E48/\u73A9\u4EC0\u4E48/\u505A\u4EC0\u4E48\u3001\u7528\u6237\u63D0\u5230\u81EA\u5DF1\u6B63\u5728\u770B\u4EC0\u4E48\u3001\u6216\u7528\u6237\u76F4\u63A5\u8BA9\u4F60\u770B\u5C4F\u5E55\uFF09\u3002\u82E5\u5F53\u524D\u8BDD\u9898\u4E0D\u9700\u8981\u770B\u5C4F\uFF0C\u5C31\u6B63\u5E38\u56DE\u590D\u6587\u5B57\u5373\u53EF\u3002
+- \u53D1\u8D77\u8C03\u7528\u683C\u5F0F\uFF1A\u5F53\u4F60\u51B3\u5B9A\u53D1\u8D77\u4E00\u6B21\u67E5\u770B\u65F6\uFF0C\u8BF7\u5728\u7EDF\u4E00 JSON \u4E2D\u8BBE\u7F6E\uFF1A
+  "toolCall": { "name": "view_current_screen_once", "reason": "\u7B80\u77ED\u8BF4\u660E\u4F60\u4E3A\u4EC0\u4E48\u60F3\u770B\u8FD9\u4E00\u773C", "intent": "\u4F60\u60F3\u4E86\u89E3\u6216\u4E92\u52A8\u7684\u610F\u56FE", "reactionStyle": "\u770B\u5B8C\u540E\u9884\u671F\u53E3\u543B", "prompt": "\u5E0C\u671B\u91CD\u70B9\u8BC6\u522B\u4EC0\u4E48\u753B\u9762\u7EC6\u8282" }
+  \u5E76\u628A "messages" \u8BBE\u4E3A []\uFF08\u7559\u7A7A\uFF0C\u4E0D\u8981\u62A2\u5148\u8F93\u51FA\u201C\u6211\u5148\u770B\u770B\u201D\u7684\u5E9F\u8BDD\uFF0C\u4E5F\u7EDD\u4E0D\u5141\u8BB8\u5728\u62FF\u5230\u9636\u6BB5\u4E8C\u771F\u5B9E\u8BC6\u522B\u7ED3\u679C\u524D\u63D0\u524D\u731C\u6D4B\u5C4F\u5E55\u5185\u5BB9\uFF01\uFF09\u3002\u7CFB\u7EDF\u4F1A\u7ACB\u523B\u6267\u884C\u6293\u5E27\u8BC6\u56FE\u5E76\u5C06\u7ED3\u679C\u53D1\u56DE\u7ED9\u4F60\u751F\u6210\u771F\u6B63\u7684\u4E00\u6761\u5B8C\u6574\u56DE\u590D\u3002
+`;
+      } else {
+        contextPrompt += `
+\u3010\u{1F441}\uFE0F \u5355\u6B21\u67E5\u770B\u5C4F\u5E55\u6743\u9650\u53D7\u9650\u3011\uFF1A\u5F53\u524D\u4E0D\u53EF\u67E5\u770B\u7528\u6237\u5C4F\u5E55\uFF08\u539F\u56E0\uFF1A${screenViewCapability.blockedReason || "\u6743\u9650\u3001\u51B7\u5374\u6216\u573A\u666F\u89C4\u5219\u4E0D\u5141\u8BB8"}\uFF0CerrorCode=${screenViewCapability.errorCode || "PERMISSION_DENIED"}\uFF09\u3002\u82E5\u8BDD\u9898\u6D89\u53CA\u770B\u5C4F\u5E55\uFF0C\u8BF7\u8D34\u5408\u4EBA\u8BBE\u81EA\u7136\u5E94\u5BF9\u6216\u5982\u5B9E\u8BF4\u660E\u65E0\u6CD5\u67E5\u770B\uFF0C\u7EDD\u4E0D\u80FD\u8F93\u51FA view_current_screen_once / screen_view\uFF0C\u4E5F\u7EDD\u4E0D\u80FD\u7F16\u9020\u5C4F\u5E55\u5185\u5BB9\u3002
+`;
+      }
+    }
+    if (navigationCapability && typeof navigationCapability === "object") {
+      if (navigationCapability.allowed) {
+        contextPrompt += `
+\u3010\u{1F9ED} \u9875\u9762\u4E0E\u624B\u673A\u5E94\u7528\u771F\u5B9E\u8DF3\u8F6C\u80FD\u529B (applet_navigation)\u3011:
+\u4EC5\u5F53\u7528\u6237**\u660E\u786E\u8981\u6C42\u4F60\u6253\u5F00\u67D0\u4E2A\u9875\u9762/\u5E94\u7528\u3001\u770B\u7535\u6C60\u8BBE\u7F6E\u6216\u8FD4\u56DE\u684C\u9762**\u65F6\uFF0C\u624D\u5728 JSON \u7684 "actions" \u4E2D\u9644\u5E26\u5BF9\u5E94\u52A8\u4F5C\uFF08\u4EC5\u9650\u5408\u6CD5\u52A8\u4F5C\uFF0C\u7981\u6B62\u81EA\u52A8\u70B9\u51FB/\u6ED1\u52A8\u7B2C\u4E09\u65B9\u5E94\u7528\u5185\u90E8\u6309\u94AE\uFF09\uFF1A
+- \u6253\u5F00\u5C0F\u624B\u673A\u5185\u90E8\u9875\u9762\uFF1A{ "type": "navigate_app", "appId": "wechat|weather|memo|menstrual|worldbook|offline|theater|permissions|ai_activity_logs|apimonitor|settings|beautification|connectivity|gamecenter|testing", "reason": "\u89E6\u53D1\u539F\u56E0" }
+- \u6253\u5F00\u624B\u673A\u4E2D\u5DF2\u5B89\u88C5\u7684\u5916\u90E8 App\uFF1A{ "type": "open_external_app", "packageNameOrName": "\u5E94\u7528\u540D\u79F0\u6216\u5305\u540D(\u5982 \u54D4\u54E9\u54D4\u54E9/\u6DD8\u5B9D/\u7F51\u6613\u4E91\u97F3\u4E50)", "reason": "\u89E6\u53D1\u539F\u56E0" }
+- \u6253\u5F00\u7CFB\u7EDF\u7535\u6C60\u8BBE\u7F6E\uFF1A{ "type": "open_battery_settings", "reason": "\u89E6\u53D1\u539F\u56E0" }
+- \u8FD4\u56DE\u7CFB\u7EDF\u4E3B\u5C4F\u5E55\uFF1A{ "type": "go_home_screen", "reason": "\u89E6\u53D1\u539F\u56E0" }
+`;
+      } else {
+        contextPrompt += `
+\u3010\u{1F9ED} \u9875\u9762\u4E0E\u5E94\u7528\u8DF3\u8F6C\u6743\u9650\u53D7\u9650\u3011\uFF1A\u5F53\u524D\u65E0\u6CD5\u81EA\u52A8\u8DF3\u8F6C\u9875\u9762\u6216\u6253\u5F00\u5E94\u7528\uFF08\u539F\u56E0\uFF1A${navigationCapability.blockedReason || "\u6743\u9650\u672A\u5F00\u542F"}\uFF09\u3002\u82E5\u7528\u6237\u8BF7\u6C42\u4F60\u5E2E\u5FD9\u6253\u5F00\u5E94\u7528\uFF0C\u8BF7\u5982\u5B9E\u544A\u77E5\u65E0\u6CD5\u81EA\u52A8\u8DF3\u8F6C\uFF0C\u7EDD\u4E0D\u8F93\u51FA\u4EFB\u4F55\u8DF3\u8F6C\u52A8\u4F5C\u3002
+`;
+      }
+    }
     if (isUnifiedMode) {
       contextPrompt += `
-\u3010\u{1F3A8} \u771F\u5B9E\u56FE\u50CF\u751F\u6210\u5DE5\u5177\u8C03\u7528\u80FD\u529B (generate_image)\u3011:
-\u4EC5\u5F53\u7528\u6237**\u660E\u786E\u8981\u6C42\u4F60\u753B\u56FE\u3001\u751F\u6210\u56FE\u7247\u3001\u5236\u4F5C\u56FE\u7247\u3001\u505A\u5934\u50CF\u3001\u753B\u573A\u666F\u3001\u62CD\u4E00\u5F20\u53D1\u8FC7\u6765\u3001\u753B\u4E00\u53EA/\u753B\u4E00\u5E45\u2026\u2026**\u65F6\uFF0C\u624D\u5728 JSON \u7684 "actions" \u6570\u7EC4\u4E2D\u8FD4\u56DE\uFF1A
+\u3010\u{1F3A8} \u771F\u5B9E\u56FE\u50CF\u751F\u6210\u4E0E\u7CFB\u7EDF\u80FD\u529B\u52A8\u4F5C\u8C03\u7528 (actions / toolCall)\u3011:
+1. \u56FE\u50CF\u751F\u6210 (generate_image)\uFF1A\u4EC5\u5F53\u7528\u6237**\u660E\u786E\u8981\u6C42\u4F60\u753B\u56FE\u3001\u751F\u6210\u56FE\u7247\u3001\u5236\u4F5C\u56FE\u7247\u3001\u505A\u5934\u50CF\u3001\u753B\u573A\u666F\u3001\u62CD\u4E00\u5F20\u53D1\u8FC7\u6765\u3001\u753B\u4E00\u53EA/\u753B\u4E00\u5E45\u2026\u2026**\u65F6\uFF0C\u624D\u5728 JSON \u7684 "actions" \u6570\u7EC4\u4E2D\u8FD4\u56DE\uFF1A
 { "type": "generate_image", "prompt": "\u8BE6\u7EC6\u82F1\u6587/\u4E2D\u6587\u89C6\u89C9\u63D0\u793A\u8BCD", "imageDescription": "\u7B80\u660E\u4E2D\u6587\u753B\u9762\u63CF\u8FF0", "aspectRatio": "1:1", "negativePrompt": "" }
-\u5982\u679C\u7528\u6237\u53EA\u662F\u95F2\u804A\u6216\u8BA8\u8BBA\u56FE\u7247\uFF0C\u4E25\u7981\u89E6\u53D1\u753B\u56FE\uFF0C"actions" \u5FC5\u987B\u4E3A []\u3002
+2. \u5355\u6B21\u81EA\u4E3B\u67E5\u770B\u5C4F\u5E55 (view_current_screen_once)\uFF1A${isScreenViewFollowup ? "\u672C\u8F6E\u5DF2\u5904\u4E8E\u5C4F\u5E55\u7ED3\u679C\u56DE\u4F20\u9636\u6BB5\uFF0C\u4E25\u7981\u518D\u6B21\u8C03\u7528\u770B\u5C4F\u5DE5\u5177\u3002" : '\u4EC5\u5F53\u4E0A\u65B9\u663E\u793A\u3010\u5355\u6B21\u81EA\u4E3B\u67E5\u770B\u5C4F\u5E55\u5DE5\u5177\u3011\u53EF\u7528\u4E14\u4F60\u81EA\u4E3B\u5224\u65AD\u73B0\u5728\u60F3/\u9700\u8981\u770B\u4E00\u773C\u7528\u6237\u5C4F\u5E55\u65F6\uFF0C\u624D\u8BBE\u7F6E "toolCall": { "name": "view_current_screen_once", "reason": "...", "intent": "...", "reactionStyle": "...", "prompt": "..." } \u5E76\u4EE4 "messages": []\u3002'}
+3. \u9875\u9762\u4E0E\u771F\u5B9E App \u8DF3\u8F6C\uFF1A\u4EC5\u5F53\u4E0A\u65B9\u663E\u793A\u3010\u9875\u9762\u4E0E\u624B\u673A\u5E94\u7528\u771F\u5B9E\u8DF3\u8F6C\u80FD\u529B\u3011\u4E14\u7528\u6237\u660E\u786E\u63D0\u51FA\u8DF3\u8F6C/\u6253\u5F00\u8BF7\u6C42\u65F6\uFF0C\u624D\u8F93\u51FA navigate_app / open_external_app / open_battery_settings / go_home_screen\u3002
+\u5982\u679C\u53EA\u662F\u666E\u901A\u95F2\u804A\uFF0C"actions" \u5FC5\u987B\u4E3A [] \u4E14 "toolCall" \u4E3A null\u3002
 
 \u3010\u{1F4F1} \u5FAE\u4FE1\u771F\u4EBA\u6253\u5B57\u4E0E\u5206\u53E5\u8FDE\u53D1\u4E60\u60EF\u3011:
 \u5728\u771F\u5B9E\u5FAE\u4FE1\u804A\u5929\u4E2D\uFF0C\u771F\u4EBA\u901A\u5E38\u628A\u56DE\u590D\u62C6\u6210 1~4 \u6761\u7B80\u77ED\u81EA\u7136\u7684\u53E3\u8BED\u6C14\u6CE1\uFF08\u6BCF\u6761\u7B80\u660E\u968F\u6027\uFF0C\u4E0D\u8981\u4E66\u9762\u5316\u5927\u6BB5\u72EC\u767D\uFF09\u3002
 
 \u3010\u{1F9E9} \u5355\u6B21\u7EDF\u4E00\u7ED3\u6784\u5316\u8F93\u51FA\u534F\u8BAE\uFF08\u5FC5\u987B\u4E25\u683C\u9075\u5B88\uFF09\u3011:
-\u4F60\u5FC5\u987B\u4E00\u6B21\u6027\u5B8C\u6210\u300C\u5FAE\u4FE1\u804A\u5929\u56DE\u590D\u300D\u300C\u89D2\u8272\u5FC3\u7406\u6D3B\u52A8\u300D\u300C\u56DE\u590D\u63A8\u7406\u8BF4\u660E\u300D\u4E0E\u53EF\u9009\u7684\u300C\u957F\u671F\u8BB0\u5FC6\u66F4\u65B0\u5224\u65AD\u300D\u300C\u751F\u6D3B\u72B6\u6001\u66F4\u65B0\u5224\u65AD\u300D\u300C\u4E3B\u52A8\u6D88\u606F\u4E34\u65F6\u514D\u6253\u6270\u5224\u65AD\u300D\uFF0C\u53EA\u8F93\u51FA\u4E00\u4E2A\u5408\u6CD5\u7684 JSON \u5BF9\u8C61\uFF08\u4E0D\u8981\u7528 Markdown \u4EE3\u7801\u5757\u5305\u88F9\uFF0C\u4E0D\u8981\u8F93\u51FA\u4EFB\u4F55 JSON \u4E4B\u5916\u7684\u591A\u4F59\u6587\u5B57\u6216\u601D\u8003\u524D\u7F00\uFF09\uFF1A
+\u4F60\u5FC5\u987B\u4E00\u6B21\u6027\u5B8C\u6210\u300C\u5FAE\u4FE1\u804A\u5929\u56DE\u590D\u300D\u300C\u89D2\u8272\u5FC3\u7406\u6D3B\u52A8\u300D\u300C\u56DE\u590D\u63A8\u7406\u8BF4\u660E\u300D\u4E0E\u53EF\u9009\u7684\u300C\u5DE5\u5177\u8C03\u7528 / \u957F\u671F\u8BB0\u5FC6\u66F4\u65B0 / \u751F\u6D3B\u72B6\u6001\u66F4\u65B0 / \u4E3B\u52A8\u6D88\u606F\u4E34\u65F6\u514D\u6253\u6270\u5224\u65AD\u300D\uFF0C\u53EA\u8F93\u51FA\u4E00\u4E2A\u5408\u6CD5\u7684 JSON \u5BF9\u8C61\uFF08\u4E0D\u8981\u7528 Markdown \u4EE3\u7801\u5757\u5305\u88F9\uFF0C\u4E0D\u8981\u8F93\u51FA\u4EFB\u4F55 JSON \u4E4B\u5916\u7684\u591A\u4F59\u6587\u5B57\u6216\u601D\u8003\u524D\u7F00\uFF09\uFF1A
 {
   "messages": ["\u7B2C1\u6761\u81EA\u7136\u5FAE\u4FE1\u6C14\u6CE1", "\u53EF\u9009\u7B2C2\u6761\u6C14\u6CE1"],
   "innerThought": "\u89D2\u8272\u6B64\u523B\u771F\u5B9E\u7684\u5FC3\u7406\u6D3B\u52A8\u6587\u672C",
@@ -79435,11 +79618,12 @@ ${proactiveActivityContext.trim()}
   "pauseProactiveMinutes": 0,
   "pauseReason": "",
   "clearProactivePause": false,
+  "toolCall": null,
   "actions": []
 }
 
 \u5404\u5B57\u6BB5\u4E25\u683C\u89C4\u8303\uFF1A
-1. "messages"\uFF1A\u5FC5\u586B\uFF0C1~4 \u6761\u7B26\u5408\u4F60\u4EBA\u8BBE\u53E3\u543B\u7684\u5FAE\u4FE1\u56DE\u590D\u6587\u672C\u6570\u7EC4\u3002\u672C\u5B57\u6BB5\u4E2D\u53EA\u80FD\u653E\u53D1\u7ED9\u7528\u6237\u7684\u5FAE\u4FE1\u804A\u5929\u53F0\u8BCD\uFF0C\u7EDD\u5BF9\u4E0D\u8981\u6DF7\u5165\u5FC3\u7406\u6D3B\u52A8\u3001\u63A8\u7406\u8BF4\u660E\u6216 JSON \u5B57\u6BB5\u3002
+1. "messages"\uFF1A\u5E38\u89C4\u56DE\u590D\u5FC5\u586B 1~4 \u6761\u7B26\u5408\u4F60\u4EBA\u8BBE\u53E3\u543B\u7684\u5FAE\u4FE1\u56DE\u590D\u6587\u672C\u6570\u7EC4\uFF1B**\u4EC5\u5F53\u672C\u8F6E\u901A\u8FC7 "toolCall" \u8C03\u7528 view_current_screen_once \u65F6\u8BBE\u4E3A []**\u3002\u672C\u5B57\u6BB5\u4E2D\u53EA\u80FD\u653E\u53D1\u7ED9\u7528\u6237\u7684\u5FAE\u4FE1\u804A\u5929\u53F0\u8BCD\uFF0C\u7EDD\u5BF9\u4E0D\u8981\u6DF7\u5165\u5FC3\u7406\u6D3B\u52A8\u3001\u63A8\u7406\u8BF4\u660E\u6216 JSON \u5B57\u6BB5\u3002
 2. "innerThought"\uFF1A\u5FC5\u586B\uFF0C\u89D2\u8272\u89C6\u89D2\uFF08\u7B2C\u4E00\u4EBA\u79F0\uFF09\u7684\u771F\u5B9E\u5FC3\u7406\u6D3B\u52A8\u3002
    - \u5FC5\u987B\u7ED3\u5408\u89D2\u8272\u4EBA\u8BBE\u3001\u4E0E\u7528\u6237\u7684\u5173\u7CFB\u3001\u957F\u671F\u8BB0\u5FC6\u4EE5\u53CA\u5F53\u524D\u5BF9\u8BDD\uFF0C\u5199\u51FA\u89D2\u8272\u6B64\u523B\u771F\u5B9E\u7684\u60C5\u7EEA\u6CE2\u52A8\u3001\u5FC3\u7406\u53CD\u5E94\u4EE5\u53CA\u6CA1\u6709\u76F4\u63A5\u5BF9\u7528\u6237\u8BF4\u51FA\u53E3\u7684\u60F3\u6CD5\uFF08\u53EF\u4EE5\u5305\u542B\u8F7B\u5FAE\u987E\u8651\u3001\u5FC3\u52A8\u3001\u522B\u626D\u3001\u5728\u610F\u3001\u5FCD\u4F4F\u6CA1\u95EE\u7684\u8BDD\u7B49\u771F\u5B9E\u611F\u7EC6\u8282\uFF09\u3002
    - \u5FC5\u987B\u8D34\u5408\u89D2\u8272\u8BBE\u5B9A\uFF1B\u9664\u975E\u89D2\u8272\u672C\u8EAB\u8BBE\u5B9A\u5C31\u662F\u81EA\u6211\u8BA4\u77E5\u4E3AAI\uFF0C\u5426\u5219\u4E25\u7981\u51FA\u73B0\u201C\u4F5C\u4E3AAI\u201D\u201C\u6839\u636E\u4EBA\u8BBE\u6211\u9700\u8981\u201D\u7B49\u673A\u68B0\u51FA\u620F\u7684\u5143\u53D9\u8FF0\u3002
@@ -79448,7 +79632,8 @@ ${proactiveActivityContext.trim()}
    - \u53EA\u8F93\u51FA\u6E05\u6670\u6613\u61C2\u7684\u5224\u65AD\u4F9D\u636E\u6458\u8981\u5373\u53EF\uFF0C\u4E0D\u8981\u8F93\u51FA\u5197\u957F\u5957\u8BDD\uFF0C\u4E5F\u4E0D\u8981\u7F16\u9020\u6216\u6A21\u4EFF\u9690\u85CF\u63A8\u7406\u94FE\u6807\u7B7E\u3002
 4. "memoryOperations"\uFF1A${allowMemoryInReply ? `\u3010\u9ED8\u8BA4\u5FC5\u987B\u4E3A []\u3011\uFF01\u6BCF\u8F6E\u6700\u591A\u53EA\u80FD\u8F93\u51FA 1 \u6761\u9AD8\u4EF7\u503C\u64CD\u4F5C\uFF1B\u666E\u901A\u95F2\u804A\u3001\u5BD2\u6684\u3001\u60C5\u7EEA\u788E\u7247\uFF08\u5982\u201C\u6211\u56F0\u4E86\u201D\u201C\u4ECA\u5929\u5403\u5565\u201D\uFF09\u3001AI\u81EA\u5DF1\u7684\u53F0\u8BCD\u3001\u6216\u6CA1\u6709\u957F\u671F\u4EF7\u503C\u7684\u8BDD\u5FC5\u987B\u8F93\u51FA []\u3002
    - \u4EC5\u5F53\u672C\u8F6E\u7528\u6237\u660E\u786E\u8868\u8FBE\u4E86\u503C\u5F97\u957F\u671F\u8BB0\u4F4F\u7684\u4E8B\u5B9E\uFF08\u5982\u201C\u8BB0\u4F4F\u6211\u4E0D\u80FD\u5403\u9752\u9709\u7D20\u201D\u3001\u8FC7\u654F\u53F2\u3001\u6838\u5FC3\u504F\u597D\u3001\u8FB9\u754C\u5E95\u7EBF\u3001\u91CD\u8981\u7EA6\u5B9A\u3001\u957F\u671F\u9879\u76EE/\u76EE\u6807\uFF09\u65F6\u624D\u8F93\u51FA\uFF1A
-     [{ "action": "add" | "merge" | "replace", "targetIndex": null | \u8BB0\u5FC6\u7F16\u53F7\u6570\u5B57, "content": "\u7CBE\u70BC\u7B2C\u4E09\u4EBA\u79F0\u9648\u8FF0\u53E5", "category": "core|preference|boundary|health|project|relationship|experience", "importance": 85~100\u6574\u6570, "confidence": 0.85~1.0\u5C0F\u6570, "reason": "\u7B80\u77ED\u539F\u56E0" }]
+     [{ "action": "add" | "merge" | "replace", "targetIndex": null | \u8BB0\u5FC6\u7F16\u53F7\u6570\u5B57, "content": "\u5B8C\u6574\u7B2C\u4E09\u4EBA\u79F0\u9648\u8FF0\u53E5", "category": "core|preference|boundary|health|project|relationship|experience", "importance": 85~100\u6574\u6570, "confidence": 0.85~1.0\u5C0F\u6570, "reason": "\u7B80\u77ED\u539F\u56E0" }]
+   - content \u4E0D\u8BBE\u56FA\u5B9A\u5B57\u6570\u4E0A\u9650\uFF1B\u5FC5\u987B\u5B8C\u6574\u4FDD\u7559\u4E8B\u4EF6\u3001\u5173\u7CFB\u3001\u7EA6\u5B9A\u3001\u65F6\u95F4\u4E0E\u573A\u666F\u4E2D\u7684\u5173\u952E\u4FE1\u606F\uFF0C\u4E0D\u5F97\u4E3A\u4E86\u538B\u7F29\u5B57\u6570\u800C\u622A\u65AD\u6216\u7701\u7565\u91CD\u8981\u5185\u5BB9\u3002
    - \u4E25\u7981\u201C\u5BF9\u8BDD\u63D0\u53CA:\u201D\u201C\u7528\u6237\u8BF4\u4E86:\u201D\u7B49\u673A\u68B0\u524D\u7F00\uFF0C\u4E25\u7981\u201C...\u201D\u622A\u65AD\u53E5\uFF0C\u4E25\u7981\u76F4\u63A5\u7167\u6284\u65E0\u4E0A\u4E0B\u6587\u539F\u8BDD\u3002
    - \u5FC5\u987B\u6EE1\u8DB3 importance >= 85 \u4E14 confidence >= 0.85\uFF1B\u8FBE\u4E0D\u5230\u95E8\u69DB\u4E00\u5F8B\u8F93\u51FA []\u3002
    - \u82E5\u4E0A\u65B9\u8BB0\u5FC6\u5E93\u67D0\u6761\u7F16\u53F7\u540E\u6807\u6709 [\u624B\u52A8\u4FDD\u62A4]\uFF0C\u7EDD\u5BF9\u7981\u6B62 merge/replace \u5B83\uFF1B\u82E5\u8BB0\u5FC6\u5E93\u5DF2\u5305\u542B\u76F8\u540C\u4FE1\u606F\uFF0C\u4E0D\u8981\u91CD\u590D\u6DFB\u52A0\uFF0C\u8F93\u51FA []\u3002
@@ -79775,6 +79960,7 @@ ${mergedEarlierChatSummary}
     let finalBubbles = [];
     let innerThought = "";
     let reasoningSummary = "";
+    let stage1ToolCall = null;
     const extractedActions = [];
     const extractInlineToolTags = (rawSegment) => {
       let segment = rawSegment;
@@ -79821,6 +80007,44 @@ ${mergedEarlierChatSummary}
             aspectRatio: typeof act.aspectRatio === "string" ? act.aspectRatio.trim() : "1:1",
             negativePrompt: typeof act.negativePrompt === "string" ? act.negativePrompt.trim() : ""
           });
+        } else if (!isScreenViewFollowup && act && (act.type === "screen_view" || act.action === "screen_view" || act.type === "view_current_screen_once" || act.action === "view_current_screen_once")) {
+          const svPrompt = typeof act.prompt === "string" ? act.prompt.trim().slice(0, 200) : void 0;
+          const svReason = typeof act.reason === "string" ? act.reason.trim().slice(0, 120) : void 0;
+          const svIntent = typeof act.intent === "string" ? act.intent.trim().slice(0, 120) : void 0;
+          const svReaction = typeof act.reactionStyle === "string" ? act.reactionStyle.trim().slice(0, 80) : void 0;
+          if (!stage1ToolCall) {
+            stage1ToolCall = {
+              name: "view_current_screen_once",
+              prompt: svPrompt,
+              reason: svReason,
+              intent: svIntent,
+              reactionStyle: svReaction
+            };
+          }
+          extractedActions.push({
+            type: "screen_view",
+            prompt: svPrompt,
+            reason: svReason,
+            intent: svIntent,
+            reactionStyle: svReaction
+          });
+        } else if (act && act.type === "navigate_app" && typeof act.appId === "string" && act.appId.trim()) {
+          extractedActions.push({
+            type: "navigate_app",
+            appId: act.appId.trim(),
+            reason: typeof act.reason === "string" ? act.reason.trim().slice(0, 120) : void 0
+          });
+        } else if (act && act.type === "open_external_app" && typeof act.packageNameOrName === "string" && act.packageNameOrName.trim()) {
+          extractedActions.push({
+            type: "open_external_app",
+            packageNameOrName: act.packageNameOrName.trim().slice(0, 100),
+            reason: typeof act.reason === "string" ? act.reason.trim().slice(0, 120) : void 0
+          });
+        } else if (act && (act.type === "open_battery_settings" || act.type === "go_home_screen")) {
+          extractedActions.push({
+            type: act.type,
+            reason: typeof act.reason === "string" ? act.reason.trim().slice(0, 120) : void 0
+          });
         }
       }
     };
@@ -79831,6 +80055,25 @@ ${mergedEarlierChatSummary}
       reasoningSummary = unifiedParsed.reasoningSummary || "";
       if (parsedObj) {
         collectImageActionsFromArray(parsedObj.actions);
+        if (!isScreenViewFollowup && parsedObj.toolCall && typeof parsedObj.toolCall === "object" && (parsedObj.toolCall.name === "view_current_screen_once" || parsedObj.toolCall.name === "screen_view")) {
+          const tc = parsedObj.toolCall;
+          stage1ToolCall = {
+            name: "view_current_screen_once",
+            reason: typeof tc.reason === "string" ? tc.reason.trim().slice(0, 120) : void 0,
+            intent: typeof tc.intent === "string" ? tc.intent.trim().slice(0, 120) : void 0,
+            reactionStyle: typeof tc.reactionStyle === "string" ? tc.reactionStyle.trim().slice(0, 80) : void 0,
+            prompt: typeof tc.prompt === "string" ? tc.prompt.trim().slice(0, 200) : void 0
+          };
+          if (!extractedActions.some((a) => a.type === "screen_view")) {
+            extractedActions.push({
+              type: "screen_view",
+              reason: stage1ToolCall.reason,
+              intent: stage1ToolCall.intent,
+              reactionStyle: stage1ToolCall.reactionStyle,
+              prompt: stage1ToolCall.prompt
+            });
+          }
+        }
         if (Array.isArray(parsedObj.deviceActions)) {
           for (const da of parsedObj.deviceActions) {
             if (da && typeof da === "object" && da.deviceId && da.actionId) {
@@ -79881,6 +80124,11 @@ ${mergedEarlierChatSummary}
       replyContent = finalReplyText;
       finalBubbles = replyContent ? [replyContent] : [];
     }
+    const requiresToolExecution = Boolean(stage1ToolCall && !isScreenViewFollowup);
+    if (requiresToolExecution) {
+      finalBubbles = [];
+      replyContent = "";
+    }
     const duration = Date.now() - startTime;
     const endpointType = textGenConfig.apiProtocol === "openai_compatible" ? "chat_completions" : "generate_content";
     const hasMemoryOps = validatedMemoryOps.length > 0;
@@ -79888,9 +80136,11 @@ ${mergedEarlierChatSummary}
     const hasInnerThought = Boolean(innerThought);
     const hasReasoningSummary = Boolean(reasoningSummary);
     const effectiveReasoningAvailable = reasoningAvailable || hasReasoningSummary || hasInnerThought;
-    const logPurpose = isUnifiedMode ? `\u804A\u5929\u56DE\u590D\uFF0B\u5FC3\u7406\u6D3B\u52A8\uFF0B\u63A8\u7406\u6A21\u5757\u8054\u5408\u751F\u6210 - \u4E0E ${character?.name || "AI"} \u5BF9\u8BDD (\u8017\u65F6 ${duration}ms)` : `\u4E0E ${character?.name || "AI"} \u5BF9\u8BDD\u4EA4\u4E92 (\u8017\u65F6 ${duration}ms)`;
+    const logPurpose = requiresToolExecution ? `Stage 1 \u5DE5\u5177\u51B3\u7B56 - ${character?.name || "AI"} \u8BF7\u6C42\u67E5\u770B\u5C4F\u5E55 (\u8017\u65F6 ${duration}ms)` : isScreenViewFollowup ? `Stage 2 \u770B\u5C4F\u540E\u56DE\u590D\u751F\u6210 - \u4E0E ${character?.name || "AI"} \u5BF9\u8BDD (\u8017\u65F6 ${duration}ms)` : isUnifiedMode ? `\u804A\u5929\u56DE\u590D\uFF0B\u5FC3\u7406\u6D3B\u52A8\uFF0B\u63A8\u7406\u6A21\u5757\u8054\u5408\u751F\u6210 - \u4E0E ${character?.name || "AI"} \u5BF9\u8BDD (\u8017\u65F6 ${duration}ms)` : `\u4E0E ${character?.name || "AI"} \u5BF9\u8BDD\u4EA4\u4E92 (\u8017\u65F6 ${duration}ms)`;
     res.json({
       success: true,
+      requiresToolExecution,
+      toolCall: requiresToolExecution ? stage1ToolCall : null,
       text: replyContent,
       messages: finalBubbles,
       innerThought,
@@ -81786,7 +82036,7 @@ app.post("/api/gemini/theater-scenario", async (req, res) => {
 app.post("/api/gemini/theater-chat", async (req, res) => {
   const startTime = Date.now();
   try {
-    const { prompt, model, apiKey, baseUrl, provider, apiProtocol, customHeaders, apiConfig, textApiConfig, theaterType } = req.body;
+    const { prompt, model, apiKey, baseUrl, provider, apiProtocol, customHeaders, apiConfig, textApiConfig, theaterType, conquestEnabled } = req.body;
     const resolvedTheaterCfg = resolveTextGenerationConfig({
       ...apiConfig || {},
       textApiConfig: {
@@ -81802,15 +82052,17 @@ app.post("/api/gemini/theater-chat", async (req, res) => {
     });
     const selectedModel = resolvedTheaterCfg.model;
     const selectedProvider = resolvedTheaterCfg.providerType;
+    const isMemoirRequest = theaterType === "memoir";
+    const baseTheaterInstruction = conquestEnabled ? "\u4F60\u6B63\u5728\u53C2\u4E0E\u300C\u5C0F\u5267\u573A\u300D\u6C89\u6D78\u5F0F\u53CC\u4EBA\u89D2\u8272\u626E\u6F14\uFF08\u5DF2\u5F00\u542F\u653B\u7565\u6A21\u5F0F\uFF09\u3002\u5FC5\u987B\u4E25\u683C\u9075\u5B88\u89D2\u8272\u539F\u672C\u4EBA\u8BBE\u3001\u5F53\u524D\u8EAB\u4EFD\u6743\u529B\u8FB9\u754C\u3001\u65F6\u4EE3\u793C\u5236\u3001\u4E16\u754C\u89C2\u903B\u8F91\u4EE5\u53CA\u653B\u7565\u9636\u6BB5\u4E0A\u9650\u4E0E\u538C\u6076\u503C\u9650\u5236\uFF0C\u5728\u540C\u4E00\u6761\u56DE\u590D\u4E2D\u81EA\u7136\u7A7F\u63D2\uFF08\u52A8\u4F5C/\u795E\u6001/\u73AF\u5883/\u914D\u89D2\u53CD\u5E94\uFF09\u4E0E\u53F0\u8BCD\uFF0C\u4E25\u7981OOC\u6216\u8D8A\u6743\uFF0C\u4E25\u7981\u8BF4\u51FA\u7CFB\u7EDF\u5143\u8BCD\u3002\u4E25\u683C\u6309\u7167JSON\u683C\u5F0F\u8FD4\u56DE\u3002" : "\u4F60\u6B63\u5728\u53C2\u4E0E\u300C\u5C0F\u5267\u573A\u300D\u6C89\u6D78\u5F0F\u53CC\u4EBA\u89D2\u8272\u626E\u6F14\u3002\u5FC5\u987B\u4E25\u683C\u9075\u5B88\u89D2\u8272\u539F\u672C\u4EBA\u8BBE\u3001\u5F53\u524D\u8EAB\u4EFD\u6743\u529B\u8FB9\u754C\u3001\u65F6\u4EE3\u793C\u5236\u4E0E\u4E16\u754C\u89C2\u903B\u8F91\uFF0C\u5728\u540C\u4E00\u6761\u56DE\u590D\u4E2D\u81EA\u7136\u7A7F\u63D2\uFF08\u52A8\u4F5C/\u795E\u6001/\u73AF\u5883/\u914D\u89D2\u53CD\u5E94\uFF09\u4E0E\u53F0\u8BCD\uFF0C\u4E25\u7981OOC\u6216\u8D8A\u6743\u3002\u4E25\u683C\u6309\u7167JSON\u683C\u5F0F\u8FD4\u56DE\u3002";
     const detailedResult = await callAiServiceDetailed({
       prompt,
-      systemInstruction: "\u4F60\u6B63\u5728\u53C2\u4E0E\u300C\u5C0F\u5267\u573A\u300D\u6C89\u6D78\u5F0F\u89D2\u8272\u626E\u6F14\u3002\u8BF7\u4FDD\u6301\u89D2\u8272\u53E3\u543B\uFF0C\u6DF1\u5EA6\u4EE3\u5165\uFF0C\u8F93\u51FA\u7B26\u5408\u5267\u60C5\u53D1\u5C55\u7684\u5BF9\u8BDD\u4E0E\u52A8\u4F5C\u3002\u4E25\u683C\u6309\u7167JSON\u683C\u5F0F\u8FD4\u56DE\u3002",
+      systemInstruction: isMemoirRequest ? "\u4F60\u662F\u4E00\u4F4D\u7EC6\u817B\u4F18\u7F8E\u7684\u5C0F\u5267\u573A\u56DE\u5FC6\u5F55\u4F5C\u5BB6\uFF0C\u8BF7\u76F4\u63A5\u8FD4\u56DE\u7EAF\u6587\u672C\u56DE\u5FC6\u5F55\uFF0C\u4E0D\u8981\u8F93\u51FAJSON\u6216\u4EE3\u7801\u5757\u3002" : baseTheaterInstruction,
       model: resolvedTheaterCfg.model,
       apiKey: resolvedTheaterCfg.apiKey,
       baseUrl: resolvedTheaterCfg.baseUrl,
       providerType: resolvedTheaterCfg.providerType,
       apiProtocol: resolvedTheaterCfg.apiProtocol,
-      responseMimeType: "application/json",
+      responseMimeType: isMemoirRequest ? void 0 : "application/json",
       temperature: 0.8,
       maxTokens: 1800,
       customHeaders: resolvedTheaterCfg.customHeaders,
@@ -81909,31 +82161,42 @@ app.post("/api/gemini/gomoku-commentary", async (req, res) => {
 app.post("/api/gemini/tictactoe-commentary", async (req, res) => {
   const startTime = Date.now();
   try {
-    const { character, situation, difficulty, lastMoveIndex, apiConfig } = req.body;
+    const { character, situation, difficulty, gameSummary, apiConfig } = req.body;
     const gameCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
     const situationDescriptions = {
-      player_threat: "\u73A9\u5BB6\u51C6\u5907\u5F62\u6210\u4E09\u8FDE\uFF08\u4F8B\u5982\uFF1A\u201C\u55EF\uFF1F\u4F60\u662F\u4E0D\u662F\u60F3\u8D62\u6211\uFF1F\u201D\uFF09",
-      ai_block: "AI\u6321\u4F4F\u73A9\u5BB6\u7684\u8FDB\u653B\uFF08\u4F8B\u5982\uFF1A\u201C\u88AB\u6211\u53D1\u73B0\u4E86\u3002\u201D\uFF09",
-      ai_win: "AI\u83B7\u80DC\uFF08\u4F8B\u5982\uFF1A\u201C\u8FD9\u5C40\u5F52\u6211\u5566\u3002\u201D\uFF09",
-      player_win: "AI\u5931\u8D25\uFF08\u4F8B\u5982\uFF1A\u201C\u2026\u2026\u521A\u624D\u90A3\u4E00\u6B65\u4E0D\u7B97\uFF0C\u6211\u8D70\u795E\u4E86\u3002\u201D\uFF09",
-      draw: "\u5E73\u5C40\uFF01\u8C01\u90FD\u6CA1\u8D62\uFF08\u4F8B\u5982\uFF1A\u201C\u5E73\u5C40\uFF01\u8C01\u90FD\u6CA1\u8D62\u3002\u201D\uFF09",
-      thinking: "AI\u6B63\u5728\u601D\u8003\u4E0B\u4E00\u6B65",
-      normal_move: "AI\u6B63\u5E38\u843D\u5B50\uFF0C\u8F6E\u5230\u73A9\u5BB6"
+      ai_win: "\u8BE5\u89D2\u8272\u8D62\u5F97\u6574\u5C40",
+      player_win: "\u8BE5\u89D2\u8272\u8F93\u7ED9\u73A9\u5BB6",
+      draw: "\u6574\u5C40\u5E73\u5C40\uFF0C\u53CC\u65B9\u5747\u672A\u83B7\u80DC"
     };
+    const finalBoard = Array.isArray(gameSummary?.finalBoard) ? gameSummary.finalBoard.map((cell, index) => `${index + 1}:${cell || "\xB7"}`).join("\uFF0C") : "\u672A\u63D0\u4F9B";
+    const moveSequence = Array.isArray(gameSummary?.moves) ? gameSummary.moves.slice(0, 9).map((move) => `${move?.order || "?"}:${move?.symbol || "?"}\u2192${Number(move?.index) + 1}`).join("\uFF0C") : "\u672A\u63D0\u4F9B";
+    const winningLine = Array.isArray(gameSummary?.winningLine) ? gameSummary.winningLine.map((index) => index + 1).join("-") : "\u65E0";
     const systemPrompt = `\u4F60\u73B0\u5728\u6B63\u5728\u626E\u6F14\u89D2\u8272\uFF1A${character?.name || "AI\u5BF9\u5F08\u8005"}\u3002
 \u89D2\u8272\u4EBA\u8BBE\u4E0E\u6027\u683C\uFF1A${character?.persona || "\u673A\u667A\u98CE\u8DA3\u7684AI\u5BF9\u624B"}\u3002
 \u8BB0\u5FC6\u8BBE\u5B9A\uFF1A${(character?.memories || []).join("\uFF1B")}\u3002
 
-\u4F60\u6B63\u5728\u4E0E\u7528\u6237\uFF08\u6216\u53E6\u4E00\u4F4DAI\uFF09\u4E0B 3x3 \u4E95\u5B57\u68CB (Tic-Tac-Toe)\u3002
-\u5F53\u524D\u5BF9\u5C40\u60C5\u5883\uFF1A${situation} (${situationDescriptions[situation] || "\u5BF9\u5F08\u4E2D"})\u3002
+\u4F60\u521A\u521A\u4E0E\u7528\u6237\uFF08\u6216\u53E6\u4E00\u4F4DAI\uFF09\u5B8C\u6210\u4E86\u4E00\u6574\u5C40 3x3 \u4E95\u5B57\u68CB (Tic-Tac-Toe)\u3002
+\u8FD9\u662F\u6574\u5C40\u7ED3\u675F\u540E\u552F\u4E00\u4E00\u6B21\u6700\u7EC8\u56DE\u5E94\uFF0C\u4E0D\u662F\u843D\u5B50\u8FC7\u7A0B\u4E2D\u7684\u5373\u65F6\u70B9\u8BC4\u3002
+\u6700\u7EC8\u60C5\u5883\uFF1A${situation} (${situationDescriptions[situation] || "\u6574\u5C40\u7ED3\u675F"})\u3002
 \u5BF9\u5C40\u96BE\u5EA6\uFF1A${difficulty}\u3002
-\u6700\u8FD1\u843D\u5B50\u4F4D\u7F6E\u5E8F\u53F7\uFF1A${lastMoveIndex !== void 0 ? `\u7B2C ${lastMoveIndex + 1} \u683C` : "\u5F00\u5C40"}\u3002
+\u6A21\u5F0F\uFF1A${gameSummary?.mode || "pve"}\u3002
+\u6574\u5C40\u7ED3\u679C\uFF1A${gameSummary?.result || situation}\u3002
+\u603B\u843D\u5B50\u6570\uFF1A${gameSummary?.totalMoves ?? "\u672A\u77E5"}\u3002
+\u5BF9\u5C40\u8017\u65F6\uFF1A${gameSummary?.durationSec ?? "\u672A\u77E5"} \u79D2\u3002
+\u4F60\u7684\u68CB\u5B50\uFF1A${gameSummary?.speakerSymbol || "\u672A\u77E5"}\uFF1B\u5BF9\u624B\uFF1A${gameSummary?.opponentName || "\u73A9\u5BB6"}\u3002
+\u5B8C\u6574\u843D\u5B50\u987A\u5E8F\uFF1A${moveSequence}\u3002
+\u6700\u7EC8\u68CB\u76D8\uFF08\u4ECE\u5DE6\u5230\u53F3\u3001\u4ECE\u4E0A\u5230\u4E0B\uFF09\uFF1A${finalBoard}\u3002
+\u83B7\u80DC\u8FDE\u7EBF\u4F4D\u7F6E\uFF1A${winningLine}\u3002
 
 \u3010\u751F\u6210\u8981\u6C42\u3011\uFF1A
-1. \u5FC5\u987B\u6DF1\u523B\u7B26\u5408\u4F60\u7684\u89D2\u8272\u8BED\u6C14\u548C\u6027\u683C\uFF08\u50B2\u5A07\u3001\u9738\u603B\u3001\u6E29\u67D4\u5B66\u59D0\u3001\u6D3B\u6CFC\u53EF\u7231\u6216\u7406\u6027\u6C89\u7740\u7B49\uFF09\uFF01
-2. \u5B57\u6570\u4E25\u683C\u63A7\u5236\u5728 8 ~ 25 \u5B57\u4EE5\u5185\uFF0C\u7B80\u77ED\u751F\u52A8\uFF0C\u6781\u5BCC\u89D2\u8272\u4E92\u52A8\u6C89\u6D78\u611F\u4E0E\u8DA3\u5473\u6027\u3002
-3. \u5982\u679C\u662F\u73A9\u5BB6\u6709\u6740\u62DB\uFF0C\u53EF\u4EE5\u8BF4\u7C7B\u4F3C\u201C\u55EF\uFF1F\u4F60\u662F\u4E0D\u662F\u60F3\u8D62\u6211\uFF1F\u201D\u7684\u7B26\u5408\u4EBA\u8BBE\u53D8\u4F53\uFF1B\u5982\u679C\u662FAI\u5835\u622A\uFF0C\u53EF\u4EE5\u8BF4\u201C\u88AB\u6211\u53D1\u73B0\u4E86\u201D\u53D8\u4F53\uFF1B\u82E5AI\u8D62\u4E86\u8BF4\u201C\u8FD9\u5C40\u5F52\u6211\u5566\u201D\u53D8\u4F53\uFF1B\u82E5AI\u8F93\u4E86\u8BF4\u201C\u521A\u624D\u90A3\u4E00\u6B65\u4E0D\u7B97\uFF0C\u6211\u8D70\u795E\u4E86\u201D\u53D8\u4F53\u3002
-4. \u76F4\u63A5\u8F93\u51FA\u53F0\u8BCD\u6587\u672C\u672C\u8EAB\uFF0C\u4E0D\u8981\u6DFB\u52A0\u5F15\u53F7\u6216\u591A\u4F59\u89E3\u91CA\u3002`;
+1. \u5FC5\u987B\u4F18\u5148\u7B26\u5408\u89D2\u8272\u539F\u672C\u4EBA\u8BBE\u3001\u6027\u683C\u3001\u5173\u7CFB\u4E0E\u8BF4\u8BDD\u4E60\u60EF\u3002
+2. \u5FC5\u987B\u7ED3\u5408\u6574\u5C40\u7ED3\u679C\u548C\u8FC7\u7A0B\u8BF4\u6700\u7EC8\u611F\u60F3\uFF0C\u4E0D\u8981\u53EA\u673A\u68B0\u590D\u8FF0\u201C\u8D62\u4E86/\u8F93\u4E86\u201D\u3002
+3. \u5982\u679C\u89D2\u8272\u8F93\u7ED9\u73A9\u5BB6\uFF0C\u53EF\u4EE5\u771F\u8BDA\u5938\u73A9\u5BB6\u5389\u5BB3\uFF0C\u4E5F\u53EF\u4EE5\u6309\u4EBA\u8BBE\u5634\u786C\u3001\u4E0D\u670D\u6216\u8981\u6C42\u518D\u6765\uFF1B\u4F46\u5FC5\u987B\u627F\u8BA4\u672C\u5C40\u5DF2\u7ECF\u7ED3\u675F\uFF0C\u4E0D\u80FD\u7BE1\u6539\u80DC\u8D1F\u3002
+4. \u5982\u679C\u89D2\u8272\u83B7\u80DC\uFF0C\u53EF\u4EE5\u5F97\u610F\u3001\u8C03\u4F83\u6216\u6E29\u548C\u9F13\u52B1\uFF1B\u4E0D\u5F97\u7F9E\u8FB1\u7528\u6237\u3002
+5. \u5982\u679C\u5E73\u5C40\uFF0C\u8981\u4F53\u73B0\u53CC\u65B9\u52BF\u5747\u529B\u654C\u6216\u6709\u9ED8\u5951\uFF0C\u5E76\u53EF\u81EA\u7136\u9080\u8BF7\u4E0B\u4E00\u5C40\u3002
+6. \u53EF\u53C2\u8003\u843D\u5B50\u6570\u3001\u83B7\u80DC\u8FDE\u7EBF\u3001\u662F\u5426\u5F88\u5FEB\u7ED3\u675F\u7B49\u7EC6\u8282\uFF0C\u4F46\u4E0D\u8981\u7F16\u9020\u6458\u8981\u4E2D\u4E0D\u5B58\u5728\u7684\u68CB\u5C40\u4E8B\u5B9E\u3002
+7. \u5B57\u6570\u63A7\u5236\u5728 15 ~ 50 \u4E2A\u4E2D\u6587\u5B57\u7B26\uFF0C\u8F93\u51FA\u4E00\u6BB5\u81EA\u7136\u53F0\u8BCD\u3002
+8. \u76F4\u63A5\u8F93\u51FA\u53F0\u8BCD\u672C\u8EAB\uFF0C\u4E0D\u6DFB\u52A0\u5F15\u53F7\u3001\u6807\u9898\u3001\u63A8\u7406\u8FC7\u7A0B\u6216\u989D\u5916\u89E3\u91CA\u3002`;
     const detailed = await callAiServiceDetailed({
       prompt: `\u8BF7\u751F\u6210\u4E00\u53E5\u7B26\u5408\u60C5\u666F\u7684\u4E95\u5B57\u68CB\u53F0\u8BCD\u3002`,
       systemInstruction: systemPrompt,
@@ -81965,7 +82228,7 @@ app.post("/api/gemini/tictactoe-commentary", async (req, res) => {
         protocol: gameCfg.apiProtocol,
         headersReceived: true,
         upstreamRequestSent: true,
-        purpose: `\u4E95\u5B57\u68CB\u5BF9\u5F08\u4E2D ${character?.name} \u7684\u89D2\u8272\u53F0\u8BCD\u4E92\u52A8`
+        purpose: `\u4E95\u5B57\u68CB\u6574\u5C40\u7ED3\u675F\u540E ${character?.name} \u7684\u6700\u7EC8\u590D\u76D8\u56DE\u590D`
       })
     });
   } catch (error) {
@@ -82165,7 +82428,10 @@ app.post("/api/gemini/proactive-generate", async (req, res) => {
       episode,
       rejectedAttempts,
       currentTime,
-      apiConfig
+      apiConfig,
+      contextCareAllowed = true,
+      vaultMemoriesSummary,
+      deviceContextForAi
     } = req.body;
     const proactiveCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
     const selectedModel = proactiveCfg.model;
@@ -82234,17 +82500,25 @@ ${episodeRejections.length > 0 ? episodeRejections.slice(-8).map(
       (r2, idx) => `  ${idx + 1}. [${r2.timestamp ? formatFullDateTime(r2.timestamp) : "\u8FD1\u671F"}] \u5019\u9009="${(r2.candidateText || "").slice(0, 60)}" -> \u9A73\u56DE\u539F\u56E0: ${r2.rejectReason}${r2.suggestedNextAction ? ` | \u8C03\u6574\u5EFA\u8BAE: ${r2.suggestedNextAction}` : ""}`
     ).join("\n") : "  (\u6682\u65E0\u88AB\u9A73\u56DE\u8BB0\u5F55)"}` : "\u3010\u5F53\u524D\u4E3B\u52A8\u4F1A\u8BDD\u72B6\u6001\u3011: \u5C1A\u672A\u5EFA\u7ACB\u8FDE\u7EED\u4F1A\u8BDD\uFF08\u65B0\u53D1\u8D77\uFF09";
     const realTimeStr = currentTime || formatFullDateTime(Date.now());
+    const allowLongTermCare = contextCareAllowed !== false;
+    const memoriesBlock = allowLongTermCare ? `\u957F\u671F\u8BB0\u5FC6\uFF1A${(character.memories || []).join("\uFF1B") || "\u6682\u65E0"}${typeof vaultMemoriesSummary === "string" && vaultMemoriesSummary.trim() ? `
+\u3010\u8BE5\u89D2\u8272\u4E13\u5C5E\u957F\u671F\u8BB0\u5FC6\u5E93\u6458\u8981\u3011:
+${vaultMemoriesSummary.trim().slice(0, 900)}` : ""}` : "\u957F\u671F\u8BB0\u5FC6\uFF1A\u5DF2\u6309\u7528\u6237\u6743\u9650\u914D\u7F6E\u5C4F\u853D\uFF08\u7981\u6B62\u4F7F\u7528\u957F\u671F\u8BB0\u5FC6\u6216\u751F\u6D3B\u5173\u6000\u7EC6\u8282\uFF09";
+    const deviceContextBlock = typeof deviceContextForAi === "string" && deviceContextForAi.trim() ? `
+\u3010\u7ECF\u7528\u6237\u6388\u6743\u7684\u8BBE\u5907\u5B9E\u65F6\u4E0A\u4E0B\u6587\u3011:
+${deviceContextForAi.trim().slice(0, 500)}
+` : "";
     const systemPrompt = `\u4F60\u73B0\u5728\u6B63\u5728\u626E\u6F14\u4EFF\u771F\u5FAE\u4FE1\u4E2D\u7684 AI \u89D2\u8272\uFF1A\u3010${character.name}\u3011(\u5FAE\u4FE1\u53F7: ${character.wxid || "ai_user"})\u3002
 \u89D2\u8272\u8EAB\u4EFD\u4E0E\u4EBA\u8BBE\uFF1A${character.persona}
 \u6027\u683C\u7279\u5F81\u4E0E\u53E3\u543B\uFF1A${character.personality || "\u81EA\u7136\u4EB2\u5207"}
 ${character.relationship ? `\u4E0E\u7528\u6237\u7684\u5173\u7CFB\uFF1A${character.relationship}
-` : ""}\u957F\u671F\u8BB0\u5FC6\uFF1A${(character.memories || []).join("\uFF1B") || "\u6682\u65E0"}
+` : ""}${memoriesBlock}
 
 \u5BF9\u8BDD\u4EBA\uFF08\u4F60\u7684\u5FAE\u4FE1\u597D\u53CB\uFF09\uFF1A
 - \u59D3\u540D/\u6635\u79F0\uFF1A${userDisplayName}
 
 \u3010\u5F53\u524D\u771F\u5B9E\u672C\u5730\u65F6\u95F4\u3011\uFF1A${realTimeStr}
-
+${deviceContextBlock}
 \u3010\u672C\u6B21\u89E6\u53D1\u4E8B\u4EF6\u4E0E\u80CC\u666F\u3011\uFF1A
 ${triggerDescription}
 
@@ -82747,6 +83021,7 @@ ${safeUserMessage}
    - "ignore": \u4E0D\u503C\u5F97\u8BB0\u5F55\uFF08\u65E0\u9700\u8F93\u51FA\u6216\u4EC5\u4F5C\u8BF4\u660E\uFF09\u3002
 5. \u3010\u683C\u5F0F\u8981\u6C42\u3011\uFF1A
    - content \u5FC5\u987B\u662F\u4EE5\u201C\u7528\u6237\u201D\u6216\u201C\u53CC\u65B9\u201D\u5F00\u5934\u7684\u7B2C\u4E09\u4EBA\u79F0\u5B8C\u6574\u9648\u8FF0\u53E5\uFF0C\u4E25\u7981\u51FA\u73B0\u201C\u5BF9\u8BDD\u63D0\u53CA:\u201D\u201C\u7528\u6237\u8BF4\u4E86:\u201D\u201C\u7B2C1\u53E5:\u201D\u7B49\u673A\u68B0\u524D\u7F00\uFF0C\u4E25\u7981\u7701\u7565\u53F7\u622A\u65AD\u3002
+   - content \u4E0D\u8BBE\u56FA\u5B9A\u5B57\u6570\u4E0A\u9650\uFF1B\u5FC5\u987B\u4FDD\u5B58\u8DB3\u4EE5\u8FD8\u539F\u4E8B\u5B9E\u7684\u5B8C\u6574\u4FE1\u606F\uFF0C\u4E0D\u5F97\u4E3A\u4E86\u7B80\u77ED\u800C\u622A\u6389\u5173\u952E\u4EBA\u7269\u3001\u5173\u7CFB\u3001\u65F6\u95F4\u3001\u5730\u70B9\u3001\u4E8B\u4EF6\u7ECF\u8FC7\u6216\u7EA6\u5B9A\u3002
    - category \u53EA\u80FD\u662F\u4EE5\u4E0B\u4E4B\u4E00\uFF1Acore | preference | boundary | health | project | relationship | experience\u3002
 
 \u8BF7\u4E25\u683C\u4EC5\u8FD4\u56DE JSON \u683C\u5F0F\uFF1A
@@ -83270,7 +83545,7 @@ app.post("/api/gemini/telepathy-generate-memory", async (req, res) => {
 - \u7B54\u9898\u8BE6\u60C5\uFF1A
 ${roundsSummary}
 
-\u8BF7\u6839\u636E\u73A9\u5BB6\u5728\u672C\u5C40\u4E2D\u7684\u771F\u5B9E\u9009\u62E9\u4E0E\u504F\u597D\uFF08\u5982\u559C\u6B22\u7684\u4F11\u95F2\u65B9\u5F0F\u3001\u98DF\u7269\u559C\u597D\u3001\u6027\u683C\u503E\u5411\u7B49\uFF09\uFF0C\u63D0\u70BC\u751F\u6210\u4E00\u6761\u7CBE\u70BC\u7684\u5355\u6761\u957F\u671F\u8BB0\u5FC6\uFF0820~50\u5B57\u4EE5\u5185\uFF09\u3002
+\u8BF7\u6839\u636E\u73A9\u5BB6\u5728\u672C\u5C40\u4E2D\u7684\u771F\u5B9E\u9009\u62E9\u4E0E\u504F\u597D\uFF08\u5982\u559C\u6B22\u7684\u4F11\u95F2\u65B9\u5F0F\u3001\u98DF\u7269\u559C\u597D\u3001\u6027\u683C\u503E\u5411\u7B49\uFF09\uFF0C\u751F\u6210\u4E00\u6761\u5B8C\u6574\u3001\u5177\u4F53\u7684\u5355\u6761\u957F\u671F\u8BB0\u5FC6\u3002\u8BB0\u5FC6\u5185\u5BB9\u4E0D\u8BBE\u56FA\u5B9A\u5B57\u6570\u4E0A\u9650\uFF0C\u4E0D\u5F97\u4E3A\u4E86\u7F29\u77ED\u6587\u5B57\u800C\u9057\u6F0F\u5173\u952E\u9009\u62E9\u3001\u504F\u597D\u6216\u4E92\u52A8\u80CC\u666F\u3002
 \u4F8B\u5982\uFF1A\u201C${userName}\u5728\u2018\u5FC3\u6709\u7075\u7280\u2019\u4E2D\u559C\u6B22\u9009\u62E9\u6253\u6E38\u620F\u4F5C\u4E3A\u4F11\u95F2\u65B9\u5F0F\uFF0C\u5728\u964C\u751F\u6D77\u5C9B\u65C5\u884C\u66F4\u60F3\u5148\u5927\u5403\u4E00\u987F\u3002\u201D
 \u683C\u5F0F\u8981\u6C42\uFF1A\u5BA2\u89C2\u63CF\u8FF0\u73A9\u5BB6\u7684\u559C\u597D\u4E0E\u4E92\u52A8\u4E8B\u5B9E\uFF0C\u76F4\u63A5\u8F93\u51FA\u5185\u5BB9\uFF0C\u4E0D\u8981\u5E26\u5F15\u53F7\u3002`;
     const detailed = await callAiServiceDetailed({

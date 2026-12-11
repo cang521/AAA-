@@ -249,12 +249,6 @@ public final class ScreenSensitivityDetector {
             if (node.isPassword()) {
                 return "检测到密码输入框";
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isImportantForAutofill()) {
-                String viewId = node.getViewIdResourceName();
-                if (containsAnyToken(viewId, SENSITIVE_VIEW_ID_TOKENS)) {
-                    return "检测到密码或验证码输入控件";
-                }
-            }
             String viewId = node.getViewIdResourceName();
             if (containsAnyToken(viewId, SENSITIVE_VIEW_ID_TOKENS)) {
                 return "检测到受保护的身份/支付输入控件";
