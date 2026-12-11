@@ -36,6 +36,8 @@ import { getLifeEventsSync } from '../lifeState/lifeStateStore';
 import { aiReplyTaskManager } from '../aiReply/AiReplyTaskManager';
 import { getAllOfflineAiIds } from '../offline/offlineInteractionState';
 import { persistApiLog } from '../apiLogger';
+import { androidPermissionBridgeClient } from '../agent/AndroidPermissionBridgeClient';
+import { syncVisionConfigToNative } from '../apiConfigStore';
 
 interface ProactiveBackgroundPluginInterface {
   ensureHourlyWorkerRegistered(options: { enabled: boolean }): Promise<{
@@ -181,6 +183,7 @@ export async function syncProactiveStateToNative(opts?: {
     const aiBackgroundDecisionPermissions: Record<string, string> = {};
     const aiBatteryPermissions: Record<string, string> = {};
     const aiAppAwarenessPermissions: Record<string, string> = {};
+    const aiScreenViewPermissions: Record<string, string> = {};
     const thinkingAiIds: string[] = [];
     const leanCharacters: any[] = [];
 
@@ -190,12 +193,14 @@ export async function syncProactiveStateToNative(opts?: {
       const bgDecisionPerm = permissionManager.checkAiPermission(ch.id, 'background_ai_decision');
       const batteryPerm = permissionManager.checkAiPermission(ch.id, 'battery_network');
       const appAwarenessPerm = permissionManager.checkAiPermission(ch.id, 'app_awareness');
+      const screenViewPerm = permissionManager.checkAiPermission(ch.id, 'screen_view');
 
       aiPermissions[ch.id] = proactivePerm;
       aiContextCarePermissions[ch.id] = contextCarePerm;
       aiBackgroundDecisionPermissions[ch.id] = bgDecisionPerm;
       aiBatteryPermissions[ch.id] = batteryPerm;
       aiAppAwarenessPermissions[ch.id] = appAwarenessPerm;
+      aiScreenViewPermissions[ch.id] = screenViewPerm;
 
       if (aiReplyTaskManager.isCharacterThinking(ch.id)) {
         thinkingAiIds.push(ch.id);
@@ -276,6 +281,8 @@ export async function syncProactiveStateToNative(opts?: {
       aiBackgroundDecisionPermissions,
       aiBatteryPermissions,
       aiAppAwarenessPermissions,
+      aiScreenViewPermissions,
+      screenViewPolicy: permissionManager.getScreenViewPolicy(),
       thinkingAiIds,
       offlineAiIds: getAllOfflineAiIds(),
       characters: leanCharacters,
@@ -293,6 +300,8 @@ export async function syncProactiveStateToNative(opts?: {
     };
 
     await ProactiveBackground.syncState({ snapshotJson: JSON.stringify(snapshot) });
+    void permissionManager.syncScreenViewStateToNative();
+    void syncVisionConfigToNative();
     return true;
   } catch (e) {
     console.warn('[ProactiveNativeBridge] syncProactiveStateToNative failed:', e);
@@ -386,6 +395,13 @@ export async function drainAndMergeNativeInbox(): Promise<{
 
     if (nativeBgEvaluations.length > 0) {
       backgroundEvaluationStore.importNativeEvaluations(nativeBgEvaluations);
+    }
+
+    const nativeScreenViewLogs = await androidPermissionBridgeClient
+      .consumeNativeScreenViewLogs()
+      .catch(() => []);
+    if (nativeScreenViewLogs.length > 0) {
+      permissionManager.importNativeScreenViewLogs(nativeScreenViewLogs);
     }
 
     // 1. Idempotently write background messages into ChatDB IndexedDB

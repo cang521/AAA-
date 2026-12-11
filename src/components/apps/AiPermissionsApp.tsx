@@ -52,13 +52,17 @@ import {
 import {
   permissionManager,
   AI_PERMISSION_ITEMS,
+  ScreenViewPolicy,
+  ScreenViewAccessLog,
 } from '../../lib/agent/PermissionManager';
 import { loadCharacters } from '../../lib/storage';
+import { loadApiSettings } from '../../lib/apiConfigStore';
 import { AiCharacter } from '../../types';
 import { PressableButton, ElasticToggle } from '../ui/interaction';
 import {
   androidPermissionBridgeClient,
   NotificationDiagnostics,
+  NativeScreenViewDiagnostics,
 } from '../../lib/agent/AndroidPermissionBridgeClient';
 import { nativeNotificationService } from '../../lib/NativeNotificationService';
 import {
@@ -116,7 +120,16 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
   const [bgWorkerStatus, setBgWorkerStatus] = useState<NativeWorkerStatus | null>(null);
   const [isTogglingBgService, setIsTogglingBgService] = useState(false);
   const [isTestingScreenView, setIsTestingScreenView] = useState(false);
+  const [isTestingManualFallback, setIsTestingManualFallback] = useState(false);
+  const [showManualFallback, setShowManualFallback] = useState(false);
   const [screenTestResult, setScreenTestResult] = useState<ScreenViewResult | null>(null);
+  const [screenViewDiag, setScreenViewDiag] = useState<NativeScreenViewDiagnostics | null>(null);
+  const [screenViewPolicy, setScreenViewPolicy] = useState<ScreenViewPolicy>(
+    permissionManager.getScreenViewPolicy()
+  );
+  const [screenViewLogs, setScreenViewLogs] = useState<ScreenViewAccessLog[]>(
+    permissionManager.getScreenViewAccessLogs()
+  );
 
   // AI independent permissions state
   const [characters, setCharacters] = useState<AiCharacter[]>([]);
@@ -144,7 +157,19 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
       setAiConfigs(permissionManager.getAllAiConfigs());
       setSceneRules(permissionManager.getAllSceneRules());
       setDndToday(permissionManager.isDoNotDisturbToday());
+      setScreenViewPolicy(permissionManager.getScreenViewPolicy());
+      setScreenViewLogs(permissionManager.getScreenViewAccessLogs());
     });
+
+    const refreshScreenDiagAndLogs = () => {
+      androidPermissionBridgeClient.getScreenViewDiagnostics().then(setScreenViewDiag).catch(() => {});
+      androidPermissionBridgeClient
+        .consumeNativeScreenViewLogs()
+        .then((logs) => {
+          if (logs.length > 0) permissionManager.importNativeScreenViewLogs(logs);
+        })
+        .catch(() => {});
+    };
 
     // Auto-check real permissions on mount
     systemCapabilityManager.recheckAll();
@@ -152,6 +177,7 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
     deviceContextManager.getDiagnosticsSnapshot(true).then(setDeviceDiag).catch(() => {});
     getBackgroundEvaluationServiceStatus().then(setBgServiceStatus).catch(() => {});
     getNativeWorkerStatus().then(setBgWorkerStatus).catch(() => {});
+    refreshScreenDiagAndLogs();
 
     // Recheck immediately when user returns to app from Android Settings
     const handleFocusReturn = () => {
@@ -160,6 +186,7 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
       deviceContextManager.getDiagnosticsSnapshot(true).then(setDeviceDiag).catch(() => {});
       getBackgroundEvaluationServiceStatus().then(setBgServiceStatus).catch(() => {});
       getNativeWorkerStatus().then(setBgWorkerStatus).catch(() => {});
+      refreshScreenDiagAndLogs();
     };
     window.addEventListener('focus', handleFocusReturn);
 
@@ -221,19 +248,50 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
       const targetAi = characters.find((c) => c.id === selectedAiId) || characters[0];
       const result = await screenViewPipeline.captureAndAnalyzeScreenOnce({
         aiId: targetAi?.id || 'system_screen_test',
-        aiName: targetAi?.name || '系统诊断',
-        trigger: '权限中心单次屏幕查看与识别测试',
-        source: 'AI权限中心-单次屏幕查看诊断',
+        aiName: targetAi?.name || '小手机测试助手',
+        trigger: '权限中心无障碍单次屏幕查看与识别测试',
+        reason: '用户在 AI权限中心 主动测试无障碍单次截屏识图',
+        source: 'AI权限中心-无障碍单次屏幕查看诊断',
+        isAutonomous: false,
+        isManualDiagnosticTest: true,
+        manualMediaProjectionFallback: false,
       });
       setScreenTestResult(result);
       triggerToast(
         result.success
-          ? '单次屏幕查看与识别成功，临时画面已销毁'
-          : result.error || '未能完成屏幕查看测试'
+          ? '无障碍单次屏幕查看与识别成功，临时画面已立即释放'
+          : result.error || '未能完成无障碍屏幕查看测试'
       );
       await systemCapabilityManager.recheckAll();
+      const diag = await androidPermissionBridgeClient.getScreenViewDiagnostics().catch(() => null);
+      if (diag) setScreenViewDiag(diag);
     } finally {
       setIsTestingScreenView(false);
+    }
+  };
+
+  const handleTestManualMediaProjectionFallback = async () => {
+    setIsTestingManualFallback(true);
+    try {
+      const targetAi = characters.find((c) => c.id === selectedAiId) || characters[0];
+      const result = await screenViewPipeline.captureAndAnalyzeScreenOnce({
+        aiId: targetAi?.id || 'system_screen_test',
+        aiName: targetAi?.name || '系统诊断(手动备用)',
+        trigger: '手动触发 MediaProjection / 浏览器备用截屏测试',
+        reason: '手动备用截屏测试',
+        source: 'AI权限中心-手动备用MediaProjection',
+        isAutonomous: false,
+        isManualDiagnosticTest: true,
+        manualMediaProjectionFallback: true,
+      });
+      setScreenTestResult(result);
+      triggerToast(
+        result.success
+          ? '手动备用单帧捕获与识别完成，临时图像已销毁'
+          : result.error || '手动备用捕获未完成'
+      );
+    } finally {
+      setIsTestingManualFallback(false);
     }
   };
 
@@ -241,16 +299,18 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
     setIsCheckingAll(true);
     triggerToast('正在读取系统底层真实权限状态...');
     await systemCapabilityManager.recheckAll();
-    const [diag, devSnap, svc, wrk] = await Promise.all([
+    const [diag, devSnap, svc, wrk, svDiag] = await Promise.all([
       androidPermissionBridgeClient.getNotificationDiagnostics().catch(() => null),
       deviceContextManager.getDiagnosticsSnapshot(true).catch(() => null),
       getBackgroundEvaluationServiceStatus().catch(() => null),
       getNativeWorkerStatus().catch(() => null),
+      androidPermissionBridgeClient.getScreenViewDiagnostics().catch(() => null),
     ]);
     if (diag) setNotifDiag(diag);
     if (devSnap) setDeviceDiag(devSnap);
     if (svc) setBgServiceStatus(svc);
     if (wrk) setBgWorkerStatus(wrk);
+    if (svDiag) setScreenViewDiag(svDiag);
     setIsCheckingAll(false);
     triggerToast('系统真实权限检测已完成');
   };
@@ -789,54 +849,254 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                       </div>
                     )}
 
-                    {/* Single-Frame Screen Capture + Image Recognition Diagnostic Panel */}
-                    {cap.id === 'screen_capture' && (
-                      <div className="p-2.5 rounded-xl bg-[#F7FBFF] dark:bg-zinc-950/80 border border-[#D9EAF7] dark:border-zinc-800 space-y-2 text-[10px]">
-                        <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <span className="font-bold text-[#243040] dark:text-zinc-200">
-                            单次屏幕查看与识别链路诊断
-                          </span>
-                          <PressableButton
-                            onClick={handleTestScreenView}
-                            disabled={isTestingScreenView}
-                            withRipple
-                            rippleTone="light"
-                            className="px-2.5 py-1 rounded-lg bg-[#59B6E8] hover:bg-[#40A4DC] dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white font-bold text-[10px] cursor-pointer disabled:opacity-60"
-                          >
-                            {isTestingScreenView ? '捕获识别中...' : '测试单次屏幕查看与识别'}
-                          </PressableButton>
-                        </div>
-                        <p className="text-[#5B6B7C] dark:text-zinc-400 leading-relaxed">
-                          严格校验证照/场景规则 → 仅抓拍一帧内存图像 → 调用「图像识别 API」→ 立即销毁图像引用，绝不落盘或存入相册。
-                        </p>
-                        {screenTestResult && (
-                          <div
-                            className={`p-2 rounded-lg border space-y-1 ${
-                              screenTestResult.success
-                                ? 'bg-[#DCFCE7] text-[#166534] border-[#86EFAC] dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30'
-                                : 'bg-[#FEF3C7] text-[#92400E] border-[#FDE68A] dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30'
-                            }`}
-                          >
-                            {screenTestResult.success ? (
-                              <>
-                                <div className="font-bold">
-                                  识别完成（{screenTestResult.captureSource} · {screenTestResult.width}×{screenTestResult.height} · 耗时 {screenTestResult.latencyMs}ms · 临时图像已清除）
-                                </div>
-                                <div>画面描述：{screenTestResult.description}</div>
-                                {screenTestResult.detectedText && (
-                                  <div className="opacity-90">可见文字：{screenTestResult.detectedText}</div>
-                                )}
-                              </>
-                            ) : (
+                    {/* Accessibility Single-Frame Screen Capture + Vision Diagnostics Panel */}
+                    {cap.id === 'screen_capture' && (() => {
+                      const recImgCfg = loadApiSettings().recognition?.image;
+                      const webVisionReady = Boolean(recImgCfg && recImgCfg.apiKey && recImgCfg.apiKey.trim());
+                      const selectedCooldownLeft = selectedAiId
+                        ? permissionManager.getScreenViewCooldownRemainingSeconds(selectedAiId)
+                        : 0;
+                      const lastCapMeta = screenViewDiag?.lastCaptureMeta;
+
+                      return (
+                        <div className="p-2.5 rounded-xl bg-[#F7FBFF] dark:bg-zinc-950/80 border border-[#D9EAF7] dark:border-zinc-800 space-y-2.5 text-[10px]">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="font-bold text-[#243040] dark:text-zinc-200">
+                              无障碍单次屏幕查看与识别链路（Android 11+）
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <PressableButton
+                                onClick={async () => {
+                                  const d = await androidPermissionBridgeClient.getScreenViewDiagnostics().catch(() => null);
+                                  if (d) setScreenViewDiag(d);
+                                  await systemCapabilityManager.recheckAll();
+                                  triggerToast('已刷新无障碍看屏诊断');
+                                }}
+                                className="px-2 py-1 rounded-lg bg-white dark:bg-zinc-800 border border-[#D9EAF7] dark:border-zinc-700 text-[#5B6B7C] dark:text-zinc-300 font-medium text-[10px] cursor-pointer"
+                              >
+                                刷新诊断
+                              </PressableButton>
+                              <PressableButton
+                                onClick={handleTestScreenView}
+                                disabled={isTestingScreenView}
+                                withRipple
+                                rippleTone="light"
+                                className="px-2.5 py-1 rounded-lg bg-[#59B6E8] hover:bg-[#40A4DC] dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white font-bold text-[10px] cursor-pointer disabled:opacity-60"
+                              >
+                                {isTestingScreenView ? '提示与识图中...' : '测试无障碍单次查看屏幕与识别'}
+                              </PressableButton>
+                            </div>
+                          </div>
+
+                          <p className="text-[#5B6B7C] dark:text-zinc-400 leading-relaxed">
+                            默认走 Android 11+ 无障碍静默单帧截图：先展示「AI名 正在偷看你 👀」提醒 → 等待约 0.75 秒 → 仅抓拍内存单帧并调用统一「图像识别 API」→ 立即清空内存缓冲区与 Base64（绝不存相册或落盘），全程不弹系统录屏询问框。
+                          </p>
+
+                          {/* Global Autonomous Toggle + Cooldown Selector */}
+                          <div className="p-2 rounded-xl bg-white dark:bg-zinc-900/90 border border-[#D9EAF7] dark:border-zinc-800 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
                               <div>
-                                未执行/失败：{screenTestResult.error}
-                                {screenTestResult.blockedByTier ? ` (拦截层级: ${screenTestResult.blockedByTier})` : ''}
+                                <div className="font-bold text-[#243040] dark:text-zinc-200">
+                                  全局允许 AI 自主查看当前屏幕
+                                </div>
+                                <div className="text-[9px] text-[#5B6B7C] dark:text-zinc-400">
+                                  关闭后，所有 AI 的自主/后台看屏工具调用将被直接拦截 (AUTONOMOUS_DISABLED)
+                                </div>
+                              </div>
+                              <ElasticToggle
+                                checked={screenViewPolicy.globalAutonomousEnabled}
+                                onChange={(next) => {
+                                  permissionManager.updateScreenViewPolicy({ globalAutonomousEnabled: next });
+                                  triggerToast(next ? '已开启 AI 自主查看屏幕总开关' : '已暂停 AI 自主查看屏幕');
+                                }}
+                                accent="sky"
+                                size="sm"
+                                ariaLabel="全局允许AI自主查看当前屏幕"
+                              />
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#D9EAF7] dark:border-zinc-800/70 flex-wrap">
+                              <span className="text-[#5B6B7C] dark:text-zinc-400 font-medium">
+                                单角色看屏冷却时间{selectedCooldownLeft > 0 ? `（当前角色还剩 ${selectedCooldownLeft}s）` : ''}：
+                              </span>
+                              <div className="flex items-center gap-1">
+                                {[15, 30, 60, 120].map((sec) => {
+                                  const active = screenViewPolicy.cooldownSeconds === sec;
+                                  return (
+                                    <button
+                                      key={sec}
+                                      onClick={() => {
+                                        permissionManager.updateScreenViewPolicy({ cooldownSeconds: sec });
+                                        triggerToast(`已将单次看屏冷却设为 ${sec} 秒`);
+                                      }}
+                                      className={`px-2 py-0.5 rounded-md border font-mono text-[10px] cursor-pointer transition ${
+                                        active
+                                          ? 'bg-[#59B6E8] text-white border-[#59B6E8] dark:bg-indigo-600 dark:border-indigo-500 font-bold'
+                                          : 'bg-[#F3FAFF] text-[#5B6B7C] border-[#D9EAF7] dark:bg-zinc-800 dark:text-zinc-400 dark:border-zinc-700'
+                                      }`}
+                                    >
+                                      {sec}s
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Real-Time Native & Pipeline Diagnostics */}
+                          <div className="p-2 rounded-xl bg-white dark:bg-zinc-900/90 border border-[#D9EAF7] dark:border-zinc-800 space-y-1 font-mono text-[#5B6B7C] dark:text-zinc-400">
+                            <div className="font-sans font-bold text-[#243040] dark:text-zinc-200 mb-0.5">
+                              实时链路诊断
+                            </div>
+                            <div className="grid grid-cols-2 gap-x-2 gap-y-1">
+                              <span>
+                                Android 11+: {screenViewDiag?.isNativeAndroid ? (screenViewDiag.sdkSupported ? `支持 (API ${screenViewDiag.sdkVersion})` : `不支持 (API ${screenViewDiag.sdkVersion})`) : 'Web 预览'}
+                              </span>
+                              <span>
+                                无障碍服务: {screenViewDiag?.isNativeAndroid ? (screenViewDiag.accessibilityServiceRunning ? '🟢 运行中' : screenViewDiag.accessibilityEnabled ? '🟡 已开启待连接' : '🔴 未开启') : '需真机 APK'}
+                              </span>
+                              <span>
+                                查看提示通知: {screenViewDiag?.notificationsAvailable ? (screenViewDiag.noticeChannelEnabled ? '🟢 就绪 (静音横幅)' : '🟡 渠道受限(走无障碍兜底)') : '🟡 将使用无障碍横幅'}
+                              </span>
+                              <span>
+                                图像识别API: {webVisionReady ? `🟢 已配(${recImgCfg.model || recImgCfg.provider})` : '🔴 未配置密钥'}
+                              </span>
+                              <span>
+                                亮屏/锁屏: {screenViewDiag?.deviceScreenInteractive === false ? '熄屏' : '亮屏'} · {screenViewDiag?.deviceLocked ? '🔒 锁屏' : '🔓 解锁'}
+                              </span>
+                              <span>
+                                前台状态: {screenViewDiag?.appInForeground === false ? `后台(${screenViewDiag.foregroundPackage || '外部'})` : '小手机前台'}
+                              </span>
+                            </div>
+                            {lastCapMeta?.capturedAt ? (
+                              <div className="pt-1 border-t border-[#D9EAF7] dark:border-zinc-800/70 text-[9px]">
+                                最近一次看屏：{lastCapMeta.aiName || lastCapMeta.aiId} · {new Date(lastCapMeta.capturedAt).toLocaleTimeString()} ·{' '}
+                                {lastCapMeta.success ? `成功 (${lastCapMeta.noticeChannel || 'NOTICE'} · ${lastCapMeta.latencyMs || 0}ms)` : `失败 (${lastCapMeta.errorCode || 'FAILED'})`}
+                              </div>
+                            ) : null}
+                            <div className="font-sans text-[9px] text-emerald-700 dark:text-emerald-400">
+                              隐私保护：已启用银行/支付/密码/验证码/锁屏窗口自动拦截；原图内存处理后即刻归零释放。
+                            </div>
+                          </div>
+
+                          {/* Test Result Box */}
+                          {screenTestResult && (
+                            <div
+                              className={`p-2 rounded-lg border space-y-1 ${
+                                screenTestResult.success
+                                  ? 'bg-[#DCFCE7] text-[#166534] border-[#86EFAC] dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30'
+                                  : 'bg-[#FEF3C7] text-[#92400E] border-[#FDE68A] dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30'
+                              }`}
+                            >
+                              {screenTestResult.success ? (
+                                <>
+                                  <div className="font-bold">
+                                    识别完成（{screenTestResult.captureSource} · {screenTestResult.width}×{screenTestResult.height} · 耗时 {screenTestResult.latencyMs}ms · 提示：{screenTestResult.noticeShown ? screenTestResult.noticeChannel : '无'} · 原图已清除）
+                                  </div>
+                                  <div>画面描述：{screenTestResult.description}</div>
+                                  {screenTestResult.detectedText && (
+                                    <div className="opacity-90">可见文字：{screenTestResult.detectedText}</div>
+                                  )}
+                                </>
+                              ) : (
+                                <div>
+                                  未完成：{screenTestResult.error}
+                                  {screenTestResult.errorCode ? ` [${screenTestResult.errorCode}]` : ''}
+                                  {screenTestResult.blockedByTier ? ` (拦截层: ${screenTestResult.blockedByTier})` : ''}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Collapsible Manual-Only Fallback (MediaProjection) */}
+                          <div className="rounded-xl border border-[#D9EAF7] dark:border-zinc-800 bg-white/70 dark:bg-zinc-900/50 overflow-hidden">
+                            <button
+                              type="button"
+                              onClick={() => setShowManualFallback((prev) => !prev)}
+                              className="w-full px-2.5 py-1.5 flex items-center justify-between text-left text-[10px] font-medium text-[#5B6B7C] dark:text-zinc-400 hover:bg-[#EAF7FF]/50 dark:hover:bg-zinc-800/50 cursor-pointer"
+                            >
+                              <span>备用截图方式（仅限手动触发：MediaProjection）</span>
+                              <span>{showManualFallback ? '收起 ▲' : '展开 ▼'}</span>
+                            </button>
+                            {showManualFallback && (
+                              <div className="px-2.5 pb-2.5 pt-1 border-t border-[#D9EAF7] dark:border-zinc-800 space-y-1.5">
+                                <p className="text-[9px] text-[#5B6B7C] dark:text-zinc-400">
+                                  仅用于低版本兼容或手动排查：每次点击都会弹出系统“录制或共享屏幕”授权窗。AI 自主后台看屏绝不会自动调用此备用方案。
+                                </p>
+                                <PressableButton
+                                  onClick={handleTestManualMediaProjectionFallback}
+                                  disabled={isTestingManualFallback}
+                                  className="px-2.5 py-1 rounded-lg bg-zinc-700 hover:bg-zinc-600 text-white font-semibold text-[10px] cursor-pointer disabled:opacity-60"
+                                >
+                                  {isTestingManualFallback ? '捕获中...' : '手动备用：MediaProjection / 浏览器单帧测试'}
+                                </PressableButton>
                               </div>
                             )}
                           </div>
-                        )}
-                      </div>
-                    )}
+
+                          {/* Privacy-Safe Screen View Access Logs */}
+                          <div className="rounded-xl border border-[#D9EAF7] dark:border-zinc-800 bg-white dark:bg-zinc-900/90 p-2 space-y-1.5">
+                            <div className="flex items-center justify-between">
+                              <span className="font-bold text-[#243040] dark:text-zinc-200">
+                                屏幕查看访问日志（{screenViewLogs.length}）
+                              </span>
+                              {screenViewLogs.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    permissionManager.clearScreenViewAccessLogsByUser();
+                                    triggerToast('已清空屏幕查看访问日志');
+                                  }}
+                                  className="text-[9px] text-rose-500 hover:underline cursor-pointer"
+                                >
+                                  清空记录
+                                </button>
+                              )}
+                            </div>
+                            {screenViewLogs.length === 0 ? (
+                              <div className="text-[9px] text-[#5B6B7C] dark:text-zinc-500 py-1">
+                                暂无屏幕查看记录（仅保存摘要与元信息，绝不记录原图、Base64 或隐私字段）。
+                              </div>
+                            ) : (
+                              <div className="max-h-40 overflow-y-auto space-y-1 pr-0.5">
+                                {screenViewLogs.slice(0, 15).map((log) => (
+                                  <div
+                                    key={log.id}
+                                    className="p-1.5 rounded-lg bg-[#F7FBFF] dark:bg-zinc-950/70 border border-[#D9EAF7] dark:border-zinc-800/80 text-[9px] space-y-0.5"
+                                  >
+                                    <div className="flex items-center justify-between gap-1">
+                                      <span className="font-bold text-[#243040] dark:text-zinc-200 truncate">
+                                        {log.aiName} · {log.reason || '查看屏幕'}
+                                      </span>
+                                      <span
+                                        className={`shrink-0 font-mono font-bold ${
+                                          log.success
+                                            ? 'text-emerald-600 dark:text-emerald-400'
+                                            : 'text-amber-600 dark:text-amber-400'
+                                        }`}
+                                      >
+                                        {log.success ? '成功' : log.errorCode || '未完成'}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center justify-between text-[#5B6B7C] dark:text-zinc-400 font-mono">
+                                      <span>
+                                        {new Date(log.timestamp).toLocaleTimeString()} · 权限:{log.permission} · 提示:{log.noticeShown ? log.noticeChannel || '是' : '否'}
+                                      </span>
+                                      <span>{log.latencyMs ? `${log.latencyMs}ms · ` : ''}原图已释放</span>
+                                    </div>
+                                    {!log.success && log.errorMessage && (
+                                      <div className="text-amber-700 dark:text-amber-300 truncate">
+                                        原因：{log.errorMessage}
+                                      </div>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {/* Action Buttons */}
                     <div className="pt-1 flex items-center justify-end gap-2 flex-wrap border-t border-[#D9EAF7] dark:border-zinc-800/60">

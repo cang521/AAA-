@@ -19,6 +19,7 @@
 
 import { normalizeTimeoutMs, resolveEffectiveProtocol } from './apiCapabilities';
 import { ThinkingOutputSettings } from '../types';
+import { androidPermissionBridgeClient } from './agent/AndroidPermissionBridgeClient';
 
 export interface ApiConnectionConfig {
   provider: string;
@@ -389,6 +390,7 @@ export function saveApiSettings(input: Partial<ApiSettings>): void {
     };
 
     localStorage.setItem(STORAGE_KEY_API_SETTINGS_V1, JSON.stringify(sanitized));
+    syncVisionConfigToNative(nextRecImage);
   } catch (e) {
     console.error('[apiConfigStore] Failed to save api settings:', e);
   }
@@ -551,8 +553,30 @@ export function clearApiSettings(): void {
   try {
     if (typeof localStorage === 'undefined') return;
     localStorage.removeItem(STORAGE_KEY_API_SETTINGS_V1);
+    void androidPermissionBridgeClient.clearVisionApiConfig();
   } catch (e) {
     console.error('[apiConfigStore] Failed to clear api settings:', e);
+  }
+}
+
+export function syncVisionConfigToNative(conn?: ApiConnectionConfig | null): void {
+  try {
+    const recImg = conn ?? loadApiSettings().recognition?.image;
+    if (!recImg || !recImg.apiKey || !recImg.apiKey.trim()) {
+      void androidPermissionBridgeClient.clearVisionApiConfig();
+      return;
+    }
+    void androidPermissionBridgeClient.syncVisionApiConfig({
+      provider: recImg.provider || 'gemini',
+      apiProtocol: recImg.apiProtocol || '',
+      baseUrl: recImg.baseUrl || '',
+      apiKey: recImg.apiKey.trim(),
+      model: recImg.model || 'gemini-2.5-flash',
+      customHeaders: recImg.customHeaders,
+      timeoutMs: recImg.timeoutMs,
+    });
+  } catch {
+    // Non-fatal in web preview
   }
 }
 

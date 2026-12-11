@@ -75,11 +75,16 @@ import com.aistudio.aiphone.applock.AppLockOverlayController;
 import com.aistudio.aiphone.applock.AppLockStore;
 import com.aistudio.aiphone.media.ScreenCaptureActivity;
 import com.aistudio.aiphone.media.ScreenCaptureService;
+import com.aistudio.aiphone.screen.ScreenSensitivityDetector;
+import com.aistudio.aiphone.screen.ScreenViewErrorCodes;
+import com.aistudio.aiphone.screen.ScreenViewNoticeManager;
+import com.aistudio.aiphone.screen.VisionConfigStore;
 import com.aistudio.aiphone.services.AiAccessibilityService;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -257,8 +262,14 @@ public class AndroidPermissionBridge extends Plugin {
         boolean btGranted = checkBluetoothGranted(context);
         ret.put("bluetooth", btGranted ? "GRANTED" : "DENIED");
 
-        // 13. Screen capture (MediaProjection is per-request in Android, cannot be permanently granted by OS)
-        ret.put("screen_capture", "TEMPORARY");
+        // 13. Screen capture (Default: Android 11+ AccessibilityService.takeScreenshot single-frame capture)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            ret.put("screen_capture", "UNSUPPORTED");
+        } else if (accessibilityGranted && AiAccessibilityService.isRunning()) {
+            ret.put("screen_capture", "GRANTED");
+        } else {
+            ret.put("screen_capture", "DENIED");
+        }
 
         // 14. Vendor autostart (OEM specific settings page required)
         ret.put("vendor_autostart", "SETTINGS_REQUIRED");
@@ -292,6 +303,7 @@ public class AndroidPermissionBridge extends Plugin {
                     break;
 
                 case "accessibility":
+                case "screen_capture":
                     openAccessibilitySettings(context);
                     call.resolve(createResult(true, "已打开 Android 无障碍设置页，请找到并开启【AI手机界面辅助无障碍服务】后返回"));
                     break;
@@ -2290,7 +2302,263 @@ public class AndroidPermissionBridge extends Plugin {
     }
 
     // ==========================================
-    // Single-Frame Screen Capture (MediaProjection)
+    // Default Single-Frame Screen Capture (Android 11+ AccessibilityService.takeScreenshot)
+    // ==========================================
+
+    @PluginMethod
+    public void captureScreenWithAccessibility(final PluginCall call) {
+        final Context appCtx = getContext().getApplicationContext();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            JSObject err = createResult(false, ScreenViewErrorCodes.describe(ScreenViewErrorCodes.UNSUPPORTED_ANDROID_VERSION));
+            err.put("errorCode", ScreenViewErrorCodes.UNSUPPORTED_ANDROID_VERSION);
+            err.put("source", "android_accessibility");
+            call.resolve(err);
+            return;
+        }
+        if (!AiAccessibilityService.isRunning()) {
+            JSObject err = createResult(false, ScreenViewErrorCodes.describe(ScreenViewErrorCodes.ACCESSIBILITY_DISABLED));
+            err.put("errorCode", ScreenViewErrorCodes.ACCESSIBILITY_DISABLED);
+            err.put("source", "android_accessibility");
+            call.resolve(err);
+            return;
+        }
+
+        bgExecutor.execute(() -> {
+            byte[] rawBytes = null;
+            try {
+                AiAccessibilityService.SingleCaptureResult res = AiAccessibilityService.captureSingleFrameBlocking(9_000L);
+                if (!res.success || res.jpegBytes == null || res.jpegBytes.length == 0) {
+                    String code = res.errorCode != null && !res.errorCode.isEmpty()
+                        ? res.errorCode
+                        : ScreenViewErrorCodes.CAPTURE_FAILED;
+                    JSObject fail = createResult(false, res.errorMessage != null && !res.errorMessage.isEmpty()
+                        ? res.errorMessage
+                        : ScreenViewErrorCodes.describe(code));
+                    fail.put("errorCode", code);
+                    fail.put("source", "android_accessibility");
+                    fail.put("foregroundPackage", res.foregroundPackage);
+                    call.resolve(fail);
+                    return;
+                }
+
+                rawBytes = res.jpegBytes;
+                String b64 = Base64.encodeToString(rawBytes, Base64.NO_WRAP);
+                String dataUrl = "data:image/jpeg;base64," + b64;
+                JSObject ok = createResult(true, "已通过无障碍服务抓取单帧屏幕画面（未写入磁盘或相册）");
+                ok.put("dataUrl", dataUrl);
+                ok.put("width", res.width);
+                ok.put("height", res.height);
+                ok.put("source", "android_accessibility");
+                ok.put("foregroundPackage", res.foregroundPackage);
+                ok.put("isAppForeground", isAppProcessForeground(appCtx));
+                call.resolve(ok);
+            } catch (Throwable t) {
+                Log.w(TAG, "captureScreenWithAccessibility error: " + t.getClass().getSimpleName());
+                JSObject fail = createResult(false, ScreenViewErrorCodes.describe(ScreenViewErrorCodes.CAPTURE_FAILED));
+                fail.put("errorCode", ScreenViewErrorCodes.CAPTURE_FAILED);
+                fail.put("source", "android_accessibility");
+                call.resolve(fail);
+            } finally {
+                if (rawBytes != null) {
+                    Arrays.fill(rawBytes, (byte) 0);
+                }
+            }
+        });
+    }
+
+    @PluginMethod
+    public void showScreenViewNotice(final PluginCall call) {
+        Context ctx = getContext().getApplicationContext();
+        String aiId = call.getString("aiId", "default_ai");
+        String aiName = call.getString("aiName", "AI好友");
+        String avatarDataUrl = call.getString("avatarDataUrl", "");
+        long durationMs = call.getInt("durationMs", 4000);
+        ScreenViewNoticeManager.NoticeResult res = ScreenViewNoticeManager.showViewingNotice(
+            ctx, aiId, aiName, avatarDataUrl, durationMs
+        );
+        JSObject ret = new JSObject();
+        ret.put("shown", res.shown);
+        ret.put("noticeChannel", res.channelType);
+        ret.put("noticeText", res.noticeText);
+        if (res.errorCode != null) ret.put("errorCode", res.errorCode);
+        ret.put("message", res.shown
+            ? "已展示查看屏幕提醒"
+            : ScreenViewErrorCodes.describe(res.errorCode));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void cancelScreenViewNotice(final PluginCall call) {
+        String aiId = call.getString("aiId", "default_ai");
+        ScreenViewNoticeManager.cancelViewingNotice(getContext().getApplicationContext(), aiId);
+        call.resolve(createResult(true, "已关闭查看屏幕提醒"));
+    }
+
+    @PluginMethod
+    public void requestBackgroundScreenAsk(final PluginCall call) {
+        final Context ctx = getContext().getApplicationContext();
+        final String aiId = call.getString("aiId", "default_ai");
+        final String aiName = call.getString("aiName", "AI好友");
+        final String reason = call.getString("reason", "想看一眼当前屏幕内容");
+        final String askId = "ask_web_" + System.currentTimeMillis() + "_" + Math.abs(aiId.hashCode());
+
+        if (!ScreenViewNoticeManager.areOsNotificationsAvailable(ctx)) {
+            JSObject err = createResult(false, ScreenViewErrorCodes.describe(ScreenViewErrorCodes.NOTICE_PERMISSION_DENIED));
+            err.put("allowed", false);
+            err.put("decision", "DENY");
+            err.put("errorCode", ScreenViewErrorCodes.NOTICE_PERMISSION_DENIED);
+            call.resolve(err);
+            return;
+        }
+
+        boolean posted = ScreenViewNoticeManager.postBackgroundAskNotification(ctx, askId, aiId, aiName, reason);
+        if (!posted) {
+            JSObject err = createResult(false, "发送后台询问通知失败");
+            err.put("allowed", false);
+            err.put("decision", "DENY");
+            err.put("errorCode", ScreenViewErrorCodes.NOTICE_PERMISSION_DENIED);
+            call.resolve(err);
+            return;
+        }
+
+        call.setKeepAlive(true);
+        bgExecutor.execute(() -> {
+            String decision = ScreenViewNoticeManager.awaitBackgroundAskDecision(ctx, askId, 35_000L);
+            boolean allowed = "ALLOW".equals(decision);
+            JSObject ret = new JSObject();
+            ret.put("allowed", allowed);
+            ret.put("decision", decision);
+            if (!allowed) {
+                ret.put("errorCode", "TIMEOUT".equals(decision)
+                    ? ScreenViewErrorCodes.PERMISSION_ASK_PENDING
+                    : ScreenViewErrorCodes.PERMISSION_DENIED);
+            }
+            ret.put("message", allowed ? "用户已允许本次查看" : ("TIMEOUT".equals(decision) ? "等待用户确认超时" : "用户已拒绝本次查看"));
+            call.resolve(ret);
+        });
+    }
+
+    @PluginMethod
+    public void syncVisionApiConfig(final PluginCall call) {
+        try {
+            Context ctx = getContext().getApplicationContext();
+            String provider = call.getString("provider", "gemini");
+            String apiProtocol = call.getString("apiProtocol", "");
+            String baseUrl = call.getString("baseUrl", "");
+            String apiKey = call.getString("apiKey", "");
+            String model = call.getString("model", "gemini-2.5-flash");
+            int timeoutMs = call.getInt("timeoutMs", 60000);
+            String customHeadersJson = call.getString("customHeadersJson", "{}");
+            JSONObject headers = new JSONObject();
+            if (customHeadersJson != null && !customHeadersJson.trim().isEmpty()) {
+                headers = VisionConfigStore.sanitizeHeadersObject(new JSONObject(customHeadersJson));
+            }
+            VisionConfigStore.saveVisionApiConfig(ctx, provider, apiProtocol, baseUrl, apiKey, model, headers, timeoutMs);
+            JSObject ret = createResult(true, "已安全同步图像识别 API 配置到原生加密存储");
+            ret.put("configured", VisionConfigStore.isVisionApiConfigured(ctx));
+            call.resolve(ret);
+        } catch (Throwable t) {
+            Log.w(TAG, "syncVisionApiConfig error: " + t.getClass().getSimpleName());
+            JSObject err = createResult(false, "同步图像识别配置失败");
+            err.put("configured", false);
+            call.resolve(err);
+        }
+    }
+
+    @PluginMethod
+    public void clearVisionApiConfig(final PluginCall call) {
+        Context ctx = getContext().getApplicationContext();
+        VisionConfigStore.clearVisionApiConfig(ctx);
+        JSObject ret = createResult(true, "已清除原生保存的图像识别 API 凭证");
+        ret.put("configured", false);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void syncScreenViewState(final PluginCall call) {
+        try {
+            Context ctx = getContext().getApplicationContext();
+            boolean globalAutonomousEnabled = Boolean.TRUE.equals(call.getBoolean("globalAutonomousEnabled", true));
+            int cooldownSeconds = call.getInt("cooldownSeconds", 30);
+            String permissionsJson = call.getString("aiPermissionsJson", "{}");
+            String avatarsJson = call.getString("aiAvatarsJson", "{}");
+            JSONObject permsObj = new JSONObject(permissionsJson != null ? permissionsJson : "{}");
+            JSONObject avatarsObj = new JSONObject(avatarsJson != null ? avatarsJson : "{}");
+            VisionConfigStore.savePolicyAndPermissions(ctx, globalAutonomousEnabled, cooldownSeconds, permsObj, avatarsObj);
+            call.resolve(createResult(true, "已同步屏幕查看策略与权限到原生存储"));
+        } catch (Throwable t) {
+            Log.w(TAG, "syncScreenViewState error: " + t.getClass().getSimpleName());
+            call.resolve(createResult(false, "同步屏幕查看策略失败"));
+        }
+    }
+
+    @PluginMethod
+    public void consumeNativeScreenViewLogs(final PluginCall call) {
+        try {
+            JSONArray arr = VisionConfigStore.drainPendingScreenViewLogs(getContext().getApplicationContext());
+            JSArray out = new JSArray();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject item = arr.optJSONObject(i);
+                if (item != null) out.put(new JSObject(item.toString()));
+            }
+            JSObject ret = new JSObject();
+            ret.put("logs", out);
+            call.resolve(ret);
+        } catch (Throwable t) {
+            JSObject ret = new JSObject();
+            ret.put("logs", new JSArray());
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void getScreenViewDiagnostics(final PluginCall call) {
+        Context ctx = getContext().getApplicationContext();
+        boolean accessibilityGranted = checkAccessibilityGranted(ctx);
+        boolean serviceRunning = AiAccessibilityService.isRunning();
+        boolean sdkSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R;
+        boolean notificationsAvailable = ScreenViewNoticeManager.areOsNotificationsAvailable(ctx);
+        boolean noticeChannelEnabled = notificationsAvailable;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    ScreenViewNoticeManager.ensureChannels(nm);
+                    NotificationChannel ch = nm.getNotificationChannel(ScreenViewNoticeManager.NOTICE_CHANNEL_ID);
+                    noticeChannelEnabled = notificationsAvailable && ch != null && ch.getImportance() != NotificationManager.IMPORTANCE_NONE;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        ScreenSensitivityDetector.CheckResult devState = ScreenSensitivityDetector.checkDeviceScreenAndLockState(
+            ctx, AiAccessibilityService.getLatestForegroundPackage()
+        );
+        JSONObject lastMeta = VisionConfigStore.getLastCaptureMeta(ctx);
+        JSObject ret = new JSObject();
+        ret.put("isNativeAndroid", true);
+        ret.put("sdkVersion", Build.VERSION.SDK_INT);
+        ret.put("sdkSupported", sdkSupported);
+        ret.put("accessibilityEnabled", accessibilityGranted);
+        ret.put("accessibilityServiceRunning", serviceRunning);
+        ret.put("notificationsAvailable", notificationsAvailable);
+        ret.put("noticeChannelEnabled", noticeChannelEnabled);
+        ret.put("visionApiConfigured", VisionConfigStore.isVisionApiConfigured(ctx));
+        ret.put("globalAutonomousEnabled", VisionConfigStore.isGlobalAutonomousEnabled(ctx));
+        ret.put("cooldownSeconds", VisionConfigStore.getCooldownSeconds(ctx));
+        ret.put("appInForeground", isAppProcessForeground(ctx));
+        ret.put("deviceScreenInteractive", !ScreenViewErrorCodes.SCREEN_OFF.equals(devState.errorCode));
+        ret.put("deviceLocked", ScreenViewErrorCodes.DEVICE_LOCKED.equals(devState.errorCode));
+        ret.put("foregroundPackage", AiAccessibilityService.getLatestForegroundPackage());
+        try {
+            ret.put("lastCaptureMeta", new JSObject(lastMeta.toString()));
+        } catch (Throwable ignored) {
+        }
+        call.resolve(ret);
+    }
+
+    // ==========================================
+    // Manual Fallback Only: Single-Frame Screen Capture (MediaProjection)
+    // NEVER called automatically by AI autonomous screen viewing.
     // ==========================================
 
     @PluginMethod
@@ -2298,7 +2566,7 @@ public class AndroidPermissionBridge extends Plugin {
         if (screenCaptureInFlight) {
             JSObject busy = createResult(false, "上一次单次屏幕查看尚未结束，请稍候");
             busy.put("cancelled", false);
-            busy.put("source", "android_media_projection");
+            busy.put("source", "android_media_projection_manual_fallback");
             call.resolve(busy);
             return;
         }
@@ -2310,12 +2578,12 @@ public class AndroidPermissionBridge extends Plugin {
                 @Override
                 public void onSuccess(String dataUrl, int width, int height) {
                     screenCaptureInFlight = false;
-                    JSObject ok = createResult(true, "已获取单帧屏幕画面");
+                    JSObject ok = createResult(true, "已获取单帧屏幕画面（手动备用 MediaProjection）");
                     ok.put("cancelled", false);
                     ok.put("dataUrl", dataUrl);
                     ok.put("width", width);
                     ok.put("height", height);
-                    ok.put("source", "android_media_projection");
+                    ok.put("source", "android_media_projection_manual_fallback");
                     call.resolve(ok);
                 }
 
@@ -2324,7 +2592,7 @@ public class AndroidPermissionBridge extends Plugin {
                     screenCaptureInFlight = false;
                     JSObject fail = createResult(false, message != null ? message : "单次屏幕查看失败");
                     fail.put("cancelled", cancelled);
-                    fail.put("source", "android_media_projection");
+                    fail.put("source", "android_media_projection_manual_fallback");
                     call.resolve(fail);
                 }
             });
@@ -2332,7 +2600,7 @@ public class AndroidPermissionBridge extends Plugin {
             screenCaptureInFlight = false;
             JSObject err = createResult(false, "调起单次屏幕捕获失败: " + t.getMessage());
             err.put("cancelled", false);
-            err.put("source", "android_media_projection");
+            err.put("source", "android_media_projection_manual_fallback");
             call.resolve(err);
         }
     }

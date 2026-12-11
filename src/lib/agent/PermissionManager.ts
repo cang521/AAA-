@@ -23,14 +23,43 @@ import {
 } from './types';
 import { systemCapabilityManager } from './SystemCapabilityManager';
 import { activityLogger } from './ActivityLogger';
+import { androidPermissionBridgeClient, NativeScreenViewLogEntry } from './AndroidPermissionBridgeClient';
 import { loadCharacters } from '../storage';
+
+export interface ScreenViewPolicy {
+  globalAutonomousEnabled: boolean;
+  cooldownSeconds: number;
+  perAiLastCaptureAt: Record<string, number>;
+}
+
+export interface ScreenViewAccessLog {
+  id: string;
+  aiId: string;
+  aiName: string;
+  timestamp: number;
+  reason: string;
+  intent?: string;
+  permission: string;
+  noticeShown: boolean;
+  noticeChannel?: string;
+  captureMethod?: string;
+  success: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+  latencyMs?: number;
+  tempDataReleased: true;
+  source?: string;
+}
 
 const STORAGE_KEYS = {
   AI_PERMS: 'mobile_ai_independent_perms_v1',
   PERM_EVENTS: 'mobile_ai_perm_changed_events_v1',
   SCENE_RULES: 'mobile_ai_scene_rules_v1',
+  SCENE_RULES_SCREEN_MIGRATED: 'mobile_ai_scene_rules_screen_migrated_v1',
   DND_TODAY: 'mobile_ai_dnd_today_v1',
   CURRENT_SCENE: 'mobile_ai_current_scene_v1',
+  SCREEN_VIEW_POLICY: 'mobile_ai_screen_view_policy_v1',
+  SCREEN_VIEW_LOGS: 'mobile_ai_screen_view_logs_v1',
 };
 
 // 7 Categories of AI Items
@@ -211,7 +240,7 @@ export const DEFAULT_SCENE_RULES: Record<SceneId, SceneRuleConfig> = {
     sceneName: '短视频 (抖音/快手等)',
     description: '刷短视频沉浸娱乐场景，支持设定使用时长分阶段温和介入',
     allowSense: true,
-    allowScreen: false,
+    allowScreen: true,
     allowProactiveMessage: true,
     allowNotification: true,
     allowFloating: true,
@@ -228,9 +257,9 @@ export const DEFAULT_SCENE_RULES: Record<SceneId, SceneRuleConfig> = {
   gaming: {
     sceneId: 'gaming',
     sceneName: '游戏场景 (王者/原神等)',
-    description: '游戏对战中，默认允许感知与发消息，严禁强制切走或抢占前台',
+    description: '游戏对战中，默认允许感知、单次查看与发消息，严禁强制切走或抢占前台',
     allowSense: true,
-    allowScreen: false,
+    allowScreen: true,
     allowProactiveMessage: true,
     allowNotification: true,
     allowFloating: true,
@@ -243,7 +272,7 @@ export const DEFAULT_SCENE_RULES: Record<SceneId, SceneRuleConfig> = {
     sceneName: '网页浏览',
     description: '日常查阅网页资料，可适度进行辅助阅读',
     allowSense: true,
-    allowScreen: false,
+    allowScreen: true,
     allowProactiveMessage: true,
     allowNotification: true,
     allowFloating: true,
@@ -256,7 +285,7 @@ export const DEFAULT_SCENE_RULES: Record<SceneId, SceneRuleConfig> = {
     sceneName: '社交聊天',
     description: '日常使用微信、微博、小红书等社交应用',
     allowSense: true,
-    allowScreen: false,
+    allowScreen: true,
     allowProactiveMessage: true,
     allowNotification: true,
     allowFloating: true,
@@ -269,7 +298,7 @@ export const DEFAULT_SCENE_RULES: Record<SceneId, SceneRuleConfig> = {
     sceneName: '影音播放',
     description: '观看电影、长视频或听音乐中，避免突兀打断',
     allowSense: true,
-    allowScreen: false,
+    allowScreen: true,
     allowProactiveMessage: false,
     allowNotification: true,
     allowFloating: false,
@@ -282,7 +311,7 @@ export const DEFAULT_SCENE_RULES: Record<SceneId, SceneRuleConfig> = {
     sceneName: '学习 / 办公',
     description: '专注工作或阅读学习场景，鼓励提供高效辅助',
     allowSense: true,
-    allowScreen: false,
+    allowScreen: true,
     allowProactiveMessage: true,
     allowNotification: true,
     allowFloating: true,
@@ -295,7 +324,7 @@ export const DEFAULT_SCENE_RULES: Record<SceneId, SceneRuleConfig> = {
     sceneName: '普通 App',
     description: '其他常规工具类、生活类应用场景',
     allowSense: true,
-    allowScreen: false,
+    allowScreen: true,
     allowProactiveMessage: true,
     allowNotification: true,
     allowFloating: true,
@@ -306,7 +335,7 @@ export const DEFAULT_SCENE_RULES: Record<SceneId, SceneRuleConfig> = {
   finance_payment: {
     sceneId: 'finance_payment',
     sceneName: '银行 / 支付安全',
-    description: '银行手机网银、支付宝、微信支付等财务敏感场景',
+    description: '银行手机网银、支付宝、微信支付等财务敏感场景（严格禁看屏幕）',
     allowSense: true,
     allowScreen: false,
     allowProactiveMessage: false,
@@ -319,7 +348,7 @@ export const DEFAULT_SCENE_RULES: Record<SceneId, SceneRuleConfig> = {
   password_auth: {
     sceneId: 'password_auth',
     sceneName: '密码 / 验证场景',
-    description: '输入锁屏密码、动态短信验证码等高私密场景',
+    description: '输入锁屏密码、动态短信验证码等高私密场景（严格禁看屏幕）',
     allowSense: false,
     allowScreen: false,
     allowProactiveMessage: false,
@@ -334,7 +363,7 @@ export const DEFAULT_SCENE_RULES: Record<SceneId, SceneRuleConfig> = {
     sceneName: '自定义场景',
     description: '用户根据个人日常习惯自定义配置的场景规则',
     allowSense: true,
-    allowScreen: false,
+    allowScreen: true,
     allowProactiveMessage: true,
     allowNotification: true,
     allowFloating: true,
@@ -352,6 +381,12 @@ class PermissionManager {
   private currentScene: SceneId = 'general_app';
   private doNotDisturbToday: boolean = false;
   private dndDate: string = '';
+  private screenViewPolicy: ScreenViewPolicy = {
+    globalAutonomousEnabled: true,
+    cooldownSeconds: 30,
+    perAiLastCaptureAt: {},
+  };
+  private screenViewLogs: ScreenViewAccessLog[] = [];
   private listeners: Array<() => void> = [];
 
   private constructor() {
@@ -381,10 +416,25 @@ class PermissionManager {
         this.permChangeEvents = JSON.parse(rawEvents);
       }
 
-      // 3. Scene Rules
+      // 3. Scene Rules + One-time non-destructive migration for allowScreen default fix
       const rawRules = localStorage.getItem(STORAGE_KEYS.SCENE_RULES);
       if (rawRules) {
         this.sceneRules = { ...DEFAULT_SCENE_RULES, ...JSON.parse(rawRules) };
+      }
+      const alreadyMigrated = localStorage.getItem(STORAGE_KEYS.SCENE_RULES_SCREEN_MIGRATED) === '1';
+      if (!alreadyMigrated) {
+        const sensitiveScenes = new Set<SceneId>(['finance_payment', 'password_auth']);
+        (Object.keys(DEFAULT_SCENE_RULES) as SceneId[]).forEach((sid) => {
+          if (!this.sceneRules[sid]) {
+            this.sceneRules[sid] = { ...DEFAULT_SCENE_RULES[sid] };
+          } else if (sensitiveScenes.has(sid)) {
+            this.sceneRules[sid] = { ...this.sceneRules[sid], allowScreen: false };
+          } else {
+            this.sceneRules[sid] = { ...this.sceneRules[sid], allowScreen: true };
+          }
+        });
+        localStorage.setItem(STORAGE_KEYS.SCENE_RULES_SCREEN_MIGRATED, '1');
+        localStorage.setItem(STORAGE_KEYS.SCENE_RULES, JSON.stringify(this.sceneRules));
       }
 
       // 4. Current Scene
@@ -406,6 +456,32 @@ class PermissionManager {
           this.dndDate = todayStr;
         }
       }
+
+      // 6. ScreenViewPolicy
+      const rawPolicy = localStorage.getItem(STORAGE_KEYS.SCREEN_VIEW_POLICY);
+      if (rawPolicy) {
+        const parsed = JSON.parse(rawPolicy);
+        this.screenViewPolicy = {
+          globalAutonomousEnabled: parsed.globalAutonomousEnabled !== false,
+          cooldownSeconds:
+            typeof parsed.cooldownSeconds === 'number' && parsed.cooldownSeconds >= 5
+              ? Math.min(600, Math.round(parsed.cooldownSeconds))
+              : 30,
+          perAiLastCaptureAt:
+            parsed.perAiLastCaptureAt && typeof parsed.perAiLastCaptureAt === 'object'
+              ? parsed.perAiLastCaptureAt
+              : {},
+        };
+      }
+
+      // 7. ScreenViewAccessLogs (metadata only, zero Base64)
+      const rawScreenLogs = localStorage.getItem(STORAGE_KEYS.SCREEN_VIEW_LOGS);
+      if (rawScreenLogs) {
+        const parsed = JSON.parse(rawScreenLogs);
+        if (Array.isArray(parsed)) {
+          this.screenViewLogs = parsed.filter((x) => x && typeof x === 'object' && x.id).slice(0, 120);
+        }
+      }
     } catch (e) {
       console.warn('Failed to load PermissionManager storage:', e);
     }
@@ -422,6 +498,8 @@ class PermissionManager {
         STORAGE_KEYS.DND_TODAY,
         JSON.stringify({ enabled: this.doNotDisturbToday, date: this.dndDate })
       );
+      localStorage.setItem(STORAGE_KEYS.SCREEN_VIEW_POLICY, JSON.stringify(this.screenViewPolicy));
+      localStorage.setItem(STORAGE_KEYS.SCREEN_VIEW_LOGS, JSON.stringify(this.screenViewLogs.slice(0, 120)));
     } catch (e) {
       console.warn('Failed to persist PermissionManager:', e);
     }
@@ -582,6 +660,9 @@ class PermissionManager {
 
     this.persist();
     this.notify();
+    if (permissionId === 'screen_view') {
+      void this.syncScreenViewStateToNative();
+    }
   }
 
   /**
@@ -794,6 +875,169 @@ class PermissionManager {
       executionResult: 'SUCCESS',
       metadata: { enabled, date: todayStr },
     });
+  }
+
+  // ==========================================
+  // Screen View Autonomous Policy, Cooldown & Logs
+  // ==========================================
+
+  public getScreenViewPolicy(): ScreenViewPolicy {
+    return {
+      globalAutonomousEnabled: this.screenViewPolicy.globalAutonomousEnabled,
+      cooldownSeconds: this.screenViewPolicy.cooldownSeconds,
+      perAiLastCaptureAt: { ...this.screenViewPolicy.perAiLastCaptureAt },
+    };
+  }
+
+  public updateScreenViewPolicy(updates: {
+    globalAutonomousEnabled?: boolean;
+    cooldownSeconds?: number;
+  }): void {
+    if (typeof updates.globalAutonomousEnabled === 'boolean') {
+      this.screenViewPolicy.globalAutonomousEnabled = updates.globalAutonomousEnabled;
+    }
+    if (typeof updates.cooldownSeconds === 'number' && !Number.isNaN(updates.cooldownSeconds)) {
+      this.screenViewPolicy.cooldownSeconds = Math.max(5, Math.min(600, Math.round(updates.cooldownSeconds)));
+    }
+    this.persist();
+    this.notify();
+    void this.syncScreenViewStateToNative();
+  }
+
+  public getScreenViewCooldownRemainingSeconds(aiId: string): number {
+    if (!aiId) return 0;
+    const lastAt = this.screenViewPolicy.perAiLastCaptureAt?.[aiId] || 0;
+    if (!lastAt) return 0;
+    const cooldownMs = Math.max(5, this.screenViewPolicy.cooldownSeconds || 30) * 1000;
+    const remainingMs = lastAt + cooldownMs - Date.now();
+    return remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0;
+  }
+
+  public recordScreenViewCaptureTimestamp(aiId: string, timestamp = Date.now()): void {
+    if (!aiId) return;
+    this.screenViewPolicy.perAiLastCaptureAt = {
+      ...(this.screenViewPolicy.perAiLastCaptureAt || {}),
+      [aiId]: timestamp,
+    };
+    this.persist();
+    this.notify();
+  }
+
+  public getScreenViewAccessLogs(): ScreenViewAccessLog[] {
+    return [...this.screenViewLogs];
+  }
+
+  public addScreenViewAccessLog(
+    entry: Omit<ScreenViewAccessLog, 'id' | 'timestamp' | 'tempDataReleased'> & {
+      id?: string;
+      timestamp?: number;
+    }
+  ): ScreenViewAccessLog {
+    const ts = entry.timestamp || Date.now();
+    const cleanError = entry.errorMessage ? String(entry.errorMessage).slice(0, 200) : undefined;
+    const record: ScreenViewAccessLog = {
+      id: entry.id || `svlog_${ts}_${Math.random().toString(36).slice(2, 6)}`,
+      aiId: entry.aiId,
+      aiName: entry.aiName,
+      timestamp: ts,
+      reason: String(entry.reason || '').slice(0, 120),
+      intent: entry.intent ? String(entry.intent).slice(0, 80) : undefined,
+      permission: entry.permission,
+      noticeShown: Boolean(entry.noticeShown),
+      noticeChannel: entry.noticeChannel,
+      captureMethod: entry.captureMethod,
+      success: Boolean(entry.success),
+      errorCode: entry.errorCode,
+      errorMessage: cleanError,
+      latencyMs: entry.latencyMs,
+      tempDataReleased: true,
+      source: entry.source,
+    };
+    if (this.screenViewLogs.some((l) => l.id === record.id)) {
+      return record;
+    }
+    this.screenViewLogs = [record, ...this.screenViewLogs].slice(0, 120);
+    this.persist();
+    this.notify();
+    return record;
+  }
+
+  public importNativeScreenViewLogs(nativeLogs: NativeScreenViewLogEntry[]): number {
+    if (!Array.isArray(nativeLogs) || nativeLogs.length === 0) return 0;
+    let added = 0;
+    for (const raw of nativeLogs) {
+      if (!raw || !raw.id || !raw.aiId) continue;
+      if (this.screenViewLogs.some((l) => l.id === raw.id)) continue;
+      this.addScreenViewAccessLog({
+        id: String(raw.id),
+        aiId: String(raw.aiId),
+        aiName: String(raw.aiName || raw.aiId),
+        timestamp: Number(raw.timestamp || Date.now()),
+        reason: String(raw.reason || '后台主动查看屏幕'),
+        intent: raw.intent ? String(raw.intent) : undefined,
+        permission: String(raw.permission || 'ALLOW'),
+        noticeShown: Boolean(raw.noticeShown),
+        noticeChannel: raw.noticeChannel,
+        captureMethod: raw.captureMethod,
+        success: Boolean(raw.success),
+        errorCode: raw.errorCode,
+        errorMessage: raw.errorMessage,
+        latencyMs: typeof raw.latencyMs === 'number' ? raw.latencyMs : undefined,
+        source: raw.source || 'native_background',
+      });
+      if (raw.success && raw.timestamp) {
+        const existingLast = this.screenViewPolicy.perAiLastCaptureAt[raw.aiId] || 0;
+        if (raw.timestamp > existingLast) {
+          this.screenViewPolicy.perAiLastCaptureAt[raw.aiId] = raw.timestamp;
+        }
+      }
+      added++;
+    }
+    if (added > 0) {
+      this.persist();
+      this.notify();
+    }
+    return added;
+  }
+
+  public clearScreenViewAccessLogsByUser(): void {
+    this.screenViewLogs = [];
+    this.persist();
+    this.notify();
+  }
+
+  public async syncScreenViewStateToNative(): Promise<void> {
+    try {
+      this.syncWithExistingCharacters();
+      const aiPermissions: Record<string, string> = {};
+      Object.values(this.aiConfigs).forEach((cfg) => {
+        if (cfg?.aiId) {
+          aiPermissions[cfg.aiId] = cfg.permissions?.screen_view || 'DENY';
+        }
+      });
+
+      const aiAvatars: Record<string, string> = {};
+      try {
+        const chars = loadCharacters();
+        chars.forEach((c) => {
+          const thumb = c.notificationAvatar || (c.avatar && c.avatar.length < 32000 ? c.avatar : '');
+          if (thumb) {
+            aiAvatars[c.id] = thumb;
+          }
+        });
+      } catch {
+        // ignore avatar read failure
+      }
+
+      await androidPermissionBridgeClient.syncScreenViewState({
+        globalAutonomousEnabled: this.screenViewPolicy.globalAutonomousEnabled,
+        cooldownSeconds: this.screenViewPolicy.cooldownSeconds,
+        aiPermissions,
+        aiAvatars,
+      });
+    } catch {
+      // non-fatal outside Android
+    }
   }
 }
 

@@ -138,6 +138,10 @@
             android:exported="false" />
 
         <receiver
+            android:name=".screen.ScreenViewAskReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".alarm.BootCompletedReceiver"
             android:exported="true">
             <intent-filter>

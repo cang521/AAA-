@@ -33,7 +33,8 @@ export interface ActionRequest {
 
 export interface ActionResult {
   success: boolean;
-  blockedByTier?: 'DND_TODAY' | 'SYSTEM_CAPABILITY' | 'AI_PERMISSION' | 'SCENE_RULE';
+  blockedByTier?: 'DND_TODAY' | 'SYSTEM_CAPABILITY' | 'AI_PERMISSION' | 'SCENE_RULE' | 'COOLDOWN' | 'POLICY';
+  errorCode?: string;
   message: string;
 }
 
@@ -163,6 +164,20 @@ class ActionExecutor {
       };
     }
 
+    if (actionId === 'screen_view') {
+      const svCheck = screenViewPipeline.getPermissionStatusForAi(aiId, {
+        isAutonomous: payload?.isAutonomous !== false,
+      });
+      if (!svCheck.allowed) {
+        return {
+          success: false,
+          blockedByTier: svCheck.blockedByTier,
+          errorCode: svCheck.errorCode,
+          message: svCheck.blockedReason || '当前不可查看屏幕。',
+        };
+      }
+    }
+
     // 4. If action requires user confirmation (ASK), open interactive confirmation dialog
     if (permLevel === 'ASK') {
       const decision = await askPromptBridge.requestUserConfirmation({
@@ -253,12 +268,21 @@ class ActionExecutor {
           aiId,
           aiName,
           trigger,
+          reason: payload?.reason || trigger,
+          intent: payload?.intent,
+          reactionStyle: payload?.reactionStyle,
           customPrompt: payload?.prompt,
           source: payload?.source || 'AI动作调度-屏幕查看',
+          isAutonomous: payload?.isAutonomous !== false,
           skipPermissionCheck: true,
         });
         if (!result.success) {
-          throw new Error(result.error || '单次屏幕查看与识别失败');
+          return {
+            success: false,
+            blockedByTier: result.blockedByTier,
+            errorCode: result.errorCode,
+            message: result.error || '单次屏幕查看与识别失败',
+          };
         }
         executionMessage = `已完成单次屏幕查看：${(result.description || '').slice(0, 60)}`;
       } else if (actionId === 'app_time_limit') {

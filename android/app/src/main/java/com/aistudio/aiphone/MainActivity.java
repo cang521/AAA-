@@ -35,6 +35,8 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(NativeChatSafetyPlugin.class);
         super.onCreate(savedInstanceState);
 
+        com.aistudio.aiphone.services.AiAccessibilityService.cleanupEphemeralScreenCache(this);
+
         if (LauncherAppearanceManager.reconcileOnLaunch(this, getIntent())) {
             finish();
             return;

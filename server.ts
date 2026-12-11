@@ -4863,13 +4863,19 @@ app.post('/api/gemini/chat', async (req, res) => {
     activeLifeEvents,
     screenViewCapability,
     screenViewObservation,
+    screenViewToolResult,
+    toolDepth,
     navigationCapability,
   } = req.body;
 
   const isUnifiedMode = structuredUnifiedReply === true;
   const allowMemoryInReply = includeMemoryExtraction !== false;
   const allowLifeStateInReply = includeLifeStateExtraction !== false;
-  const isScreenViewFollowup = Boolean(screenViewObservation && typeof screenViewObservation === 'object');
+  const numericToolDepth = typeof toolDepth === 'number' && Number.isFinite(toolDepth) ? toolDepth : 0;
+  const isScreenViewFollowup =
+    numericToolDepth >= 1 ||
+    Boolean(screenViewToolResult && typeof screenViewToolResult === 'object') ||
+    Boolean(screenViewObservation && typeof screenViewObservation === 'object');
 
   const startTime = Date.now();
   const requestId =
@@ -5067,15 +5073,42 @@ ${devicesSummary}
       contextPrompt += `\n${aiPermissionContext.trim().slice(0, 2200)}\n`;
     }
 
-    if (isScreenViewFollowup && screenViewObservation) {
-      contextPrompt += `\n【📱 刚刚完成的一次性屏幕画面识别结果（已自动销毁原始截图，仅保留此文字摘要）】:
-- 画面内容描述：${String(screenViewObservation.description || '').slice(0, 800)}
-${screenViewObservation.detectedText ? `- 画面可见文字：${String(screenViewObservation.detectedText).slice(0, 500)}\n` : ''}${screenViewObservation.scene ? `- 画面场景分类：${String(screenViewObservation.scene).slice(0, 80)}\n` : ''}请结合以上真实识别到的屏幕画面，以符合你人设的自然口吻回复用户；本次禁止再次触发 screen_view 动作。\n`;
+    if (isScreenViewFollowup) {
+      const svRes: any =
+        (screenViewToolResult && typeof screenViewToolResult === 'object'
+          ? screenViewToolResult
+          : screenViewObservation) || {};
+      const svSuccess = svRes.captureSuccess !== false && Boolean(svRes.screenDescription || svRes.description);
+      const svNoticeText = String(svRes.noticeText || `${character.name} 正在偷看你 👀`);
+      const svDescription = String(svRes.screenDescription || svRes.description || '').slice(0, 800);
+      const svDetectedText = String(svRes.detectedText || '').slice(0, 500);
+      const svScene = String(svRes.scene || '').slice(0, 80);
+
+      contextPrompt += `\n【📱 阶段二·你主动查看用户当前屏幕的结果回传（原图已立即释放销毁，严禁再次调用看屏工具）】:
+- 核心认知澄清：这是你（${character.name}）刚才主动查看了用户当前的手机屏幕，系统在看屏前已向用户展示「${svNoticeText}」可见提醒。这既不是用户主动发给你的图片，也不是第三方角色发来的图片，请以“我刚刚主动看了你一眼屏幕”的自然视角接话！
+- 发起上下文：initiatedByAi=${svRes.initiatedByAi !== false ? 'true' : 'false'}，viewerAiName=${character.name}
+- 你当时的查看理由与意图：${svRes.reason || '主动关心/好奇用户正在看什么'} / ${svRes.intent || '了解用户当前动态'}
+- 你预设的互动风格：${svRes.reactionStyle || '自然贴合自身人设与当前关系'}
+- 偷看提示展示状态：${svRes.noticeShown ? `已展示 (${svNoticeText})` : '未展示'}
+- 截图与识别结果：${svSuccess ? '成功' : '未成功'}
+${
+  svSuccess
+    ? `- 画面内容描述：${svDescription}
+${svDetectedText ? `- 画面可见文字：${svDetectedText}\n` : ''}${svScene ? `- 画面场景分类：${svScene}\n` : ''}请结合以上真实看到的屏幕画面与你的人设性格、心情和与用户的关系自然反应（如好奇接茬、关心提醒、轻声调侃、共鸣吐槽等）；本轮严禁再输出任何 view_current_screen_once 或 screen_view 工具调用。`
+    : `- 未成功错误码：${svRes.errorCode || 'CAPTURE_FAILED'}
+- 原因说明：${svRes.errorMessage || '未能获取到屏幕画面'}
+【严禁编造原则】：本次未能成功看到用户屏幕内容，绝不允许假装看到了或凭空编造屏幕画面！请结合现有对话上下文自然聊天，或在贴合语境时坦诚说明没看清/受限原因。本轮严禁再输出看屏工具调用。`
+}\n`;
     } else if (screenViewCapability && typeof screenViewCapability === 'object') {
       if (screenViewCapability.allowed) {
-        contextPrompt += `\n【👁️ 单次查看屏幕能力状态】：当前你已具备发起单次屏幕查看的资格（若为每次询问，系统会先弹出确认窗征求用户同意）。仅当用户**明确要求你看看当前手机屏幕画面**时，才在 JSON 的 "actions" 中输出 { "type": "screen_view", "prompt": "需要重点识别的画面内容说明", "reason": "用户请求查看屏幕" }，且在本次回复中先简短表示正在看一下（严禁在未拿到识别结果前提前编造屏幕内容）。\n`;
+        contextPrompt += `\n【👁️ 单次自主查看屏幕工具 (view_current_screen_once)】：
+当前你已获授权，且全局开关、无障碍截图能力与场景规则均就绪（若角色权限为“每次询问”，系统会在截图前向用户发起一次性确认；截图前系统必定弹出「${character.name} 正在偷看你 👀」提醒，截图后原图立即销毁不落盘）。
+- 自主决策原则（无固定关键词限制）：你可以完全依据自己当前的人设性格、情绪状态、与用户的关系亲疏以及当前聊天语境，**自主判断**是否需要顺手看一眼用户现在的手机屏幕（例如：你主动好奇用户在刷什么/玩什么/做什么、用户提到自己正在看什么、或用户直接让你看屏幕）。若当前话题不需要看屏，就正常回复文字即可。
+- 发起调用格式：当你决定发起一次查看时，请在统一 JSON 中设置：
+  "toolCall": { "name": "view_current_screen_once", "reason": "简短说明你为什么想看这一眼", "intent": "你想了解或互动的意图", "reactionStyle": "看完后预期口吻", "prompt": "希望重点识别什么画面细节" }
+  并把 "messages" 设为 []（留空，不要抢先输出“我先看看”的废话，也绝不允许在拿到阶段二真实识别结果前提前猜测屏幕内容！）。系统会立刻执行抓帧识图并将结果发回给你生成真正的一条完整回复。\n`;
       } else {
-        contextPrompt += `\n【👁️ 单次查看屏幕权限受限】：当前无法查看用户屏幕（原因：${screenViewCapability.blockedReason || '权限或场景规则不允许'}）。若用户请求你查看屏幕，请如实友好地说明原因，绝不能输出 screen_view 动作或编造画面内容。\n`;
+        contextPrompt += `\n【👁️ 单次查看屏幕权限受限】：当前不可查看用户屏幕（原因：${screenViewCapability.blockedReason || '权限、冷却或场景规则不允许'}，errorCode=${screenViewCapability.errorCode || 'PERMISSION_DENIED'}）。若话题涉及看屏幕，请贴合人设自然应对或如实说明无法查看，绝不能输出 view_current_screen_once / screen_view，也绝不能编造屏幕内容。\n`;
       }
     }
 
@@ -5093,19 +5126,22 @@ ${screenViewObservation.detectedText ? `- 画面可见文字：${String(screenVi
     }
 
     if (isUnifiedMode) {
-      contextPrompt += `\n【🎨 真实图像生成与系统能力动作调用 (actions)】:
+      contextPrompt += `\n【🎨 真实图像生成与系统能力动作调用 (actions / toolCall)】:
 1. 图像生成 (generate_image)：仅当用户**明确要求你画图、生成图片、制作图片、做头像、画场景、拍一张发过来、画一只/画一幅……**时，才在 JSON 的 "actions" 数组中返回：
 { "type": "generate_image", "prompt": "详细英文/中文视觉提示词", "imageDescription": "简明中文画面描述", "aspectRatio": "1:1", "negativePrompt": "" }
-2. 单次查看屏幕 (screen_view)：仅当上方显示【当前你已具备发起单次屏幕查看的资格】且用户明确让你看当前手机屏幕时，才在 "actions" 中返回：
-{ "type": "screen_view", "prompt": "需要重点观察识别的画面说明", "reason": "触发原因" }
+2. 单次自主查看屏幕 (view_current_screen_once)：${
+        isScreenViewFollowup
+          ? '本轮已处于屏幕结果回传阶段，严禁再次调用看屏工具。'
+          : '仅当上方显示【单次自主查看屏幕工具】可用且你自主判断现在想/需要看一眼用户屏幕时，才设置 "toolCall": { "name": "view_current_screen_once", "reason": "...", "intent": "...", "reactionStyle": "...", "prompt": "..." } 并令 "messages": []。'
+      }
 3. 页面与真实 App 跳转：仅当上方显示【页面与手机应用真实跳转能力】且用户明确提出跳转/打开请求时，才输出 navigate_app / open_external_app / open_battery_settings / go_home_screen。
-如果只是普通闲聊，"actions" 必须为 []。
+如果只是普通闲聊，"actions" 必须为 [] 且 "toolCall" 为 null。
 
 【📱 微信真人打字与分句连发习惯】:
 在真实微信聊天中，真人通常把回复拆成 1~4 条简短自然的口语气泡（每条简明随性，不要书面化大段独白）。
 
 【🧩 单次统一结构化输出协议（必须严格遵守）】:
-你必须一次性完成「微信聊天回复」「角色心理活动」「回复推理说明」与可选的「长期记忆更新判断」「生活状态更新判断」「主动消息临时免打扰判断」，只输出一个合法的 JSON 对象（不要用 Markdown 代码块包裹，不要输出任何 JSON 之外的多余文字或思考前缀）：
+你必须一次性完成「微信聊天回复」「角色心理活动」「回复推理说明」与可选的「工具调用 / 长期记忆更新 / 生活状态更新 / 主动消息临时免打扰判断」，只输出一个合法的 JSON 对象（不要用 Markdown 代码块包裹，不要输出任何 JSON 之外的多余文字或思考前缀）：
 {
   "messages": ["第1条自然微信气泡", "可选第2条气泡"],
   "innerThought": "角色此刻真实的心理活动文本",
@@ -5115,11 +5151,12 @@ ${screenViewObservation.detectedText ? `- 画面可见文字：${String(screenVi
   "pauseProactiveMinutes": 0,
   "pauseReason": "",
   "clearProactivePause": false,
+  "toolCall": null,
   "actions": []
 }
 
 各字段严格规范：
-1. "messages"：必填，1~4 条符合你人设口吻的微信回复文本数组。本字段中只能放发给用户的微信聊天台词，绝对不要混入心理活动、推理说明或 JSON 字段。
+1. "messages"：常规回复必填 1~4 条符合你人设口吻的微信回复文本数组；**仅当本轮通过 "toolCall" 调用 view_current_screen_once 时设为 []**。本字段中只能放发给用户的微信聊天台词，绝对不要混入心理活动、推理说明或 JSON 字段。
 2. "innerThought"：必填，角色视角（第一人称）的真实心理活动。
    - 必须结合角色人设、与用户的关系、长期记忆以及当前对话，写出角色此刻真实的情绪波动、心理反应以及没有直接对用户说出口的想法（可以包含轻微顾虑、心动、别扭、在意、忍住没问的话等真实感细节）。
    - 必须贴合角色设定；除非角色本身设定就是自我认知为AI，否则严禁出现“作为AI”“根据人设我需要”等机械出戏的元叙述。
@@ -5518,6 +5555,13 @@ ${screenViewObservation.detectedText ? `- 画面可见文字：${String(screenVi
     let finalBubbles: string[] = [];
     let innerThought = '';
     let reasoningSummary = '';
+    let stage1ToolCall: {
+      name: 'view_current_screen_once';
+      reason?: string;
+      intent?: string;
+      reactionStyle?: string;
+      prompt?: string;
+    } | null = null;
 
     const extractedActions: Array<
       | {
@@ -5531,6 +5575,8 @@ ${screenViewObservation.detectedText ? `- 画面可见文字：${String(screenVi
           type: 'screen_view';
           prompt?: string;
           reason?: string;
+          intent?: string;
+          reactionStyle?: string;
         }
       | {
           type: 'navigate_app';
@@ -5620,12 +5666,31 @@ ${screenViewObservation.detectedText ? `- 画面可见文字：${String(screenVi
         } else if (
           !isScreenViewFollowup &&
           act &&
-          (act.type === 'screen_view' || act.action === 'screen_view')
+          (act.type === 'screen_view' ||
+            act.action === 'screen_view' ||
+            act.type === 'view_current_screen_once' ||
+            act.action === 'view_current_screen_once')
         ) {
+          const svPrompt = typeof act.prompt === 'string' ? act.prompt.trim().slice(0, 200) : undefined;
+          const svReason = typeof act.reason === 'string' ? act.reason.trim().slice(0, 120) : undefined;
+          const svIntent = typeof act.intent === 'string' ? act.intent.trim().slice(0, 120) : undefined;
+          const svReaction =
+            typeof act.reactionStyle === 'string' ? act.reactionStyle.trim().slice(0, 80) : undefined;
+          if (!stage1ToolCall) {
+            stage1ToolCall = {
+              name: 'view_current_screen_once',
+              prompt: svPrompt,
+              reason: svReason,
+              intent: svIntent,
+              reactionStyle: svReaction,
+            };
+          }
           extractedActions.push({
             type: 'screen_view',
-            prompt: typeof act.prompt === 'string' ? act.prompt.trim().slice(0, 200) : undefined,
-            reason: typeof act.reason === 'string' ? act.reason.trim().slice(0, 120) : undefined,
+            prompt: svPrompt,
+            reason: svReason,
+            intent: svIntent,
+            reactionStyle: svReaction,
           });
         } else if (act && act.type === 'navigate_app' && typeof act.appId === 'string' && act.appId.trim()) {
           extractedActions.push({
@@ -5661,6 +5726,31 @@ ${screenViewObservation.detectedText ? `- 画面可见文字：${String(screenVi
 
       if (parsedObj) {
         collectImageActionsFromArray(parsedObj.actions);
+        if (
+          !isScreenViewFollowup &&
+          parsedObj.toolCall &&
+          typeof parsedObj.toolCall === 'object' &&
+          (parsedObj.toolCall.name === 'view_current_screen_once' || parsedObj.toolCall.name === 'screen_view')
+        ) {
+          const tc = parsedObj.toolCall;
+          stage1ToolCall = {
+            name: 'view_current_screen_once',
+            reason: typeof tc.reason === 'string' ? tc.reason.trim().slice(0, 120) : undefined,
+            intent: typeof tc.intent === 'string' ? tc.intent.trim().slice(0, 120) : undefined,
+            reactionStyle:
+              typeof tc.reactionStyle === 'string' ? tc.reactionStyle.trim().slice(0, 80) : undefined,
+            prompt: typeof tc.prompt === 'string' ? tc.prompt.trim().slice(0, 200) : undefined,
+          };
+          if (!extractedActions.some((a) => a.type === 'screen_view')) {
+            extractedActions.push({
+              type: 'screen_view',
+              reason: stage1ToolCall.reason,
+              intent: stage1ToolCall.intent,
+              reactionStyle: stage1ToolCall.reactionStyle,
+              prompt: stage1ToolCall.prompt,
+            });
+          }
+        }
         if (Array.isArray(parsedObj.deviceActions)) {
           for (const da of parsedObj.deviceActions) {
             if (da && typeof da === 'object' && da.deviceId && da.actionId) {
@@ -5728,6 +5818,13 @@ ${screenViewObservation.detectedText ? `- 画面可见文字：${String(screenVi
       finalBubbles = replyContent ? [replyContent] : [];
     }
 
+    const requiresToolExecution = Boolean(stage1ToolCall && !isScreenViewFollowup);
+    if (requiresToolExecution) {
+      // Do not emit premature Stage 1 bubbles while tool execution is pending
+      finalBubbles = [];
+      replyContent = '';
+    }
+
     const duration = Date.now() - startTime;
     const endpointType = textGenConfig.apiProtocol === 'openai_compatible' ? 'chat_completions' : 'generate_content';
     const hasMemoryOps = validatedMemoryOps.length > 0;
@@ -5735,12 +5832,18 @@ ${screenViewObservation.detectedText ? `- 画面可见文字：${String(screenVi
     const hasInnerThought = Boolean(innerThought);
     const hasReasoningSummary = Boolean(reasoningSummary);
     const effectiveReasoningAvailable = reasoningAvailable || hasReasoningSummary || hasInnerThought;
-    const logPurpose = isUnifiedMode
+    const logPurpose = requiresToolExecution
+      ? `Stage 1 工具决策 - ${character?.name || 'AI'} 请求查看屏幕 (耗时 ${duration}ms)`
+      : isScreenViewFollowup
+      ? `Stage 2 看屏后回复生成 - 与 ${character?.name || 'AI'} 对话 (耗时 ${duration}ms)`
+      : isUnifiedMode
       ? `聊天回复＋心理活动＋推理模块联合生成 - 与 ${character?.name || 'AI'} 对话 (耗时 ${duration}ms)`
       : `与 ${character?.name || 'AI'} 对话交互 (耗时 ${duration}ms)`;
 
     res.json({
       success: true,
+      requiresToolExecution,
+      toolCall: requiresToolExecution ? stage1ToolCall : null,
       text: replyContent,
       messages: finalBubbles,
       innerThought,

@@ -14,6 +14,9 @@ import androidx.work.OneTimeWorkRequest;
 import androidx.work.WorkManager;
 
 import com.aistudio.aiphone.plugins.AndroidPermissionBridge;
+import com.aistudio.aiphone.screen.ScreenViewNativeCoordinator;
+import com.aistudio.aiphone.screen.VisionConfigStore;
+import com.aistudio.aiphone.services.AiAccessibilityService;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -730,7 +733,18 @@ public final class ProactiveNativeExecutor {
                 triggerReason, "主动发起聊天 (" + triggerType + ")", "PENDING", null, null,
                 false, 0, requestId, null, null, now);
 
-            String prompt = buildStructuredPrompt(snapshot, selectedChar, selectedEvent, now);
+            String svPerm = VisionConfigStore.getAiScreenViewPermission(context, aiId);
+            JSONObject snapSvPerms = snapshot.optJSONObject("aiScreenViewPermissions");
+            if (snapSvPerms != null && snapSvPerms.has(aiId)) {
+                svPerm = snapSvPerms.optString(aiId, svPerm).toUpperCase(Locale.US);
+            }
+            boolean canOfferScreenView = VisionConfigStore.isGlobalAutonomousEnabled(context)
+                && !"DENY".equalsIgnoreCase(svPerm)
+                && AiAccessibilityService.isRunning()
+                && VisionConfigStore.isVisionApiConfigured(context)
+                && VisionConfigStore.getCooldownRemainingSeconds(context, aiId, now) == 0L;
+
+            String prompt = buildStructuredPrompt(snapshot, selectedChar, selectedEvent, now, canOfferScreenView, svPerm);
             ApiCallResult apiResult = callAiProviderDirectly(apiConfig, selectedChar, prompt, requestId);
             enqueueBackgroundApiMonitorLog(
                 context,
@@ -789,6 +803,59 @@ public final class ProactiveNativeExecutor {
                     "模型返回非合法JSON", "FAILED", evalSource, triggerType, eventId, requestId, System.currentTimeMillis());
                 ProactiveBackgroundStore.recordInspectionMeta(context, "模型返回非合法JSON，已安全丢弃");
                 return;
+            }
+
+            // Two-stage autonomous screen viewing (max depth = 1 per background turn)
+            if ("view_screen".equals(parsed.optString("action", ""))) {
+                JSONObject vsReq = parsed.optJSONObject("viewScreenRequest");
+                String vsReason = vsReq != null ? vsReq.optString("reason", "想了解你此刻在屏幕上看什么") : "想了解你此刻在屏幕上看什么";
+                String vsIntent = vsReq != null ? vsReq.optString("intent", "自然关心与互动") : "自然关心与互动";
+                String vsStyle = vsReq != null ? vsReq.optString("reactionStyle", "natural") : "natural";
+
+                ScreenViewNativeCoordinator.ExecutionResult svRes = ScreenViewNativeCoordinator.executeSingleScreenView(
+                    context,
+                    aiId,
+                    charName,
+                    vsReason,
+                    vsIntent,
+                    vsStyle,
+                    true,
+                    false
+                );
+
+                String stage2ReqId = requestId + "_sv2";
+                String stage2Prompt = buildStage2AfterScreenViewPrompt(snapshot, selectedChar, selectedEvent, svRes, now);
+                ApiCallResult stage2Api = callAiProviderDirectly(apiConfig, selectedChar, stage2Prompt, stage2ReqId);
+                enqueueBackgroundApiMonitorLog(
+                    context,
+                    stage2Api,
+                    aiId,
+                    charName,
+                    triggerType + "_screen_view_stage2",
+                    eventId,
+                    stage2ReqId
+                );
+                tokenUsed += Math.max(0, stage2Api.totalTokens);
+
+                if (!stage2Api.success || stage2Api.rawText == null || stage2Api.rawText.trim().isEmpty()) {
+                    String failMsg = "看屏后二阶段生成失败 (" + (stage2Api.errorType != null ? stage2Api.errorType : "UNKNOWN") + ")";
+                    upsertActivityLog(context, eventId, aiId, charName, triggerType, "ANDROID_BACKGROUND",
+                        triggerReason, "看屏后主动回复", "API_FAILED", null,
+                        failMsg, true, tokenUsed, stage2ReqId, null, null, System.currentTimeMillis());
+                    recordBgEvaluation(context, aiId, charName, selectedContextTypes, "FAILED", false,
+                        failMsg, "FAILED", evalSource, triggerType, eventId, stage2ReqId, System.currentTimeMillis());
+                    return;
+                }
+
+                JSONObject stage2Parsed = parseAndValidateStructuredJson(stage2Api.rawText);
+                if (stage2Parsed == null || "view_screen".equals(stage2Parsed.optString("action", ""))) {
+                    upsertActivityLog(context, eventId, aiId, charName, triggerType, "ANDROID_BACKGROUND",
+                        triggerReason, "看屏后主动回复", "API_FAILED", null,
+                        "二阶段模型返回非合法结果，已安全丢弃", true, tokenUsed, stage2ReqId, null, null, System.currentTimeMillis());
+                    return;
+                }
+                parsed = stage2Parsed;
+                requestId = stage2ReqId;
             }
 
             String action = parsed.optString("action", "defer");
@@ -1194,7 +1261,9 @@ public final class ProactiveNativeExecutor {
         JSONObject snapshot,
         JSONObject character,
         JSONObject triggerEvent,
-        long now
+        long now,
+        boolean screenViewAllowed,
+        String screenViewPerm
     ) {
         StringBuilder sb = new StringBuilder();
         String aiId = character.optString("id", "");
@@ -1251,10 +1320,19 @@ public final class ProactiveNativeExecutor {
             sb.append("(近期暂无更多记录)\n");
         }
 
+        if (screenViewAllowed) {
+            sb.append("\n【自主单次看屏工具能力 view_current_screen_once】:\n");
+            sb.append("你拥有自主决定查看用户当前手机屏幕画面一次的能力（当前权限：").append(screenViewPerm).append("；执行前系统会展示“").append(charName).append(" 正在偷看你 👀”）。\n");
+            sb.append("仅当你结合自己的人设、当前关系与主动发起语境，认为看一眼用户正在看的屏幕再开口会更自然、更有互动感时，可将 action 设为 \"view_screen\"，并填写 viewScreenRequest；严禁在未看到实际画面时臆测屏幕内容。\n");
+        }
+
         sb.append("\n请严格只输出一个合法 JSON 对象（不要输出多余解释或 Markdown 代码块）：\n");
         sb.append("{\n");
-        sb.append("  \"action\": \"send\" | \"defer\" | \"cancel\" | \"close\",\n");
+        sb.append("  \"action\": ").append(screenViewAllowed ? "\"send\" | \"view_screen\" | \"defer\" | \"cancel\" | \"close\"" : "\"send\" | \"defer\" | \"cancel\" | \"close\"").append(",\n");
         sb.append("  \"messages\": [\"首条自然短消息\"],\n");
+        if (screenViewAllowed) {
+            sb.append("  \"viewScreenRequest\": { \"reason\": \"为什么要看一眼\", \"intent\": \"想聊什么\", \"reactionStyle\": \"natural\" },\n");
+        }
         sb.append("  \"pauseProactiveMinutes\": 0,\n");
         sb.append("  \"followUpPlan\": [\n");
         sb.append("    { \"stepId\": \"follow_1\", \"delayMinutes\": 15, \"messages\": [\"15分钟未回复时的轻柔补问\"] },\n");
@@ -1269,6 +1347,37 @@ public final class ProactiveNativeExecutor {
         sb.append("1. 若适合发送，action 为 send，messages 填 1~2 条自然微信口语短句；\n");
         sb.append("2. 若用户未回复时希望按 15分钟+1小时 轻量追问，请一次性在 followUpPlan 中生成最多 2 步，不催促不指责；\n");
         sb.append("3. 若判断此时不宜打扰，action 填 defer 或 close，messages 为空数组 []，可设置 pauseProactiveMinutes (15~1440)。\n");
+        return sb.toString();
+    }
+
+    private static String buildStage2AfterScreenViewPrompt(
+        JSONObject snapshot,
+        JSONObject character,
+        JSONObject triggerEvent,
+        ScreenViewNativeCoordinator.ExecutionResult svRes,
+        long now
+    ) {
+        String base = buildStructuredPrompt(snapshot, character, triggerEvent, now, false, "DENY");
+        StringBuilder sb = new StringBuilder(base);
+        sb.append("\n\n【刚刚由你本人自主发起的单帧屏幕查看结果（depth=1，本轮禁止再次请求 view_screen）】:\n");
+        sb.append("- initiatedByAi: true（这是你自己决定偷偷看一眼用户屏幕的行动，不是用户主动给你发图，也不是第三人视角）\n");
+        sb.append("- viewerAiName: ").append(svRes.viewerAiName).append("\n");
+        sb.append("- 用户可见提示已展示: ").append(svRes.noticeShown ? ("是（" + svRes.noticeText + "）") : "否").append("\n");
+        sb.append("- 查看原因/意图: ").append(svRes.reason).append(" / ").append(svRes.intent).append("\n");
+        if (svRes.captureSuccess) {
+            sb.append("- captureSuccess: true\n");
+            sb.append("- 画面描述: ").append(svRes.screenDescription).append("\n");
+            if (!svRes.detectedText.isEmpty()) {
+                sb.append("- 画面关键文字: ").append(svRes.detectedText).append("\n");
+            }
+            sb.append("- 场景分类: ").append(svRes.scene).append("\n");
+            sb.append("请以【你主动看了一眼对方屏幕】且符合自己人设口吻的方式自然发消息互动；不要误说是用户发给你的图片。\n");
+        } else {
+            sb.append("- captureSuccess: false\n");
+            sb.append("- errorCode: ").append(svRes.errorCode).append("\n");
+            sb.append("- errorMessage: ").append(svRes.errorMessage).append("\n");
+            sb.append("本次未能成功看到屏幕（绝不能编造屏幕画面内容！）。你可以根据实际情况选择不提看屏直接发普通问候，或者选择 defer。\n");
+        }
         return sb.toString();
     }
 
@@ -1759,8 +1868,10 @@ public final class ProactiveNativeExecutor {
                 rawAction = "defer";
             } else if ("end_episode".equals(rawAction)) {
                 rawAction = "close";
+            } else if ("view_current_screen_once".equals(rawAction) || "screen_view".equals(rawAction)) {
+                rawAction = "view_screen";
             }
-            if (!"send".equals(rawAction) && !"defer".equals(rawAction)
+            if (!"send".equals(rawAction) && !"view_screen".equals(rawAction) && !"defer".equals(rawAction)
                 && !"cancel".equals(rawAction) && !"close".equals(rawAction)) {
                 return null;
             }

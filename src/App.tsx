@@ -86,7 +86,7 @@ import { groupReplyTaskManager } from './lib/group/GroupReplyTaskManager';
 import { initCrossChannelRecovery } from './lib/crossChannel/crossChannelExecutor';
 import { setupLocalBackend } from './lib/localBackend';
 import { AgentAskPrompt, InPhoneNotification } from './lib/agent/types';
-import { getApiConfigForEngine } from './lib/apiConfigStore';
+import { getApiConfigForEngine, syncVisionConfigToNative } from './lib/apiConfigStore';
 import { clearAllChatMessages, getAllChatMessages } from './lib/chatDb';
 import { seedSafetyMirror } from './lib/chatSafetyBackup';
 import { autoPaginateLayout } from './lib/layoutPaginator';
@@ -95,6 +95,7 @@ import { loadWeChatTheme, subscribeWeChatTheme } from './components/apps/wechat/
 import { WeChatThemeId } from './components/apps/wechat/theme/types';
 import { applySystemBarAppearance, resolveSystemBarAppearance } from './lib/systemBarAppearance';
 import { persistApiLog } from './lib/apiLogger';
+import { permissionManager } from './lib/agent/PermissionManager';
 
 export type SecurityBootStatus = 'LOADING_SECURITY' | 'LOCKED' | 'UNLOCKED';
 
@@ -271,6 +272,11 @@ export function App() {
   const [activeAskPrompt, setActiveAskPrompt] = useState<AgentAskPrompt | null>(null);
   const [activeNotification, setActiveNotification] = useState<InPhoneNotification | null>(null);
   const [activeAppLockOverlay, setActiveAppLockOverlay] = useState<OverlayViewState | null>(null);
+  const [screenViewBanner, setScreenViewBanner] = useState<{
+    aiName: string;
+    avatarDataUrl?: string;
+    noticeText: string;
+  } | null>(null);
 
   const navigateToWechatChat = useCallback((aiId: string) => {
     const targetId = (aiId || '').trim();
@@ -336,6 +342,12 @@ export function App() {
       CapacitorApp.addListener('appStateChange', (state: { isActive: boolean }) => {
         if (state.isActive) {
           checkPendingNotificationAction();
+          void androidPermissionBridgeClient
+            .consumeNativeScreenViewLogs()
+            .then((logs) => {
+              if (logs.length > 0) permissionManager.importNativeScreenViewLogs(logs);
+            })
+            .catch(() => {});
         }
       })
         .then((handle) => {
@@ -417,6 +429,39 @@ export function App() {
     aiReplyTaskManager.init().catch((err) => console.warn('aiReplyTaskManager init warning:', err));
     groupReplyTaskManager.init();
     initCrossChannelRecovery();
+    void syncVisionConfigToNative();
+    void permissionManager.syncScreenViewStateToNative();
+    void androidPermissionBridgeClient
+      .consumeNativeScreenViewLogs()
+      .then((logs) => {
+        if (logs.length > 0) permissionManager.importNativeScreenViewLogs(logs);
+      })
+      .catch(() => {});
+
+    let bannerTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleWebScreenViewNotice = (e: Event) => {
+      const detail = (e as CustomEvent<{
+        aiName?: string;
+        avatarDataUrl?: string;
+        noticeText?: string;
+        durationMs?: number;
+      }>).detail;
+      if (!detail?.noticeText) return;
+      setScreenViewBanner({
+        aiName: detail.aiName || 'AI好友',
+        avatarDataUrl: detail.avatarDataUrl,
+        noticeText: detail.noticeText,
+      });
+      if (bannerTimer) clearTimeout(bannerTimer);
+      bannerTimer = setTimeout(() => {
+        setScreenViewBanner(null);
+      }, detail.durationMs || 4000);
+    };
+    window.addEventListener('ai_screen_view_notice_banner', handleWebScreenViewNotice);
+    return () => {
+      window.removeEventListener('ai_screen_view_notice_banner', handleWebScreenViewNotice);
+      if (bannerTimer) clearTimeout(bannerTimer);
+    };
   }, []);
 
   // Automatically ensure independent local memory vaults exist for each AI character
@@ -1048,6 +1093,24 @@ export function App() {
         {/* In-Phone Native Style ASK Handshake Dialog */}
         {activeAskPrompt && (
           <InPhoneAskDialog prompt={activeAskPrompt} />
+        )}
+
+        {/* In-Phone Web Preview Screen-View Notice Pill */}
+        {screenViewBanner && (
+          <div className="pointer-events-none absolute top-11 left-1/2 -translate-x-1/2 z-[95] px-3 py-1.5 rounded-full bg-zinc-900/90 text-white shadow-lg border border-white/15 flex items-center gap-2 backdrop-blur-md">
+            {screenViewBanner.avatarDataUrl ? (
+              <img
+                src={screenViewBanner.avatarDataUrl}
+                alt=""
+                className="w-4 h-4 rounded-full object-cover shrink-0"
+              />
+            ) : (
+              <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse shrink-0" />
+            )}
+            <span className="text-[11px] font-medium whitespace-nowrap">
+              {screenViewBanner.noticeText}
+            </span>
+          </div>
         )}
 
         {/* Timed App Lock Overlay Modal (separate from floating_bubble) */}

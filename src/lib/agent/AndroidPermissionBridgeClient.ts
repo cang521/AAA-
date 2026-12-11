@@ -162,6 +162,37 @@ export interface AndroidPermissionBridgePlugin {
   setSystemBarAppearance(options: SystemBarAppearanceOptions): Promise<{ success: boolean }>;
   takeGroupPhotoWithCamera(): Promise<GroupPhotoPickResult>;
   pickGroupPhotoFromGallery(): Promise<GroupPhotoPickResult>;
+  captureScreenWithAccessibility(): Promise<AccessibilityCaptureResult>;
+  showScreenViewNotice(options: {
+    aiId: string;
+    aiName: string;
+    avatarDataUrl?: string;
+    durationMs?: number;
+  }): Promise<ScreenViewNoticeResult>;
+  cancelScreenViewNotice(options: { aiId: string }): Promise<{ success: boolean; message?: string }>;
+  requestBackgroundScreenAsk(options: {
+    aiId: string;
+    aiName: string;
+    reason: string;
+  }): Promise<BackgroundScreenAskResult>;
+  syncVisionApiConfig(options: {
+    provider: string;
+    apiProtocol?: string;
+    baseUrl?: string;
+    apiKey: string;
+    model: string;
+    customHeadersJson?: string;
+    timeoutMs?: number;
+  }): Promise<{ success: boolean; configured?: boolean; message?: string }>;
+  clearVisionApiConfig(): Promise<{ success: boolean; configured?: boolean; message?: string }>;
+  syncScreenViewState(options: {
+    globalAutonomousEnabled: boolean;
+    cooldownSeconds: number;
+    aiPermissionsJson: string;
+    aiAvatarsJson?: string;
+  }): Promise<{ success: boolean; message?: string }>;
+  consumeNativeScreenViewLogs(): Promise<{ logs: NativeScreenViewLogEntry[] }>;
+  getScreenViewDiagnostics(): Promise<NativeScreenViewDiagnostics>;
   captureScreenOnce(): Promise<ScreenCaptureOnceResult>;
   openInstalledApp(options: { packageNameOrName: string }): Promise<OpenInstalledAppResult>;
   goToAndroidHomeScreen(): Promise<{ success: boolean; method?: string; message?: string }>;
@@ -260,6 +291,101 @@ export interface OpenInstalledAppResult {
   packageName?: string;
   appName?: string;
   message?: string;
+}
+
+export type ScreenViewErrorCode =
+  | 'ACCESSIBILITY_DISABLED'
+  | 'SCREENSHOT_BUSY'
+  | 'SCREEN_OFF'
+  | 'DEVICE_LOCKED'
+  | 'SECURE_WINDOW'
+  | 'SCREENSHOT_TIMEOUT'
+  | 'CAPTURE_FAILED'
+  | 'RECOGNITION_FAILED'
+  | 'NOTICE_PERMISSION_DENIED'
+  | 'SCREEN_VIEW_NOTICE_UNAVAILABLE'
+  | 'SERVICE_UNAVAILABLE'
+  | 'UNSUPPORTED_ANDROID_VERSION'
+  | 'PERMISSION_DENIED'
+  | 'PERMISSION_ASK_PENDING'
+  | 'DND_ACTIVE'
+  | 'COOLDOWN_ACTIVE'
+  | 'AUTONOMOUS_DISABLED';
+
+export interface AccessibilityCaptureResult {
+  success: boolean;
+  isWebPreview?: boolean;
+  dataUrl?: string;
+  width?: number;
+  height?: number;
+  source?: string;
+  foregroundPackage?: string;
+  isAppForeground?: boolean;
+  errorCode?: ScreenViewErrorCode | string;
+  message?: string;
+}
+
+export interface ScreenViewNoticeResult {
+  shown: boolean;
+  noticeChannel: 'NOTIFICATION' | 'ACCESSIBILITY_BANNER' | 'WEB_BANNER' | 'NONE';
+  noticeText: string;
+  errorCode?: ScreenViewErrorCode | string;
+  message?: string;
+}
+
+export interface BackgroundScreenAskResult {
+  allowed: boolean;
+  decision: 'ALLOW' | 'DENY' | 'TIMEOUT';
+  errorCode?: ScreenViewErrorCode | string;
+  message?: string;
+}
+
+export interface NativeScreenViewLogEntry {
+  id: string;
+  aiId: string;
+  aiName: string;
+  timestamp: number;
+  reason: string;
+  intent?: string;
+  permission: string;
+  noticeShown: boolean;
+  noticeChannel?: string;
+  captureMethod?: string;
+  success: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+  latencyMs?: number;
+  tempDataReleased?: boolean;
+  source?: string;
+}
+
+export interface NativeScreenViewDiagnostics {
+  isNativeAndroid: boolean;
+  sdkVersion: number;
+  sdkSupported: boolean;
+  accessibilityEnabled: boolean;
+  accessibilityServiceRunning: boolean;
+  notificationsAvailable: boolean;
+  noticeChannelEnabled: boolean;
+  visionApiConfigured: boolean;
+  globalAutonomousEnabled: boolean;
+  cooldownSeconds: number;
+  appInForeground: boolean;
+  deviceScreenInteractive: boolean;
+  deviceLocked: boolean;
+  foregroundPackage: string;
+  lastCaptureMeta?: {
+    aiId?: string;
+    aiName?: string;
+    capturedAt?: number;
+    success?: boolean;
+    errorCode?: string;
+    errorMessage?: string;
+    scene?: string;
+    noticeShown?: boolean;
+    noticeChannel?: string;
+    latencyMs?: number;
+  };
 }
 
 export interface ScreenCaptureOnceResult {
@@ -452,6 +578,85 @@ export class AndroidPermissionBridgeWeb extends WebPlugin implements AndroidPerm
       success: false,
       isWebPreview: true,
       message: '当前为 Web 预览环境，无法调用 Android 系统相册 Photo Picker，将改用浏览器本地文件选择。',
+    };
+  }
+
+  async captureScreenWithAccessibility(): Promise<AccessibilityCaptureResult> {
+    return {
+      success: false,
+      isWebPreview: true,
+      source: 'web_preview',
+      errorCode: 'SERVICE_UNAVAILABLE',
+      message: '当前运行于 Web 预览环境，无障碍单帧屏幕查看需在 Android 11+ 真机 APK 中运行（可在下方手动备用中测试浏览器共享）。',
+    };
+  }
+
+  async showScreenViewNotice(options: {
+    aiId: string;
+    aiName: string;
+    avatarDataUrl?: string;
+    durationMs?: number;
+  }): Promise<ScreenViewNoticeResult> {
+    const aiName = options.aiName?.trim() || 'AI好友';
+    return {
+      shown: true,
+      noticeChannel: 'WEB_BANNER',
+      noticeText: `${aiName} 正在偷看你 👀`,
+      message: 'Web 预览横幅已就绪',
+    };
+  }
+
+  async cancelScreenViewNotice(_options: { aiId: string }): Promise<{ success: boolean; message?: string }> {
+    return { success: true };
+  }
+
+  async requestBackgroundScreenAsk(_options: {
+    aiId: string;
+    aiName: string;
+    reason: string;
+  }): Promise<BackgroundScreenAskResult> {
+    return {
+      allowed: false,
+      decision: 'DENY',
+      errorCode: 'SERVICE_UNAVAILABLE',
+      message: 'Web 预览环境不支持 Android 后台通知询问交互',
+    };
+  }
+
+  async syncVisionApiConfig(): Promise<{ success: boolean; configured?: boolean; message?: string }> {
+    return { success: true, configured: false, message: 'Web 环境无需写入 Android 原生配置' };
+  }
+
+  async clearVisionApiConfig(): Promise<{ success: boolean; configured?: boolean; message?: string }> {
+    return { success: true, configured: false };
+  }
+
+  async syncScreenViewState(): Promise<{ success: boolean; message?: string }> {
+    return { success: true };
+  }
+
+  async consumeNativeScreenViewLogs(): Promise<{ logs: NativeScreenViewLogEntry[] }> {
+    return { logs: [] };
+  }
+
+  async getScreenViewDiagnostics(): Promise<NativeScreenViewDiagnostics> {
+    const webPermGranted =
+      typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted';
+    return {
+      isNativeAndroid: false,
+      sdkVersion: 0,
+      sdkSupported: false,
+      accessibilityEnabled: false,
+      accessibilityServiceRunning: false,
+      notificationsAvailable: webPermGranted,
+      noticeChannelEnabled: false,
+      visionApiConfigured: false,
+      globalAutonomousEnabled: true,
+      cooldownSeconds: 30,
+      appInForeground: true,
+      deviceScreenInteractive: true,
+      deviceLocked: false,
+      foregroundPackage: '',
     };
   }
 
@@ -1113,6 +1318,200 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
+  public async captureScreenWithAccessibility(): Promise<AccessibilityCaptureResult> {
+    if (!this.isNativeAndroid()) {
+      return {
+        success: false,
+        isWebPreview: true,
+        source: 'web_preview',
+        errorCode: 'SERVICE_UNAVAILABLE',
+        message: '无障碍单帧屏幕截图仅支持 Android 11+ 真机 APK。',
+      };
+    }
+    try {
+      return await AndroidPermissionBridge.captureScreenWithAccessibility();
+    } catch (e: any) {
+      return {
+        success: false,
+        source: 'android_accessibility',
+        errorCode: 'CAPTURE_FAILED',
+        message: e?.message || '无障碍单帧截屏调用失败',
+      };
+    }
+  }
+
+  public async showScreenViewNotice(options: {
+    aiId: string;
+    aiName: string;
+    avatarDataUrl?: string;
+    durationMs?: number;
+  }): Promise<ScreenViewNoticeResult> {
+    if (!this.isNativeAndroid()) {
+      return {
+        shown: true,
+        noticeChannel: 'WEB_BANNER',
+        noticeText: `${options.aiName?.trim() || 'AI好友'} 正在偷看你 👀`,
+      };
+    }
+    try {
+      return await AndroidPermissionBridge.showScreenViewNotice(options);
+    } catch (e: any) {
+      return {
+        shown: false,
+        noticeChannel: 'NONE',
+        noticeText: '',
+        errorCode: 'SCREEN_VIEW_NOTICE_UNAVAILABLE',
+        message: e?.message || '展示屏幕查看提醒失败',
+      };
+    }
+  }
+
+  public async cancelScreenViewNotice(aiId: string): Promise<void> {
+    if (!this.isNativeAndroid()) return;
+    try {
+      await AndroidPermissionBridge.cancelScreenViewNotice({ aiId });
+    } catch {
+      // ignore
+    }
+  }
+
+  public async requestBackgroundScreenAsk(options: {
+    aiId: string;
+    aiName: string;
+    reason: string;
+  }): Promise<BackgroundScreenAskResult> {
+    if (!this.isNativeAndroid()) {
+      return {
+        allowed: false,
+        decision: 'DENY',
+        errorCode: 'SERVICE_UNAVAILABLE',
+        message: '后台通知询问仅在 Android APK 可用',
+      };
+    }
+    try {
+      return await AndroidPermissionBridge.requestBackgroundScreenAsk(options);
+    } catch (e: any) {
+      return {
+        allowed: false,
+        decision: 'DENY',
+        errorCode: 'NOTICE_PERMISSION_DENIED',
+        message: e?.message || '发起后台查看询问通知失败',
+      };
+    }
+  }
+
+  public async syncVisionApiConfig(options: {
+    provider: string;
+    apiProtocol?: string;
+    baseUrl?: string;
+    apiKey: string;
+    model: string;
+    customHeaders?: Record<string, string>;
+    timeoutMs?: number;
+  }): Promise<{ success: boolean; configured?: boolean; message?: string }> {
+    if (!this.isNativeAndroid()) {
+      return { success: true, configured: false };
+    }
+    try {
+      return await AndroidPermissionBridge.syncVisionApiConfig({
+        provider: options.provider,
+        apiProtocol: options.apiProtocol,
+        baseUrl: options.baseUrl,
+        apiKey: options.apiKey,
+        model: options.model,
+        customHeadersJson: JSON.stringify(options.customHeaders || {}),
+        timeoutMs: options.timeoutMs,
+      });
+    } catch (e: any) {
+      return { success: false, message: e?.message || '同步图像识别配置失败' };
+    }
+  }
+
+  public async clearVisionApiConfig(): Promise<{ success: boolean; configured?: boolean; message?: string }> {
+    if (!this.isNativeAndroid()) {
+      return { success: true, configured: false };
+    }
+    try {
+      return await AndroidPermissionBridge.clearVisionApiConfig();
+    } catch (e: any) {
+      return { success: false, message: e?.message || '清除原生图像识别配置失败' };
+    }
+  }
+
+  public async syncScreenViewState(options: {
+    globalAutonomousEnabled: boolean;
+    cooldownSeconds: number;
+    aiPermissions: Record<string, string>;
+    aiAvatars?: Record<string, string>;
+  }): Promise<{ success: boolean; message?: string }> {
+    if (!this.isNativeAndroid()) {
+      return { success: true };
+    }
+    try {
+      return await AndroidPermissionBridge.syncScreenViewState({
+        globalAutonomousEnabled: options.globalAutonomousEnabled,
+        cooldownSeconds: options.cooldownSeconds,
+        aiPermissionsJson: JSON.stringify(options.aiPermissions || {}),
+        aiAvatarsJson: JSON.stringify(options.aiAvatars || {}),
+      });
+    } catch (e: any) {
+      return { success: false, message: e?.message || '同步屏幕查看策略失败' };
+    }
+  }
+
+  public async consumeNativeScreenViewLogs(): Promise<NativeScreenViewLogEntry[]> {
+    if (!this.isNativeAndroid()) return [];
+    try {
+      const res = await AndroidPermissionBridge.consumeNativeScreenViewLogs();
+      return Array.isArray(res?.logs) ? res.logs : [];
+    } catch {
+      return [];
+    }
+  }
+
+  public async getScreenViewDiagnostics(): Promise<NativeScreenViewDiagnostics> {
+    if (!this.isNativeAndroid()) {
+      const webPermGranted =
+        typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted';
+      return {
+        isNativeAndroid: false,
+        sdkVersion: 0,
+        sdkSupported: false,
+        accessibilityEnabled: false,
+        accessibilityServiceRunning: false,
+        notificationsAvailable: webPermGranted,
+        noticeChannelEnabled: false,
+        visionApiConfigured: false,
+        globalAutonomousEnabled: true,
+        cooldownSeconds: 30,
+        appInForeground: true,
+        deviceScreenInteractive: true,
+        deviceLocked: false,
+        foregroundPackage: '',
+      };
+    }
+    try {
+      return await AndroidPermissionBridge.getScreenViewDiagnostics();
+    } catch {
+      return {
+        isNativeAndroid: true,
+        sdkVersion: 0,
+        sdkSupported: false,
+        accessibilityEnabled: false,
+        accessibilityServiceRunning: false,
+        notificationsAvailable: false,
+        noticeChannelEnabled: false,
+        visionApiConfigured: false,
+        globalAutonomousEnabled: true,
+        cooldownSeconds: 30,
+        appInForeground: true,
+        deviceScreenInteractive: true,
+        deviceLocked: false,
+        foregroundPackage: '',
+      };
+    }
+  }
+
   public async captureScreenOnce(): Promise<ScreenCaptureOnceResult> {
     try {
       return await AndroidPermissionBridge.captureScreenOnce();
@@ -1121,7 +1520,7 @@ export class AndroidPermissionBridgeClient {
       return {
         success: false,
         cancelled: false,
-        source: this.isNativeAndroid() ? 'android_media_projection' : 'web_get_display_media',
+        source: this.isNativeAndroid() ? 'android_media_projection_manual_fallback' : 'web_get_display_media',
         message: e?.message || '单次屏幕捕获调用失败',
       };
     }

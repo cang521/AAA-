@@ -304,61 +304,73 @@ export async function executeAiReplyTask(
 
   const proactiveActivityContext = buildAiSelfProactiveContext(activeCharacter.id);
   const aiPermissionContext = permissionManager.buildAiPermissionPromptContext(activeCharacter.id);
-  const screenViewCheck = screenViewPipeline.getPermissionStatusForAi(activeCharacter.id);
+  const screenViewCheck = screenViewPipeline.getPermissionStatusForAi(activeCharacter.id, {
+    isAutonomous: true,
+  });
   const navCapability = navigationExecutor.getPermissionSummaryForAi(activeCharacter.id);
+  const currentSystemTime = systemNativeService.getRealSystemTime().summaryString;
 
-  // Send single unified request to chat API (reply + memoryOperations + lifeStatePatch + temporary DND)
+  const baseChatPayload = {
+    character: activeCharacter,
+    userMessage: effectiveUserMessage,
+    currentTurnMessageIds: task.currentTurnMessageIds,
+    currentImageAnalysis: resolvedCurrentImageAnalysis,
+    conversationHistory: contextProtection.rawMessages,
+    recentInnerThoughts: recentInnerThoughts.length > 0 ? recentInnerThoughts : undefined,
+    earlierContextSummary: contextProtection.earlierSummaryText || undefined,
+    contextMetrics: contextProtection.metrics,
+    crossChannelTransitionContext,
+    proactiveActivityContext: proactiveActivityContext || undefined,
+    aiPermissionContext: aiPermissionContext || undefined,
+    navigationCapability: navCapability,
+    recalledMemoriesSummary: combinedRecalledMemories || undefined,
+    userProfile,
+    systemTime: currentSystemTime,
+    locationCity: weatherInfo?.city,
+    menstrualInfo,
+    weatherInfo,
+    deviceContextForAi,
+    realDeviceContext:
+      deviceContextForAi && 'battery' in deviceContextForAi && deviceContextForAi.battery
+        ? {
+            batteryLevel: deviceContextForAi.battery.level,
+            isCharging: deviceContextForAi.battery.isCharging,
+            isPowerSaveMode: deviceContextForAi.battery.isPowerSaveMode,
+            locationCity: weatherInfo?.city,
+          }
+        : undefined,
+    devicesSummary,
+    memosSummary: compactMemosSummary,
+    activeLifeEvents: compactActiveLifeEvents,
+    worldBookContext: worldBookEval ? worldBookEval.promptText : undefined,
+    permissions,
+    apiConfig,
+    structuredUnifiedReply: true,
+    includeMemoryExtraction,
+    includeLifeStateExtraction,
+  };
+
+  // Stage 1: Send unified request (model may either reply directly OR request view_current_screen_once tool)
   if (onStatusChange) await onStatusChange('generating');
   const res = await apiFetch('/api/gemini/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      character: activeCharacter,
-      userMessage: effectiveUserMessage,
-      currentTurnMessageIds: task.currentTurnMessageIds,
-      currentImageAnalysis: resolvedCurrentImageAnalysis,
-      conversationHistory: contextProtection.rawMessages,
-      recentInnerThoughts: recentInnerThoughts.length > 0 ? recentInnerThoughts : undefined,
-      earlierContextSummary: contextProtection.earlierSummaryText || undefined,
-      contextMetrics: contextProtection.metrics,
-      crossChannelTransitionContext,
-      proactiveActivityContext: proactiveActivityContext || undefined,
-      aiPermissionContext: aiPermissionContext || undefined,
+      ...baseChatPayload,
+      toolDepth: 0,
       screenViewCapability: {
         allowed: screenViewCheck.allowed,
         requiresAsk: screenViewCheck.requiresAsk,
         blockedReason: screenViewCheck.blockedReason,
+        errorCode: screenViewCheck.errorCode,
+        cooldownRemainingSeconds: screenViewCheck.cooldownRemainingSeconds,
+        globalAutonomousEnabled: permissionManager.getScreenViewPolicy().globalAutonomousEnabled,
+        allowAutonomousTool: true,
       },
-      navigationCapability: navCapability,
-      recalledMemoriesSummary: combinedRecalledMemories || undefined,
-      userProfile,
-      systemTime: systemNativeService.getRealSystemTime().summaryString,
-      locationCity: weatherInfo?.city,
-      menstrualInfo,
-      weatherInfo,
-      deviceContextForAi,
-      realDeviceContext:
-        deviceContextForAi && 'battery' in deviceContextForAi && deviceContextForAi.battery
-          ? {
-              batteryLevel: deviceContextForAi.battery.level,
-              isCharging: deviceContextForAi.battery.isCharging,
-              isPowerSaveMode: deviceContextForAi.battery.isPowerSaveMode,
-              locationCity: weatherInfo?.city,
-            }
-          : undefined,
-      devicesSummary,
-      memosSummary: compactMemosSummary,
-      activeLifeEvents: compactActiveLifeEvents,
-      worldBookContext: worldBookEval ? worldBookEval.promptText : undefined,
-      permissions,
-      apiConfig,
-      structuredUnifiedReply: true,
-      includeMemoryExtraction,
-      includeLifeStateExtraction,
     }),
   });
 
-  const data = await res.json().catch(() => null);
+  let data = await res.json().catch(() => null);
   if (!res.ok || !data?.success) {
     const rawMsg = data?.errorMessage || data?.error || data?.message || `模型生成请求失败 (${res.status})`;
     const chargedNotice = data?.mayHaveBeenCharged
@@ -372,6 +384,82 @@ export async function executeAiReplyTask(
     err.causeCode = data?.causeCode;
     err.requestId = data?.requestId;
     throw err;
+  }
+
+  // Two-stage autonomous tool interception (max depth = 1, Stage 1 bubbles are NEVER saved)
+  const stage1ToolCall =
+    data?.requiresToolExecution &&
+    data?.toolCall &&
+    (data.toolCall.name === 'view_current_screen_once' || data.toolCall.name === 'screen_view')
+      ? data.toolCall
+      : Array.isArray(data?.actions)
+      ? data.actions.find(
+          (act: any) => act && (act.type === 'view_current_screen_once' || act.type === 'screen_view')
+        )
+      : null;
+
+  if (stage1ToolCall && !task.isReroll) {
+    const screenRes = await screenViewPipeline.captureAndAnalyzeScreenOnce({
+      aiId: activeCharacter.id,
+      aiName: activeCharacter.name,
+      trigger: stage1ToolCall.reason || effectiveUserMessage.slice(0, 60) || 'AI自主请求查看屏幕',
+      reason: stage1ToolCall.reason,
+      intent: stage1ToolCall.intent,
+      reactionStyle: stage1ToolCall.reactionStyle,
+      customPrompt: stage1ToolCall.prompt,
+      source: '微信聊天-AI自主单次看屏',
+      isAutonomous: true,
+    });
+
+    const stage2Res = await apiFetch('/api/gemini/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...baseChatPayload,
+        toolDepth: 1,
+        screenViewToolResult: {
+          initiatedByAi: true,
+          viewerAiId: activeCharacter.id,
+          viewerAiName: activeCharacter.name,
+          reason: stage1ToolCall.reason || '主动查看用户当前屏幕',
+          intent: stage1ToolCall.intent || '了解用户当前动态',
+          reactionStyle: stage1ToolCall.reactionStyle || '自然贴合人设',
+          noticeShown: Boolean(screenRes.noticeShown),
+          noticeText: screenRes.noticeText || `${activeCharacter.name} 正在偷看你 👀`,
+          noticeChannel: screenRes.noticeChannel || 'NONE',
+          captureSuccess: Boolean(screenRes.success && screenRes.description),
+          screenDescription: screenRes.description || '',
+          detectedText: screenRes.detectedText || '',
+          scene: screenRes.scene || '',
+          objects: screenRes.objects || [],
+          capturedAt: screenRes.capturedAt || Date.now(),
+          errorCode: screenRes.errorCode || (screenRes.success ? undefined : 'CAPTURE_FAILED'),
+          errorMessage: screenRes.error || undefined,
+        },
+        screenViewObservation:
+          screenRes.success && screenRes.description
+            ? {
+                description: screenRes.description,
+                detectedText: screenRes.detectedText,
+                scene: screenRes.scene,
+                objects: screenRes.objects,
+              }
+            : undefined,
+      }),
+    });
+
+    const stage2Data = await stage2Res.json().catch(() => null);
+    if (!stage2Res.ok || !stage2Data?.success) {
+      const rawMsg =
+        stage2Data?.errorMessage || stage2Data?.error || stage2Data?.message || `模型二次回复生成失败 (${stage2Res.status})`;
+      const err: any = new Error(rawMsg);
+      err.statusCode = stage2Res.status;
+      err.mayHaveBeenCharged = Boolean(stage2Data?.mayHaveBeenCharged);
+      err.requestId = stage2Data?.requestId;
+      throw err;
+    }
+
+    data = stage2Data;
   }
 
   // Device actions
@@ -595,94 +683,6 @@ export async function executeAiReplyTask(
       const imgMsg = buildGeneratedImageMessage(generateImageActions[idx], idx);
       await saveChatMessage(imgMsg);
       void generateImageForMessage(imgMsg);
-    }
-  }
-
-  // Handle explicit single-frame screen_view action if AI requested it
-  const screenViewAction = Array.isArray(data.actions)
-    ? data.actions.find((act: any) => act && act.type === 'screen_view')
-    : null;
-  if (screenViewAction && !task.isReroll) {
-    try {
-      const screenRes = await screenViewPipeline.captureAndAnalyzeScreenOnce({
-        aiId: activeCharacter.id,
-        aiName: activeCharacter.name,
-        trigger: screenViewAction.reason || effectiveUserMessage.slice(0, 60) || '聊天请求查看屏幕',
-        customPrompt: screenViewAction.prompt,
-        source: '微信聊天-AI单次屏幕查看',
-      });
-
-      if (screenRes.success && screenRes.description) {
-        const followupRes = await apiFetch('/api/gemini/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            character: activeCharacter,
-            userMessage: effectiveUserMessage || '[已完成单次屏幕查看]',
-            conversationHistory: [
-              ...contextProtection.rawMessages.slice(-20),
-              {
-                id: `screen_ctx_${Date.now()}`,
-                characterId: activeCharacter.id,
-                sender: 'ai',
-                text: cleanRawText || '我看一下你当前的屏幕。',
-                timestamp: Date.now(),
-              },
-            ],
-            screenViewObservation: {
-              description: screenRes.description,
-              detectedText: screenRes.detectedText,
-              scene: screenRes.scene,
-              objects: screenRes.objects,
-            },
-            userProfile,
-            systemTime: systemNativeService.getRealSystemTime().summaryString,
-            permissions,
-            apiConfig,
-            structuredUnifiedReply: true,
-            includeMemoryExtraction: false,
-            includeLifeStateExtraction: false,
-          }),
-        });
-        const followupData = await followupRes.json().catch(() => null);
-        const followupMsgs: string[] = Array.isArray(followupData?.messages)
-          ? followupData.messages.map((m: unknown) => (typeof m === 'string' ? sanitizeReplyText(m) : '')).filter(Boolean)
-          : followupData?.text
-          ? [sanitizeReplyText(followupData.text)]
-          : [`我刚才看了一眼屏幕：${screenRes.description}`];
-
-        const followupTurnId = `turn_screen_${activeCharacter.id}_${Date.now()}`;
-        for (let idx = 0; idx < followupMsgs.length; idx++) {
-          const msg: ChatMessage = {
-            id: `msg_scr_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-            characterId: activeCharacter.id,
-            sender: 'ai',
-            text: followupMsgs[idx],
-            messageType: 'text',
-            timestamp: Date.now() + idx * 15,
-            turnId: followupTurnId,
-            turnBubbleIndex: idx,
-            turnTotalBubbles: followupMsgs.length,
-            innerThought: idx === 0 ? sanitizeUnifiedTextField(followupData?.innerThought) || undefined : undefined,
-            reasoningSummary:
-              idx === 0 ? sanitizeUnifiedTextField(followupData?.reasoningSummary) || undefined : undefined,
-          };
-          await saveChatMessage(msg);
-        }
-      } else if (screenRes.error) {
-        const noticeMsg: ChatMessage = {
-          id: `msg_scr_err_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          characterId: activeCharacter.id,
-          sender: 'ai',
-          text: `（未能完成屏幕查看：${screenRes.error}）`,
-          messageType: 'text',
-          timestamp: Date.now() + 20,
-          turnId: `turn_screen_err_${Date.now()}`,
-        };
-        await saveChatMessage(noticeMsg);
-      }
-    } catch (scrErr: any) {
-      console.warn('[AiReplyExecutor] screen_view execution error:', scrErr);
     }
   }
 
