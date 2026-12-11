@@ -227,6 +227,21 @@ interface MemoryNeedsDecision {
   shouldRecallVault: boolean;
 }
 
+function formatMemoryTimestamp(timestamp?: number): string {
+  if (!timestamp || !Number.isFinite(timestamp) || timestamp <= 0) {
+    return '历史记忆 · 旧版未记录时间';
+  }
+
+  return `记录/更新于 ${new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date(timestamp))}`;
+}
+
 /**
  * Evaluates whether chat history or AI memory vault retrieval is actually needed for this turn.
  * Uses lightweight local rules to avoid extra LLM API latency.
@@ -4646,17 +4661,25 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex gap-2">
-                    <StableTextInput
-                      type="text"
-                      placeholder="手动添加记忆项..."
-                      value={newMemoryInput}
-                      onValueChange={setNewMemoryInput}
-                      className="wx-modal-input flex-1 px-3 py-1.5 rounded-xl bg-zinc-800 border border-zinc-700 text-white focus:outline-none focus:border-emerald-500 text-xs"
-                    />
+                  <div className="flex items-end gap-2">
+                    <div className="flex-1 min-w-0 space-y-1">
+                      <StableTextarea
+                        placeholder="手动添加完整记忆内容，不限制字数..."
+                        value={newMemoryInput}
+                        onValueChange={setNewMemoryInput}
+                        autoResize
+                        minHeightPx={44}
+                        maxHeightPx={180}
+                        className="wx-modal-input w-full px-3 py-2 rounded-xl bg-zinc-800 border border-zinc-700 text-white focus:outline-none focus:border-emerald-500 text-xs leading-relaxed resize-none"
+                      />
+                      <div className="wx-muted-text px-1 text-[9px] text-zinc-500">
+                        完整内容将原样保存 · 当前 {newMemoryInput.length} 字
+                      </div>
+                    </div>
                     <button
                       onClick={handleAddMemory}
-                      className="wx-btn-primary px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-medium shrink-0 cursor-pointer"
+                      disabled={!newMemoryInput.trim()}
+                      className="wx-btn-primary min-h-[44px] px-3 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-medium shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       添加
                     </button>
@@ -4724,6 +4747,12 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                                         手动保护
                                       </span>
                                     )}
+                                    <span
+                                      className="wx-muted-text text-zinc-500"
+                                      title={formatMemoryTimestamp(meta.updatedAt)}
+                                    >
+                                      {formatMemoryTimestamp(meta.updatedAt)}
+                                    </span>
                                   </div>
                                 </div>
                                 <div className="flex items-center gap-1 shrink-0 pt-0.5">
