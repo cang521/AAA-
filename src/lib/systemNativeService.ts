@@ -1,4 +1,5 @@
 import { apiFetch } from './localBackend';
+import { androidPermissionBridgeClient } from './agent/AndroidPermissionBridgeClient';
 
 /**
  * Native Android / Browser Device Capabilities
@@ -32,9 +33,16 @@ export interface SystemTimeInfo {
 }
 
 export interface BatteryInfo {
-  level: number; // 0 ~ 100
+  level: number; // 0 ~ 100 (or 0 when unavailable)
   isCharging: boolean;
   isSupported: boolean;
+  isPowerSaveMode?: boolean;
+  pluggedType?: string;
+  temperatureC?: number;
+  isRealAndroid?: boolean;
+  source?: 'android_battery_manager' | 'web_battery_api' | 'unsupported';
+  timestamp?: number;
+  unavailableReason?: string;
 }
 
 export interface NetworkStateInfo {
@@ -109,8 +117,6 @@ class SystemNativeService {
 
   /**
    * 二、获取真实 GPS / 手机卫星定位 (Native Geolocation)
-   * 彻底删除任何写死的深圳或固定坐标。
-   * 支持真实定位权限请求、刷新位置、逆地理编码获取真实城市名称。
    */
   public async getRealLocation(forceRefresh = false): Promise<SystemLocationResult> {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
@@ -122,7 +128,6 @@ class SystemNativeService {
       };
     }
 
-    // Return cached recent GPS if within 30 seconds and not forced
     if (this.lastLocation && !forceRefresh && Date.now() - this.lastLocation.timestamp < 30000) {
       return this.lastLocation;
     }
@@ -141,7 +146,6 @@ class SystemNativeService {
       const latitude = position.coords.latitude;
       const longitude = position.coords.longitude;
 
-      // Reverse geocode via public Internet service (not AI API)
       let city = '';
       let district = '';
       let province = '';
@@ -199,19 +203,17 @@ class SystemNativeService {
         errorMsg = err.message || '获取位置异常';
       }
 
-      const failResult: SystemLocationResult = {
+      return {
         success: false,
         error: errorMsg,
         errorCode,
         timestamp: Date.now(),
       };
-
-      return failResult;
     }
   }
 
   /**
-   * 三、获取手机真实网络连接状态 (Wi-Fi / 4G / 5G / Cellular)
+   * 三、获取手机真实网络连接状态
    */
   public getNetworkState(): NetworkStateInfo {
     const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
@@ -244,22 +246,69 @@ class SystemNativeService {
 
   /**
    * 四、获取手机电池真实硬件状态
+   * - Android APK：直接通过 AndroidPermissionBridge 读取 BatteryManager / ACTION_BATTERY_CHANGED / PowerManager.isPowerSaveMode()
+   * - Web 预览：尝试 navigator.getBattery()；若不支持，明确返回 isSupported=false 与真实原因，不伪造电量数据
    */
   public async getBattery(): Promise<BatteryInfo> {
+    if (androidPermissionBridgeClient.isNativeAndroid()) {
+      const nativeBattery = await androidPermissionBridgeClient.getBatteryStatus();
+      if (nativeBattery.available) {
+        return {
+          level: nativeBattery.level,
+          isCharging: nativeBattery.isCharging,
+          isSupported: true,
+          isPowerSaveMode: nativeBattery.isPowerSaveMode,
+          pluggedType: nativeBattery.pluggedType,
+          temperatureC: nativeBattery.temperatureC,
+          isRealAndroid: true,
+          source: 'android_battery_manager',
+          timestamp: nativeBattery.timestamp || Date.now(),
+        };
+      }
+      return {
+        level: 0,
+        isCharging: false,
+        isSupported: false,
+        isPowerSaveMode: nativeBattery.isPowerSaveMode,
+        isRealAndroid: true,
+        source: 'android_battery_manager',
+        timestamp: nativeBattery.timestamp || Date.now(),
+        unavailableReason: nativeBattery.unavailableReason || 'NATIVE_BATTERY_UNAVAILABLE',
+      };
+    }
+
     if (typeof navigator !== 'undefined' && 'getBattery' in navigator) {
       try {
         const b = await (navigator as any).getBattery();
         return {
-          level: Math.round((b.level || 1) * 100),
+          level: Math.round((typeof b.level === 'number' ? b.level : 0) * 100),
           isCharging: Boolean(b.charging),
           isSupported: true,
+          isRealAndroid: false,
+          source: 'web_battery_api',
+          timestamp: Date.now(),
         };
-      } catch {}
+      } catch (err: any) {
+        return {
+          level: 0,
+          isCharging: false,
+          isSupported: false,
+          isRealAndroid: false,
+          source: 'unsupported',
+          timestamp: Date.now(),
+          unavailableReason: err?.message || 'WEB_BATTERY_READ_FAILED',
+        };
+      }
     }
+
     return {
-      level: 100,
+      level: 0,
       isCharging: false,
       isSupported: false,
+      isRealAndroid: false,
+      source: 'unsupported',
+      timestamp: Date.now(),
+      unavailableReason: 'WEB_BATTERY_API_UNSUPPORTED',
     };
   }
 

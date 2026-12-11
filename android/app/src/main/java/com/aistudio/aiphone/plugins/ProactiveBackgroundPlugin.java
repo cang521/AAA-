@@ -10,6 +10,7 @@ import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkInfo;
 import androidx.work.WorkManager;
 
+import com.aistudio.aiphone.proactive.AiBackgroundEvaluationService;
 import com.aistudio.aiphone.proactive.ProactiveBackgroundStore;
 import com.aistudio.aiphone.proactive.ProactiveNativeExecutor;
 import com.aistudio.aiphone.proactive.ProactivePeriodicWorker;
@@ -233,5 +234,52 @@ public class ProactiveBackgroundPlugin extends Plugin {
                 call.resolve(ret);
             }
         }).start();
+    }
+
+    @PluginMethod
+    public void startBackgroundService(PluginCall call) {
+        try {
+            Context context = getContext().getApplicationContext();
+            AiBackgroundEvaluationService.startService(context);
+            JSObject ret = new JSObject();
+            ret.put("running", true);
+            ret.put("message", "已启动 Android 后台评估前台守护服务");
+            call.resolve(ret);
+        } catch (Throwable t) {
+            Log.w(TAG, "startBackgroundService error: " + t.getClass().getSimpleName());
+            JSObject ret = new JSObject();
+            ret.put("running", AiBackgroundEvaluationService.isRunning());
+            ret.put("message", "启动后台服务失败: " + t.getClass().getSimpleName());
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void stopBackgroundService(PluginCall call) {
+        try {
+            Context context = getContext().getApplicationContext();
+            AiBackgroundEvaluationService.stopService(context);
+            JSObject ret = new JSObject();
+            ret.put("running", false);
+            ret.put("message", "已停止 Android 后台评估守护服务");
+            call.resolve(ret);
+        } catch (Throwable t) {
+            Log.w(TAG, "stopBackgroundService error: " + t.getClass().getSimpleName());
+            JSObject ret = new JSObject();
+            ret.put("running", AiBackgroundEvaluationService.isRunning());
+            ret.put("message", "停止后台服务失败: " + t.getClass().getSimpleName());
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void getBackgroundServiceStatus(PluginCall call) {
+        Context context = getContext().getApplicationContext();
+        JSObject ret = new JSObject();
+        ret.put("running", AiBackgroundEvaluationService.isRunning());
+        ret.put("lastHeartbeatAt", AiBackgroundEvaluationService.getLastHeartbeatAt());
+        ret.put("lastInspectionAt", ProactiveBackgroundStore.getLastInspectionAt(context));
+        ret.put("lastInspectionSummary", ProactiveBackgroundStore.getLastInspectionSummary(context));
+        call.resolve(ret);
     }
 }

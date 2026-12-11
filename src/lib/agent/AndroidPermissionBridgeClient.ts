@@ -94,11 +94,58 @@ export interface SystemBarAppearanceOptions {
   navigationBarIconStyle: 'light' | 'dark';
 }
 
+export interface BatteryStatusResult {
+  available: boolean;
+  level: number;
+  isCharging: boolean;
+  pluggedType: 'ac' | 'usb' | 'wireless' | 'none' | 'other' | 'unknown';
+  isPowerSaveMode: boolean;
+  temperatureC?: number;
+  isRealAndroid: boolean;
+  source: string;
+  timestamp: number;
+  unavailableReason?: string;
+}
+
+export interface ForegroundAppStatusResult {
+  available: boolean;
+  isRealAndroid: boolean;
+  hasUsagePermission?: boolean;
+  accessibilityRunning?: boolean;
+  packageName?: string;
+  appName?: string;
+  iconDataUrl?: string;
+  continuousUsageSeconds?: number;
+  continuousUsageMinutes?: number;
+  todayTotalMinutes?: number;
+  todayScreenTimeMinutes?: number;
+  lastSwitchAt?: number;
+  source?: string;
+  timestamp: number;
+  unavailableReason?: string;
+  message?: string;
+}
+
+export interface InstalledAppInfo {
+  packageName: string;
+  appName: string;
+  iconDataUrl?: string;
+}
+
+export interface InstalledAppsListResult {
+  success: boolean;
+  apps: InstalledAppInfo[];
+  message?: string;
+}
+
 export interface AndroidPermissionBridgePlugin {
   getEnvironmentInfo(): Promise<AndroidNativeInfo>;
   checkAllPermissions(): Promise<Record<string, CapabilityStatus>>;
   requestPermission(options: { id: string }): Promise<{ success: boolean; message?: string }>;
   openSystemSettings(options: { target: string }): Promise<{ success: boolean; message?: string }>;
+  getBatteryStatus(): Promise<BatteryStatusResult>;
+  getForegroundAppStatus(): Promise<ForegroundAppStatusResult>;
+  getInstalledLaunchableApps(): Promise<InstalledAppsListResult>;
   getScreenUsageMinutes(): Promise<ScreenUsageStatsResult>;
   getAppUsageList(): Promise<AppUsageListResult>;
   showAiMessageNotification(options: ShowAiMessageNotificationOptions): Promise<NativeNotificationResult>;
@@ -115,7 +162,115 @@ export interface AndroidPermissionBridgePlugin {
   setSystemBarAppearance(options: SystemBarAppearanceOptions): Promise<{ success: boolean }>;
   takeGroupPhotoWithCamera(): Promise<GroupPhotoPickResult>;
   pickGroupPhotoFromGallery(): Promise<GroupPhotoPickResult>;
+  captureScreenOnce(): Promise<ScreenCaptureOnceResult>;
+  openInstalledApp(options: { packageNameOrName: string }): Promise<OpenInstalledAppResult>;
+  goToAndroidHomeScreen(): Promise<{ success: boolean; method?: string; message?: string }>;
+  scheduleNativeAlarm(options: NativeAlarmSchedulePayload): Promise<NativeAlarmScheduleResult>;
+  cancelNativeAlarm(options: { alarmId: string }): Promise<{ success: boolean; message?: string }>;
+  getNativeAlarmDiagnostics(): Promise<NativeAlarmDiagnostics>;
+  consumeFiredNativeAlarms(): Promise<{ events: NativeFiredAlarmEvent[] }>;
+  syncAppLockState(options: { configJson: string; activeLocksJson: string }): Promise<{
+    success: boolean;
+    activeCount?: number;
+    canOverlay?: boolean;
+    message?: string;
+  }>;
+  activateNativeAppLock(options: NativeAppLockPayload): Promise<{
+    success: boolean;
+    canOverlay?: boolean;
+    showing?: boolean;
+    message?: string;
+  }>;
+  clearNativeAppLock(options: {
+    lockId?: string;
+    packageName?: string;
+    withAnimation?: boolean;
+  }): Promise<{ success: boolean; message?: string }>;
+  getNativeAppLockStatus(): Promise<NativeAppLockDiagnostics>;
   vibrateDevice(options: { durationMs: number }): Promise<{ success: boolean; message?: string }>;
+}
+
+export interface NativeAppLockPayload {
+  lockId: string;
+  targetPackage: string;
+  targetAppName: string;
+  aiId: string;
+  aiName: string;
+  reason: string;
+  lockStartTime: number;
+  lockEndTime: number;
+  introPlayed?: boolean;
+  earlyUnlockAllowed?: boolean;
+  emergencyExitEnabled?: boolean;
+  emergencyPin?: string;
+}
+
+export interface NativeAppLockDiagnostics {
+  isNativeAndroid: boolean;
+  canDisplayOverlay: boolean;
+  accessibilityRunning: boolean;
+  overlayGranted: boolean;
+  isShowingOverlay: boolean;
+  currentLockedPackage?: string;
+  activeCount: number;
+}
+
+export interface NativeAlarmSchedulePayload {
+  id: string;
+  aiId: string;
+  aiName: string;
+  title: string;
+  message: string;
+  triggerAtMs: number;
+  repeatDaily: boolean;
+  actionType: string;
+  payloadJson?: string;
+  enabled: boolean;
+}
+
+export interface NativeAlarmScheduleResult {
+  success: boolean;
+  exactAlarmGranted?: boolean;
+  degraded?: boolean;
+  message?: string;
+}
+
+export interface NativeAlarmDiagnostics {
+  isNativeAndroid: boolean;
+  exactAlarmGranted: boolean;
+  sdkVersion: number;
+  activeCount: number;
+}
+
+export interface NativeFiredAlarmEvent {
+  alarmId: string;
+  aiId: string;
+  aiName: string;
+  title: string;
+  message: string;
+  actionType: string;
+  payloadJson?: string;
+  firedAt: number;
+  blockedByDnd?: boolean;
+}
+
+export interface OpenInstalledAppResult {
+  success: boolean;
+  found?: boolean;
+  packageName?: string;
+  appName?: string;
+  message?: string;
+}
+
+export interface ScreenCaptureOnceResult {
+  success: boolean;
+  cancelled?: boolean;
+  isWebPreview?: boolean;
+  dataUrl?: string;
+  width?: number;
+  height?: number;
+  source?: string;
+  message?: string;
 }
 
 export interface GroupPhotoPickResult {
@@ -156,6 +311,40 @@ export class AndroidPermissionBridgeWeb extends WebPlugin implements AndroidPerm
     return {
       success: false,
       message: '当前运行于 Web Preview 浏览器环境，无法直接唤起宿主设备系统设置。',
+    };
+  }
+
+  async getBatteryStatus(): Promise<BatteryStatusResult> {
+    return {
+      available: false,
+      level: 0,
+      isCharging: false,
+      pluggedType: 'unknown',
+      isPowerSaveMode: false,
+      isRealAndroid: false,
+      source: 'web_preview',
+      timestamp: Date.now(),
+      unavailableReason: 'WEB_PREVIEW_UNAVAILABLE',
+    };
+  }
+
+  async getForegroundAppStatus(): Promise<ForegroundAppStatusResult> {
+    return {
+      available: false,
+      isRealAndroid: false,
+      hasUsagePermission: false,
+      accessibilityRunning: false,
+      timestamp: Date.now(),
+      unavailableReason: 'WEB_PREVIEW_UNAVAILABLE',
+      message: '当前运行于 Web Preview 浏览器环境，无法读取 Android 宿主前台应用。',
+    };
+  }
+
+  async getInstalledLaunchableApps(): Promise<InstalledAppsListResult> {
+    return {
+      success: false,
+      apps: [],
+      message: '当前运行于 Web Preview 浏览器环境，无法读取宿主机已安装应用列表。',
     };
   }
 
@@ -263,6 +452,194 @@ export class AndroidPermissionBridgeWeb extends WebPlugin implements AndroidPerm
       success: false,
       isWebPreview: true,
       message: '当前为 Web 预览环境，无法调用 Android 系统相册 Photo Picker，将改用浏览器本地文件选择。',
+    };
+  }
+
+  async captureScreenOnce(): Promise<ScreenCaptureOnceResult> {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof (navigator.mediaDevices as any).getDisplayMedia !== 'function'
+    ) {
+      return {
+        success: false,
+        isWebPreview: true,
+        source: 'web_unsupported',
+        message: '当前浏览器环境不支持单次屏幕分享捕获，请安装 Android APK 使用 MediaProjection。',
+      };
+    }
+
+    let stream: MediaStream | null = null;
+    try {
+      stream = await (navigator.mediaDevices as any).getDisplayMedia({
+        video: { frameRate: { ideal: 1, max: 5 } },
+        audio: false,
+      });
+      if (!stream) {
+        return {
+          success: false,
+          cancelled: true,
+          isWebPreview: true,
+          source: 'web_get_display_media',
+          message: '未获取到屏幕流',
+        };
+      }
+
+      const video = document.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      video.srcObject = stream;
+
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('屏幕流首帧加载超时')), 6000);
+        video.onloadedmetadata = () => {
+          video
+            .play()
+            .then(() => {
+              clearTimeout(timer);
+              resolve();
+            })
+            .catch((err) => {
+              clearTimeout(timer);
+              reject(err);
+            });
+        };
+        video.onerror = () => {
+          clearTimeout(timer);
+          reject(new Error('无法读取屏幕视频帧'));
+        };
+      });
+
+      // Wait 1 animation frame so compositor presents real pixels
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
+
+      const rawW = Math.max(1, video.videoWidth || 720);
+      const rawH = Math.max(1, video.videoHeight || 1280);
+      const maxDim = 1080;
+      const scale = rawW > maxDim || rawH > maxDim ? Math.min(maxDim / rawW, maxDim / rawH) : 1;
+      const outW = Math.max(1, Math.round(rawW * scale));
+      const outH = Math.max(1, Math.round(rawH * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        return {
+          success: false,
+          isWebPreview: true,
+          source: 'web_get_display_media',
+          message: 'Canvas 上下文不可用，无法截取画面',
+        };
+      }
+      ctx.drawImage(video, 0, 0, outW, outH);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
+      video.srcObject = null;
+
+      return {
+        success: true,
+        cancelled: false,
+        isWebPreview: true,
+        dataUrl,
+        width: outW,
+        height: outH,
+        source: 'web_get_display_media',
+        message: '已通过浏览器完成单帧捕获并立即关闭屏幕流',
+      };
+    } catch (e: any) {
+      const isCancelled = e?.name === 'NotAllowedError' || e?.name === 'AbortError';
+      return {
+        success: false,
+        cancelled: isCancelled,
+        isWebPreview: true,
+        source: 'web_get_display_media',
+        message: isCancelled
+          ? '用户取消或拒绝了浏览器单次屏幕分享授权'
+          : e?.message || '浏览器单次屏幕捕获失败',
+      };
+    } finally {
+      if (stream) {
+        try {
+          stream.getTracks().forEach((t) => t.stop());
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    }
+  }
+
+  async openInstalledApp(options: { packageNameOrName: string }): Promise<OpenInstalledAppResult> {
+    return {
+      success: false,
+      found: false,
+      message: `当前为 Web 预览环境，无法在宿主设备拉起外部应用【${options.packageNameOrName}】，请安装 Android APK。`,
+    };
+  }
+
+  async goToAndroidHomeScreen(): Promise<{ success: boolean; method?: string; message?: string }> {
+    return {
+      success: false,
+      method: 'web_preview',
+      message: '当前为 Web 预览环境，无法执行 Android 系统级返回主屏幕。',
+    };
+  }
+
+  async scheduleNativeAlarm(_options: NativeAlarmSchedulePayload): Promise<NativeAlarmScheduleResult> {
+    return {
+      success: false,
+      exactAlarmGranted: false,
+      degraded: true,
+      message: 'Web 预览环境不支持 Android AlarmManager 精确闹钟，已仅在应用运行期间使用网页定时器降级执行。',
+    };
+  }
+
+  async cancelNativeAlarm(_options: { alarmId: string }): Promise<{ success: boolean; message?: string }> {
+    return { success: true, message: 'Web 预览环境无需取消原生闹钟' };
+  }
+
+  async getNativeAlarmDiagnostics(): Promise<NativeAlarmDiagnostics> {
+    return {
+      isNativeAndroid: false,
+      exactAlarmGranted: false,
+      sdkVersion: 0,
+      activeCount: 0,
+    };
+  }
+
+  async consumeFiredNativeAlarms(): Promise<{ events: NativeFiredAlarmEvent[] }> {
+    return { events: [] };
+  }
+
+  async syncAppLockState(_options: { configJson: string; activeLocksJson: string }) {
+    return {
+      success: false,
+      activeCount: 0,
+      canOverlay: false,
+      message: 'Web 预览环境使用应用内锁定卡片预览，外部 App 覆盖需 Android APK。',
+    };
+  }
+
+  async activateNativeAppLock(_options: NativeAppLockPayload) {
+    return {
+      success: false,
+      canOverlay: false,
+      showing: false,
+      message: 'Web 预览环境无法覆盖宿主外部 App。',
+    };
+  }
+
+  async clearNativeAppLock(_options: { lockId?: string; packageName?: string; withAnimation?: boolean }) {
+    return { success: true, message: 'Web 预览环境已清理锁状态' };
+  }
+
+  async getNativeAppLockStatus(): Promise<NativeAppLockDiagnostics> {
+    return {
+      isNativeAndroid: false,
+      canDisplayOverlay: false,
+      accessibilityRunning: false,
+      overlayGranted: false,
+      isShowingOverlay: false,
+      activeCount: 0,
     };
   }
 
@@ -466,6 +843,87 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
+  public async getBatteryStatus(): Promise<BatteryStatusResult> {
+    if (!this.isNativeAndroid()) {
+      return {
+        available: false,
+        level: 0,
+        isCharging: false,
+        pluggedType: 'unknown',
+        isPowerSaveMode: false,
+        isRealAndroid: false,
+        source: 'web_preview',
+        timestamp: Date.now(),
+        unavailableReason: 'WEB_PREVIEW_UNAVAILABLE',
+      };
+    }
+
+    try {
+      return await AndroidPermissionBridge.getBatteryStatus();
+    } catch (e: any) {
+      console.warn('[AndroidPermissionBridgeClient] getBatteryStatus error:', e);
+      return {
+        available: false,
+        level: 0,
+        isCharging: false,
+        pluggedType: 'unknown',
+        isPowerSaveMode: false,
+        isRealAndroid: true,
+        source: 'android_battery_manager',
+        timestamp: Date.now(),
+        unavailableReason: e?.message || 'BATTERY_BRIDGE_ERROR',
+      };
+    }
+  }
+
+  public async getForegroundAppStatus(): Promise<ForegroundAppStatusResult> {
+    if (!this.isNativeAndroid()) {
+      return {
+        available: false,
+        isRealAndroid: false,
+        hasUsagePermission: false,
+        accessibilityRunning: false,
+        timestamp: Date.now(),
+        unavailableReason: 'WEB_PREVIEW_UNAVAILABLE',
+        message: '当前运行于 Web Preview 环境，真实前台 App 读取仅在 Android APK 中生效。',
+      };
+    }
+
+    try {
+      return await AndroidPermissionBridge.getForegroundAppStatus();
+    } catch (e: any) {
+      console.warn('[AndroidPermissionBridgeClient] getForegroundAppStatus error:', e);
+      return {
+        available: false,
+        isRealAndroid: true,
+        timestamp: Date.now(),
+        unavailableReason: e?.message || 'FOREGROUND_BRIDGE_ERROR',
+        message: e?.message || '读取 Android 前台应用失败',
+      };
+    }
+  }
+
+  public async getInstalledLaunchableApps(): Promise<InstalledAppsListResult> {
+    if (!this.isNativeAndroid()) {
+      return {
+        success: false,
+        apps: [],
+        message: '当前运行于 Web Preview 环境，无法读取手机已安装应用列表。',
+      };
+    }
+
+    try {
+      return await AndroidPermissionBridge.getInstalledLaunchableApps();
+    } catch (e: any) {
+      console.warn('[AndroidPermissionBridgeClient] getInstalledLaunchableApps error:', e);
+      return {
+        success: false,
+        apps: [],
+        message: e?.message || '读取已安装应用列表失败',
+      };
+    }
+  }
+
   /**
    * Query screen usage statistics from Android OS UsageStatsManager
    */
@@ -651,6 +1109,184 @@ export class AndroidPermissionBridgeClient {
       return {
         success: false,
         message: e?.message || '调起 Android 系统相册失败',
+      };
+    }
+  }
+
+  public async captureScreenOnce(): Promise<ScreenCaptureOnceResult> {
+    try {
+      return await AndroidPermissionBridge.captureScreenOnce();
+    } catch (e: any) {
+      console.warn('[AndroidPermissionBridgeClient] captureScreenOnce error:', e);
+      return {
+        success: false,
+        cancelled: false,
+        source: this.isNativeAndroid() ? 'android_media_projection' : 'web_get_display_media',
+        message: e?.message || '单次屏幕捕获调用失败',
+      };
+    }
+  }
+
+  public async openInstalledApp(packageNameOrName: string): Promise<OpenInstalledAppResult> {
+    if (!this.isNativeAndroid()) {
+      return {
+        success: false,
+        found: false,
+        message: `当前运行于 Web 预览环境，无法直接拉起手机第三方应用【${packageNameOrName}】。`,
+      };
+    }
+    try {
+      return await AndroidPermissionBridge.openInstalledApp({ packageNameOrName });
+    } catch (e: any) {
+      console.warn('[AndroidPermissionBridgeClient] openInstalledApp error:', e);
+      return {
+        success: false,
+        found: false,
+        message: e?.message || '拉起外部应用失败',
+      };
+    }
+  }
+
+  public async goToAndroidHomeScreen(): Promise<{ success: boolean; method?: string; message?: string }> {
+    if (!this.isNativeAndroid()) {
+      return {
+        success: false,
+        method: 'web_preview',
+        message: '当前运行于 Web 预览环境，无法执行 Android 系统级返回桌面操作。',
+      };
+    }
+    try {
+      return await AndroidPermissionBridge.goToAndroidHomeScreen();
+    } catch (e: any) {
+      console.warn('[AndroidPermissionBridgeClient] goToAndroidHomeScreen error:', e);
+      return {
+        success: false,
+        message: e?.message || '返回 Android 系统主屏幕失败',
+      };
+    }
+  }
+
+  public async scheduleNativeAlarm(payload: NativeAlarmSchedulePayload): Promise<NativeAlarmScheduleResult> {
+    if (!this.isNativeAndroid()) {
+      return {
+        success: false,
+        exactAlarmGranted: false,
+        degraded: true,
+        message: 'Web 预览环境仅支持页内定时触发，Android 息屏唤醒需 APK。',
+      };
+    }
+    try {
+      return await AndroidPermissionBridge.scheduleNativeAlarm(payload);
+    } catch (e: any) {
+      return {
+        success: false,
+        exactAlarmGranted: false,
+        degraded: true,
+        message: e?.message || '注册 Android AlarmManager 闹钟失败',
+      };
+    }
+  }
+
+  public async cancelNativeAlarm(alarmId: string): Promise<{ success: boolean; message?: string }> {
+    if (!this.isNativeAndroid()) {
+      return { success: true };
+    }
+    try {
+      return await AndroidPermissionBridge.cancelNativeAlarm({ alarmId });
+    } catch (e: any) {
+      return { success: false, message: e?.message || '取消 Android 闹钟失败' };
+    }
+  }
+
+  public async getNativeAlarmDiagnostics(): Promise<NativeAlarmDiagnostics> {
+    if (!this.isNativeAndroid()) {
+      return { isNativeAndroid: false, exactAlarmGranted: false, sdkVersion: 0, activeCount: 0 };
+    }
+    try {
+      return await AndroidPermissionBridge.getNativeAlarmDiagnostics();
+    } catch {
+      return { isNativeAndroid: true, exactAlarmGranted: false, sdkVersion: 0, activeCount: 0 };
+    }
+  }
+
+  public async consumeFiredNativeAlarms(): Promise<NativeFiredAlarmEvent[]> {
+    if (!this.isNativeAndroid()) return [];
+    try {
+      const res = await AndroidPermissionBridge.consumeFiredNativeAlarms();
+      return Array.isArray(res?.events) ? res.events : [];
+    } catch {
+      return [];
+    }
+  }
+
+  public async syncAppLockState(configJson: string, activeLocksJson: string): Promise<{
+    success: boolean;
+    activeCount?: number;
+    canOverlay?: boolean;
+    message?: string;
+  }> {
+    if (!this.isNativeAndroid()) {
+      return { success: false, canOverlay: false };
+    }
+    try {
+      return await AndroidPermissionBridge.syncAppLockState({ configJson, activeLocksJson });
+    } catch (e: any) {
+      return { success: false, message: e?.message || '同步应用锁状态失败' };
+    }
+  }
+
+  public async activateNativeAppLock(payload: NativeAppLockPayload): Promise<{
+    success: boolean;
+    canOverlay?: boolean;
+    showing?: boolean;
+    message?: string;
+  }> {
+    if (!this.isNativeAndroid()) {
+      return { success: false, canOverlay: false, message: 'Web 预览模式使用内置锁屏展示' };
+    }
+    try {
+      return await AndroidPermissionBridge.activateNativeAppLock(payload);
+    } catch (e: any) {
+      return { success: false, message: e?.message || '激活原生应用锁失败' };
+    }
+  }
+
+  public async clearNativeAppLock(options: {
+    lockId?: string;
+    packageName?: string;
+    withAnimation?: boolean;
+  }): Promise<{ success: boolean; message?: string }> {
+    if (!this.isNativeAndroid()) {
+      return { success: true };
+    }
+    try {
+      return await AndroidPermissionBridge.clearNativeAppLock(options);
+    } catch (e: any) {
+      return { success: false, message: e?.message || '解除原生应用锁失败' };
+    }
+  }
+
+  public async getNativeAppLockStatus(): Promise<NativeAppLockDiagnostics> {
+    if (!this.isNativeAndroid()) {
+      return {
+        isNativeAndroid: false,
+        canDisplayOverlay: false,
+        accessibilityRunning: false,
+        overlayGranted: false,
+        isShowingOverlay: false,
+        activeCount: 0,
+      };
+    }
+    try {
+      return await AndroidPermissionBridge.getNativeAppLockStatus();
+    } catch {
+      return {
+        isNativeAndroid: true,
+        canDisplayOverlay: false,
+        accessibilityRunning: false,
+        overlayGranted: false,
+        isShowingOverlay: false,
+        activeCount: 0,
       };
     }
   }

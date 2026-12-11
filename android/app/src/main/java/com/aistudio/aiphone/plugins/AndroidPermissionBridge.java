@@ -66,6 +66,22 @@ import java.io.FileInputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import android.content.IntentFilter;
+import android.content.pm.ResolveInfo;
+import android.os.BatteryManager;
+import android.util.LruCache;
+import com.aistudio.aiphone.alarm.ScheduledAlarmManager;
+import com.aistudio.aiphone.applock.AppLockOverlayController;
+import com.aistudio.aiphone.applock.AppLockStore;
+import com.aistudio.aiphone.media.ScreenCaptureActivity;
+import com.aistudio.aiphone.media.ScreenCaptureService;
+import com.aistudio.aiphone.services.AiAccessibilityService;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -110,7 +126,9 @@ public class AndroidPermissionBridge extends Plugin {
     private static final float NOTIF_AVATAR_CORNER_RADIUS = 12f;
 
     private static final ExecutorService AVATAR_EXECUTOR = Executors.newFixedThreadPool(2);
+    private static final LruCache<String, String> APP_ICON_BASE64_CACHE = new LruCache<>(64);
     private volatile String pendingCameraPhotoPath = null;
+    private volatile boolean screenCaptureInFlight = false;
 
     @Override
     public void load() {
@@ -366,6 +384,10 @@ public class AndroidPermissionBridge extends Plugin {
                 openAccessibilitySettings(context);
             } else if ("battery_optimization".equals(target)) {
                 openBatteryOptimizationSettings(context);
+            } else if ("battery_settings".equals(target) || "battery".equals(target)) {
+                openBatteryUsageOrSaverSettings(context);
+            } else if ("alarm_settings".equals(target) || "exact_alarm".equals(target)) {
+                openExactAlarmSettings(context);
             } else if ("notification".equals(target)) {
                 openAppNotificationSettings(context);
             } else if ("vendor_autostart".equals(target)) {
@@ -1104,8 +1126,355 @@ public class AndroidPermissionBridge extends Plugin {
     }
 
     /**
+     * Read genuine Android battery level, charging state, plugged type, and power-save mode.
+     * Never invents fallback percentages when system battery info is unavailable.
+     */
+    @PluginMethod
+    public void getBatteryStatus(PluginCall call) {
+        Context context = getContext().getApplicationContext();
+        JSObject ret = new JSObject();
+        long now = System.currentTimeMillis();
+        ret.put("isRealAndroid", true);
+        ret.put("source", "android_battery_manager");
+        ret.put("timestamp", now);
+
+        try {
+            IntentFilter filter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+            Intent batteryIntent = context.registerReceiver(null, filter);
+            BatteryManager bm = (BatteryManager) context.getSystemService(Context.BATTERY_SERVICE);
+            PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+
+            boolean powerSaveMode = false;
+            if (pm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                powerSaveMode = pm.isPowerSaveMode();
+            }
+            ret.put("isPowerSaveMode", powerSaveMode);
+
+            int pct = -1;
+            if (batteryIntent != null) {
+                int rawLevel = batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                int rawScale = batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                if (rawLevel >= 0 && rawScale > 0) {
+                    pct = Math.max(0, Math.min(100, Math.round((rawLevel * 100f) / rawScale)));
+                }
+            }
+            if (pct < 0 && bm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                int cap = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                if (cap >= 0 && cap <= 100) {
+                    pct = cap;
+                }
+            }
+
+            if (pct < 0) {
+                ret.put("available", false);
+                ret.put("level", 0);
+                ret.put("isCharging", false);
+                ret.put("pluggedType", "unknown");
+                ret.put("unavailableReason", "SYSTEM_BATTERY_INTENT_UNAVAILABLE");
+                call.resolve(ret);
+                return;
+            }
+
+            int status = batteryIntent != null
+                ? batteryIntent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
+                : BatteryManager.BATTERY_STATUS_UNKNOWN;
+            int plugged = batteryIntent != null
+                ? batteryIntent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+                : 0;
+            boolean isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING
+                || status == BatteryManager.BATTERY_STATUS_FULL
+                || plugged > 0;
+            if (!isCharging && bm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                isCharging = bm.isCharging();
+            }
+
+            String pluggedType = "none";
+            if (plugged == BatteryManager.BATTERY_PLUGGED_AC) pluggedType = "ac";
+            else if (plugged == BatteryManager.BATTERY_PLUGGED_USB) pluggedType = "usb";
+            else if (plugged == BatteryManager.BATTERY_PLUGGED_WIRELESS) pluggedType = "wireless";
+            else if (isCharging) pluggedType = "other";
+
+            int rawTemp = batteryIntent != null ? batteryIntent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) : -1;
+            if (rawTemp > 0) {
+                ret.put("temperatureC", rawTemp / 10.0);
+            }
+
+            ret.put("available", true);
+            ret.put("level", pct);
+            ret.put("isCharging", isCharging);
+            ret.put("pluggedType", pluggedType);
+            call.resolve(ret);
+        } catch (Throwable t) {
+            Log.w(TAG, "getBatteryStatus error: " + t.getMessage());
+            ret.put("available", false);
+            ret.put("level", 0);
+            ret.put("isCharging", false);
+            ret.put("pluggedType", "unknown");
+            ret.put("unavailableReason", "BATTERY_READ_ERROR: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+            call.resolve(ret);
+        }
+    }
+
+    /**
+     * Read the genuine current foreground Android app, cached icon Base64, continuous session duration, and today total minutes.
+     * Combines UsageStatsManager.queryEvents + AiAccessibilityService window tracking.
+     * Never returns simulated/fake app data when OS permissions are missing.
+     */
+    @PluginMethod
+    public void getForegroundAppStatus(PluginCall call) {
+        Context context = getContext().getApplicationContext();
+        JSObject ret = new JSObject();
+        long now = System.currentTimeMillis();
+        ret.put("isRealAndroid", true);
+        ret.put("timestamp", now);
+
+        boolean usageGranted = checkUsageStatsGranted(context);
+        boolean accessibilityRunning = AiAccessibilityService.isRunning();
+        ret.put("hasUsagePermission", usageGranted);
+        ret.put("accessibilityRunning", accessibilityRunning);
+
+        if (!usageGranted && !accessibilityRunning) {
+            ret.put("available", false);
+            ret.put("unavailableReason", "USAGE_STATS_DENIED");
+            ret.put("message", "未授权“使用情况访问权限”，且无障碍服务未开启，无法读取当前前台 App。");
+            call.resolve(ret);
+            return;
+        }
+
+        try {
+            PackageManager pm = context.getPackageManager();
+            String detectedPkg = "";
+            long sessionStartMs = 0L;
+            long lastSwitchAt = 0L;
+            long todayPkgTotalMs = 0L;
+            long totalScreenMsToday = 0L;
+            String source = "";
+
+            if (usageGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                UsageStatsManager usm = (UsageStatsManager) context.getSystemService(Context.USAGE_STATS_SERVICE);
+                if (usm != null) {
+                    java.util.Calendar cal = java.util.Calendar.getInstance();
+                    cal.set(java.util.Calendar.HOUR_OF_DAY, 0);
+                    cal.set(java.util.Calendar.MINUTE, 0);
+                    cal.set(java.util.Calendar.SECOND, 0);
+                    cal.set(java.util.Calendar.MILLISECOND, 0);
+                    long todayMidnight = cal.getTimeInMillis();
+                    long queryStart = Math.min(todayMidnight, now - 6 * 3600_000L);
+
+                    UsageEvents events = usm.queryEvents(queryStart, now);
+                    String activePkgFromEvents = "";
+                    long activeStartFromEvents = 0L;
+                    long latestEventTs = 0L;
+
+                    if (events != null) {
+                        UsageEvents.Event event = new UsageEvents.Event();
+                        while (events.hasNextEvent()) {
+                            events.getNextEvent(event);
+                            String pkg = event.getPackageName();
+                            int type = event.getEventType();
+                            long ts = event.getTimeStamp();
+                            if (pkg == null || pkg.isEmpty()) continue;
+
+                            if (type == UsageEvents.Event.ACTIVITY_RESUMED) {
+                                if (!pkg.equals(activePkgFromEvents) || activeStartFromEvents <= 0L) {
+                                    activeStartFromEvents = ts;
+                                }
+                                activePkgFromEvents = pkg;
+                                latestEventTs = ts;
+                            } else if (type == UsageEvents.Event.ACTIVITY_PAUSED) {
+                                if (pkg.equals(activePkgFromEvents)) {
+                                    // Keep activePkgFromEvents until replaced or screen locked, but reset start if paused long
+                                }
+                            } else if (type == 16 /* SCREEN_NON_INTERACTIVE */ || type == 18 /* KEYGUARD_SHOWN */ || type == 26 /* DEVICE_SHUTDOWN */) {
+                                activePkgFromEvents = "";
+                                activeStartFromEvents = 0L;
+                            }
+                        }
+                    }
+
+                    List<UsageStats> statsList = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, todayMidnight, now);
+                    java.util.Map<String, Long> pkgTodayMap = new java.util.HashMap<>();
+                    if (statsList != null) {
+                        for (UsageStats st : statsList) {
+                            long fg = st.getTotalTimeInForeground();
+                            if (fg > 0) {
+                                totalScreenMsToday += fg;
+                                Long prev = pkgTodayMap.get(st.getPackageName());
+                                pkgTodayMap.put(st.getPackageName(), (prev != null ? prev : 0L) + fg);
+                            }
+                        }
+                    }
+
+                    if (!activePkgFromEvents.isEmpty()) {
+                        detectedPkg = activePkgFromEvents;
+                        sessionStartMs = activeStartFromEvents;
+                        lastSwitchAt = latestEventTs > 0L ? latestEventTs : activeStartFromEvents;
+                        source = "usage_stats";
+                        Long tot = pkgTodayMap.get(detectedPkg);
+                        if (tot != null) todayPkgTotalMs = tot;
+                    }
+                }
+            }
+
+            if (accessibilityRunning) {
+                String accPkg = AiAccessibilityService.getLatestForegroundPackage();
+                long accTs = AiAccessibilityService.getLatestForegroundChangedAt();
+                if (accPkg != null && !accPkg.isEmpty()) {
+                    if (detectedPkg.isEmpty()) {
+                        detectedPkg = accPkg;
+                        sessionStartMs = accTs > 0L ? accTs : now;
+                        lastSwitchAt = accTs > 0L ? accTs : now;
+                        source = "accessibility";
+                    } else if (accTs > lastSwitchAt && !accPkg.equals(detectedPkg)) {
+                        detectedPkg = accPkg;
+                        sessionStartMs = accTs;
+                        lastSwitchAt = accTs;
+                        source = "accessibility+usage_stats";
+                    } else if (accPkg.equals(detectedPkg)) {
+                        source = "accessibility+usage_stats";
+                    }
+                }
+            }
+
+            if (detectedPkg.isEmpty()) {
+                ret.put("available", false);
+                ret.put("unavailableReason", usageGranted ? "NO_ACTIVE_FOREGROUND_EVENT" : "USAGE_STATS_DENIED");
+                ret.put("message", usageGranted ? "暂未捕获到有效的前台应用切换事件（可能刚解锁或处于桌面）。" : "未授权使用情况访问权限，无法识别当前前台 App。");
+                ret.put("todayScreenTimeMinutes", (int) (totalScreenMsToday / 60_000L));
+                call.resolve(ret);
+                return;
+            }
+
+            String appName = resolveAppLabel(pm, detectedPkg);
+            String iconDataUrl = getOrCacheAppIconBase64(pm, detectedPkg);
+            long contMs = sessionStartMs > 0L && now >= sessionStartMs ? (now - sessionStartMs) : 0L;
+            int contSecs = (int) Math.max(0L, contMs / 1000L);
+            int contMins = contSecs / 60;
+            int todayPkgMins = (int) Math.max(contMins, todayPkgTotalMs / 60_000L);
+
+            ret.put("available", true);
+            ret.put("packageName", detectedPkg);
+            ret.put("appName", appName);
+            ret.put("iconDataUrl", iconDataUrl != null ? iconDataUrl : "");
+            ret.put("continuousUsageSeconds", contSecs);
+            ret.put("continuousUsageMinutes", contMins);
+            ret.put("todayTotalMinutes", todayPkgMins);
+            ret.put("todayScreenTimeMinutes", (int) (totalScreenMsToday / 60_000L));
+            ret.put("lastSwitchAt", lastSwitchAt > 0L ? lastSwitchAt : now);
+            ret.put("source", source);
+            call.resolve(ret);
+        } catch (Throwable t) {
+            Log.w(TAG, "getForegroundAppStatus error: " + t.getMessage());
+            ret.put("available", false);
+            ret.put("unavailableReason", "FOREGROUND_QUERY_ERROR: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+            call.resolve(ret);
+        }
+    }
+
+    /**
+     * List launchable installed Android apps for timed-lock target selection and external app launching.
+     */
+    @PluginMethod
+    public void getInstalledLaunchableApps(PluginCall call) {
+        Context context = getContext().getApplicationContext();
+        JSObject ret = new JSObject();
+        try {
+            PackageManager pm = context.getPackageManager();
+            Intent mainIntent = new Intent(Intent.ACTION_MAIN, null);
+            mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+            List<ResolveInfo> resolveList = pm.queryIntentActivities(mainIntent, 0);
+            String selfPkg = context.getPackageName();
+
+            java.util.List<JSObject> items = new java.util.ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            if (resolveList != null) {
+                for (ResolveInfo ri : resolveList) {
+                    if (ri == null || ri.activityInfo == null) continue;
+                    String pkg = ri.activityInfo.packageName;
+                    if (pkg == null || pkg.isEmpty() || pkg.equals(selfPkg) || seen.contains(pkg)) {
+                        continue;
+                    }
+                    seen.add(pkg);
+                    CharSequence labelSeq = ri.loadLabel(pm);
+                    String label = (labelSeq != null && labelSeq.length() > 0) ? labelSeq.toString().trim() : resolveAppLabel(pm, pkg);
+                    JSObject item = new JSObject();
+                    item.put("packageName", pkg);
+                    item.put("appName", label);
+                    String iconUrl = getOrCacheAppIconBase64(pm, pkg);
+                    if (iconUrl != null && !iconUrl.isEmpty()) {
+                        item.put("iconDataUrl", iconUrl);
+                    }
+                    items.add(item);
+                }
+            }
+            Collections.sort(items, (a, b) -> {
+                String n1 = a.optString("appName", "");
+                String n2 = b.optString("appName", "");
+                return n1.compareToIgnoreCase(n2);
+            });
+
+            JSArray arr = new JSArray();
+            for (JSObject item : items) {
+                arr.put(item);
+            }
+            ret.put("success", true);
+            ret.put("apps", arr);
+            call.resolve(ret);
+        } catch (Throwable t) {
+            Log.w(TAG, "getInstalledLaunchableApps error: " + t.getMessage());
+            ret.put("success", false);
+            ret.put("apps", new JSArray());
+            ret.put("message", t.getMessage() != null ? t.getMessage() : "读取已安装应用列表失败");
+            call.resolve(ret);
+        }
+    }
+
+    private String resolveAppLabel(PackageManager pm, String pkg) {
+        if (pm == null || pkg == null) return "";
+        try {
+            ApplicationInfo appInfo = pm.getApplicationInfo(pkg, 0);
+            CharSequence appLabel = pm.getApplicationLabel(appInfo);
+            if (appLabel != null && appLabel.length() > 0) {
+                return appLabel.toString().trim();
+            }
+        } catch (Exception ignored) {}
+        return pkg;
+    }
+
+    private String getOrCacheAppIconBase64(PackageManager pm, String pkg) {
+        if (pm == null || pkg == null || pkg.isEmpty()) return "";
+        String cached = APP_ICON_BASE64_CACHE.get(pkg);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            Drawable drawable = pm.getApplicationIcon(pkg);
+            if (drawable == null) return "";
+            int size = 72;
+            Bitmap bitmap;
+            if (drawable instanceof BitmapDrawable && ((BitmapDrawable) drawable).getBitmap() != null) {
+                Bitmap raw = ((BitmapDrawable) drawable).getBitmap();
+                bitmap = Bitmap.createScaledBitmap(raw, size, size, true);
+            } else {
+                bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(bitmap);
+                drawable.setBounds(0, 0, size, size);
+                drawable.draw(canvas);
+            }
+            Bitmap rounded = toRoundedSquareBitmap(bitmap, size, 16f);
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            (rounded != null ? rounded : bitmap).compress(Bitmap.CompressFormat.PNG, 90, baos);
+            String dataUrl = "data:image/png;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+            APP_ICON_BASE64_CACHE.put(pkg, dataUrl);
+            return dataUrl;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /**
      * Query real screen usage statistics from Android OS UsageStatsManager.
-     * Differentiates total screen time, this app usage time, and continuous usage minutes.
+     * Differentiates total screen time, this app usage time, and real continuous foreground session minutes.
      */
     @PluginMethod
     public void getScreenUsageMinutes(PluginCall call) {
@@ -1153,12 +1522,40 @@ public class AndroidPermissionBridge extends Plugin {
                         }
                     }
 
+                    // Compute genuine active continuous session minutes instead of copying totalMinutes
+                    long continuousSessionMs = 0L;
+                    UsageEvents events = usm.queryEvents(Math.min(startTime, now - 6 * 3600_000L), now);
+                    if (events != null) {
+                        String activePkg = "";
+                        long activeStart = 0L;
+                        UsageEvents.Event ev = new UsageEvents.Event();
+                        while (events.hasNextEvent()) {
+                            events.getNextEvent(ev);
+                            int et = ev.getEventType();
+                            String p = ev.getPackageName();
+                            if (p == null) continue;
+                            if (et == UsageEvents.Event.ACTIVITY_RESUMED) {
+                                if (!p.equals(activePkg) || activeStart <= 0L) {
+                                    activeStart = ev.getTimeStamp();
+                                }
+                                activePkg = p;
+                            } else if (et == 16 /* SCREEN_NON_INTERACTIVE */ || et == 18 /* KEYGUARD_SHOWN */ || et == 26 /* DEVICE_SHUTDOWN */) {
+                                activePkg = "";
+                                activeStart = 0L;
+                            }
+                        }
+                        if (!activePkg.isEmpty() && activeStart > 0L && now > activeStart) {
+                            continuousSessionMs = now - activeStart;
+                        }
+                    }
+
                     int totalMinutes = (int) (totalForegroundMs / (1000 * 60));
                     int appMinutes = (int) (appMs / (1000 * 60));
+                    int continuousMinutes = (int) (continuousSessionMs / (1000 * 60));
 
                     ret.put("totalScreenTimeMinutes", totalMinutes);
                     ret.put("appUsageTimeMinutes", appMinutes);
-                    ret.put("continuousUsageMinutes", totalMinutes > 0 ? totalMinutes : 0);
+                    ret.put("continuousUsageMinutes", continuousMinutes);
                     ret.put("minutes", totalMinutes);
                     call.resolve(ret);
                     return;
@@ -1215,8 +1612,13 @@ public class AndroidPermissionBridge extends Plugin {
                         for (UsageStats stats : statsList) {
                             if (stats.getTotalTimeInForeground() > 0) {
                                 String pkg = stats.getPackageName();
-                                totalTimeMap.put(pkg, stats.getTotalTimeInForeground());
-                                lastTimeUsedMap.put(pkg, stats.getLastTimeUsed());
+                                Long existingTotal = totalTimeMap.get(pkg);
+                                totalTimeMap.put(pkg, (existingTotal != null ? existingTotal : 0L) + stats.getTotalTimeInForeground());
+                                Long existingLast = lastTimeUsedMap.get(pkg);
+                                long lastUsedVal = stats.getLastTimeUsed();
+                                if (existingLast == null || lastUsedVal > existingLast) {
+                                    lastTimeUsedMap.put(pkg, lastUsedVal);
+                                }
                             }
                         }
                     }
@@ -1261,20 +1663,15 @@ public class AndroidPermissionBridge extends Plugin {
                         long lastUsed = lastTimeUsedMap.containsKey(pkg) ? lastTimeUsedMap.get(pkg) : 0;
                         long contMs = continuousTimeMap.containsKey(pkg) ? continuousTimeMap.get(pkg) : 0;
 
-                        String label = pkg;
-                        try {
-                            ApplicationInfo appInfo = pm.getApplicationInfo(pkg, 0);
-                            CharSequence appLabel = pm.getApplicationLabel(appInfo);
-                            if (appLabel != null && appLabel.length() > 0) {
-                                label = appLabel.toString();
-                            }
-                        } catch (Exception e) {
-                            // Fallback to pkg
-                        }
+                        String label = resolveAppLabel(pm, pkg);
+                        String iconDataUrl = getOrCacheAppIconBase64(pm, pkg);
 
                         JSObject appObj = new JSObject();
                         appObj.put("packageName", pkg);
                         appObj.put("appName", label);
+                        if (iconDataUrl != null && !iconDataUrl.isEmpty()) {
+                            appObj.put("iconDataUrl", iconDataUrl);
+                        }
                         appObj.put("totalUsageMinutesToday", (int) (totalMs / (1000 * 60)));
                         appObj.put("continuousUsageMinutes", (int) (contMs / (1000 * 60)));
                         appObj.put("lastTimeUsed", lastUsed);
@@ -1448,6 +1845,43 @@ public class AndroidPermissionBridge extends Plugin {
         intent.setData(Uri.parse("package:" + context.getPackageName()));
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         context.startActivity(intent);
+    }
+
+    private void openBatteryUsageOrSaverSettings(Context context) {
+        try {
+            Intent powerIntent = new Intent(Intent.ACTION_POWER_USAGE_SUMMARY);
+            powerIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (context.getPackageManager().resolveActivity(powerIntent, PackageManager.MATCH_DEFAULT_ONLY) != null) {
+                context.startActivity(powerIntent);
+                return;
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                Intent saverIntent = new Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS);
+                saverIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                if (context.getPackageManager().resolveActivity(saverIntent, PackageManager.MATCH_DEFAULT_ONLY) != null) {
+                    context.startActivity(saverIntent);
+                    return;
+                }
+            }
+        } catch (Exception ignored) {}
+        openBatteryOptimizationSettings(context);
+    }
+
+    private void openExactAlarmSettings(Context context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
+                intent.setData(Uri.parse("package:" + context.getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                if (context.getPackageManager().resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY) != null) {
+                    context.startActivity(intent);
+                    return;
+                }
+            } catch (Exception ignored) {}
+        }
+        openAppDetailsSettings(context);
     }
 
     private void openVendorAutostartSettings(Context context) {
@@ -1853,6 +2287,327 @@ public class AndroidPermissionBridge extends Plugin {
                 f.delete();
             }
         } catch (Exception ignored) {}
+    }
+
+    // ==========================================
+    // Single-Frame Screen Capture (MediaProjection)
+    // ==========================================
+
+    @PluginMethod
+    public void captureScreenOnce(final PluginCall call) {
+        if (screenCaptureInFlight) {
+            JSObject busy = createResult(false, "上一次单次屏幕查看尚未结束，请稍候");
+            busy.put("cancelled", false);
+            busy.put("source", "android_media_projection");
+            call.resolve(busy);
+            return;
+        }
+        screenCaptureInFlight = true;
+        call.setKeepAlive(true);
+
+        try {
+            ScreenCaptureActivity.startCapture(getContext(), new ScreenCaptureService.CaptureCallback() {
+                @Override
+                public void onSuccess(String dataUrl, int width, int height) {
+                    screenCaptureInFlight = false;
+                    JSObject ok = createResult(true, "已获取单帧屏幕画面");
+                    ok.put("cancelled", false);
+                    ok.put("dataUrl", dataUrl);
+                    ok.put("width", width);
+                    ok.put("height", height);
+                    ok.put("source", "android_media_projection");
+                    call.resolve(ok);
+                }
+
+                @Override
+                public void onFailure(boolean cancelled, String message) {
+                    screenCaptureInFlight = false;
+                    JSObject fail = createResult(false, message != null ? message : "单次屏幕查看失败");
+                    fail.put("cancelled", cancelled);
+                    fail.put("source", "android_media_projection");
+                    call.resolve(fail);
+                }
+            });
+        } catch (Throwable t) {
+            screenCaptureInFlight = false;
+            JSObject err = createResult(false, "调起单次屏幕捕获失败: " + t.getMessage());
+            err.put("cancelled", false);
+            err.put("source", "android_media_projection");
+            call.resolve(err);
+        }
+    }
+
+    // ==========================================
+    // Real External App Launch & System Home Navigation
+    // ==========================================
+
+    @PluginMethod
+    public void openInstalledApp(PluginCall call) {
+        String query = call.getString("packageNameOrName", "");
+        if (query == null || query.trim().isEmpty()) {
+            query = call.getString("packageName", "");
+        }
+        String target = query != null ? query.trim() : "";
+        if (target.isEmpty()) {
+            JSObject err = createResult(false, "未提供需要打开的应用名称或包名");
+            err.put("found", false);
+            call.resolve(err);
+            return;
+        }
+
+        try {
+            Context context = getContext();
+            PackageManager pm = context.getPackageManager();
+            String matchedPackage = null;
+            String matchedAppName = null;
+
+            // 1. Direct package launch check first
+            Intent directLaunch = pm.getLaunchIntentForPackage(target);
+            if (directLaunch != null) {
+                matchedPackage = target;
+                matchedAppName = resolveAppLabel(pm, target);
+            } else {
+                // 2. Match among launcher-capable installed apps
+                Intent mainIntent = new Intent(Intent.ACTION_MAIN, null);
+                mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+                List<ResolveInfo> resolvedList = pm.queryIntentActivities(mainIntent, 0);
+                String lowerTarget = target.toLowerCase(java.util.Locale.ROOT);
+                String partialPkg = null;
+                String partialName = null;
+
+                if (resolvedList != null) {
+                    for (ResolveInfo ri : resolvedList) {
+                        if (ri == null || ri.activityInfo == null) continue;
+                        String pkg = ri.activityInfo.packageName;
+                        if (pkg == null) continue;
+                        CharSequence labelCs = ri.loadLabel(pm);
+                        String label = labelCs != null ? labelCs.toString().trim() : pkg;
+                        String lowerLabel = label.toLowerCase(java.util.Locale.ROOT);
+
+                        if (pkg.equalsIgnoreCase(target) || lowerLabel.equals(lowerTarget)) {
+                            matchedPackage = pkg;
+                            matchedAppName = label;
+                            break;
+                        }
+                        if (partialPkg == null && (lowerLabel.contains(lowerTarget) || pkg.toLowerCase(java.util.Locale.ROOT).contains(lowerTarget))) {
+                            partialPkg = pkg;
+                            partialName = label;
+                        }
+                    }
+                }
+                if (matchedPackage == null && partialPkg != null) {
+                    matchedPackage = partialPkg;
+                    matchedAppName = partialName;
+                }
+            }
+
+            if (matchedPackage == null) {
+                JSObject notFound = createResult(false, "未在手机上找到已安装的可启动应用：" + target);
+                notFound.put("found", false);
+                call.resolve(notFound);
+                return;
+            }
+
+            Intent launchIntent = pm.getLaunchIntentForPackage(matchedPackage);
+            if (launchIntent == null) {
+                JSObject noLauncher = createResult(false, "应用【" + (matchedAppName != null ? matchedAppName : matchedPackage) + "】没有可用的启动入口");
+                noLauncher.put("found", false);
+                noLauncher.put("packageName", matchedPackage);
+                call.resolve(noLauncher);
+                return;
+            }
+
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            context.startActivity(launchIntent);
+
+            JSObject ok = createResult(true, "已真实拉起应用：" + (matchedAppName != null ? matchedAppName : matchedPackage));
+            ok.put("found", true);
+            ok.put("packageName", matchedPackage);
+            ok.put("appName", matchedAppName != null ? matchedAppName : matchedPackage);
+            call.resolve(ok);
+        } catch (Exception e) {
+            Log.e(TAG, "openInstalledApp failed for " + target, e);
+            JSObject fail = createResult(false, "打开应用失败: " + e.getMessage());
+            fail.put("found", false);
+            call.resolve(fail);
+        }
+    }
+
+    @PluginMethod
+    public void goToAndroidHomeScreen(PluginCall call) {
+        try {
+            if (AiAccessibilityService.performHomeGlobalAction()) {
+                JSObject ok = createResult(true, "已通过无障碍 GLOBAL_ACTION_HOME 返回系统主屏幕");
+                ok.put("method", "accessibility_global_home");
+                call.resolve(ok);
+                return;
+            }
+            Intent homeIntent = new Intent(Intent.ACTION_MAIN);
+            homeIntent.addCategory(Intent.CATEGORY_HOME);
+            homeIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(homeIntent);
+            JSObject ok = createResult(true, "已通过 ACTION_MAIN CATEGORY_HOME 返回系统主屏幕");
+            ok.put("method", "action_main_home");
+            call.resolve(ok);
+        } catch (Exception e) {
+            Log.e(TAG, "goToAndroidHomeScreen failed", e);
+            call.resolve(createResult(false, "返回系统主屏幕失败: " + e.getMessage()));
+        }
+    }
+
+    @PluginMethod
+    public void scheduleNativeAlarm(PluginCall call) {
+        try {
+            JSONObject alarmObj = new JSONObject();
+            alarmObj.put("id", call.getString("id", ""));
+            alarmObj.put("aiId", call.getString("aiId", ""));
+            alarmObj.put("aiName", call.getString("aiName", "AI 提醒"));
+            alarmObj.put("title", call.getString("title", ""));
+            alarmObj.put("message", call.getString("message", ""));
+            Long triggerAtMs = call.getLong("triggerAtMs", 0L);
+            alarmObj.put("triggerAtMs", triggerAtMs != null ? triggerAtMs : 0L);
+            alarmObj.put("repeatDaily", Boolean.TRUE.equals(call.getBoolean("repeatDaily", false)));
+            alarmObj.put("actionType", call.getString("actionType", "send_notification"));
+            alarmObj.put("payloadJson", call.getString("payloadJson", "{}"));
+            alarmObj.put("enabled", Boolean.TRUE.equals(call.getBoolean("enabled", true)));
+
+            JSONObject res = ScheduledAlarmManager.scheduleAlarm(getContext(), alarmObj);
+            JSObject ret = new JSObject();
+            ret.put("success", res.optBoolean("success", false));
+            ret.put("exactAlarmGranted", res.optBoolean("exactAlarmGranted", false));
+            ret.put("degraded", res.optBoolean("degraded", false));
+            ret.put("message", res.optString("message", ""));
+            call.resolve(ret);
+        } catch (Exception e) {
+            Log.e(TAG, "scheduleNativeAlarm error", e);
+            JSObject fail = createResult(false, "注册系统闹钟失败: " + e.getMessage());
+            fail.put("exactAlarmGranted", false);
+            fail.put("degraded", true);
+            call.resolve(fail);
+        }
+    }
+
+    @PluginMethod
+    public void cancelNativeAlarm(PluginCall call) {
+        String alarmId = call.getString("alarmId", "");
+        boolean ok = ScheduledAlarmManager.cancelAlarm(getContext(), alarmId);
+        call.resolve(createResult(ok, ok ? "已取消原生系统闹钟" : "未找到或无法取消该闹钟"));
+    }
+
+    @PluginMethod
+    public void getNativeAlarmDiagnostics(PluginCall call) {
+        Context context = getContext();
+        JSObject ret = new JSObject();
+        ret.put("isNativeAndroid", true);
+        ret.put("exactAlarmGranted", ScheduledAlarmManager.canScheduleExactAlarms(context));
+        ret.put("sdkVersion", Build.VERSION.SDK_INT);
+        ret.put("activeCount", ScheduledAlarmManager.listAlarms(context).length());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void consumeFiredNativeAlarms(PluginCall call) {
+        try {
+            JSONArray fired = ScheduledAlarmManager.consumeFiredEvents(getContext());
+            JSArray jsArr = new JSArray();
+            for (int i = 0; i < fired.length(); i++) {
+                JSONObject item = fired.optJSONObject(i);
+                if (item != null) {
+                    jsArr.put(new JSObject(item.toString()));
+                }
+            }
+            JSObject ret = new JSObject();
+            ret.put("events", jsArr);
+            call.resolve(ret);
+        } catch (Exception e) {
+            JSObject ret = new JSObject();
+            ret.put("events", new JSArray());
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void syncAppLockState(PluginCall call) {
+        Context context = getContext();
+        String configJson = call.getString("configJson", "{}");
+        String activeLocksJson = call.getString("activeLocksJson", "[]");
+        AppLockStore.saveConfigJson(context, configJson);
+        AppLockStore.syncActiveLocksJson(context, activeLocksJson);
+        AppLockOverlayController.getInstance(context).attach(context);
+        AppLockOverlayController.getInstance(context).recheckNow();
+
+        JSObject ret = createResult(true, "已同步应用限时锁定状态到原生存储");
+        ret.put("activeCount", AppLockStore.getActiveLocks(context).length());
+        ret.put("canOverlay", AppLockOverlayController.getInstance(context).canDisplayOverlayNow());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void activateNativeAppLock(PluginCall call) {
+        try {
+            Context context = getContext();
+            JSONObject lockObj = new JSONObject();
+            lockObj.put("lockId", call.getString("lockId", ""));
+            lockObj.put("targetPackage", call.getString("targetPackage", ""));
+            lockObj.put("targetAppName", call.getString("targetAppName", ""));
+            lockObj.put("aiId", call.getString("aiId", "default_ai"));
+            lockObj.put("aiName", call.getString("aiName", "AI 助手"));
+            lockObj.put("reason", call.getString("reason", "连续使用时间已超出设定阈值，休息一下吧。"));
+            Long startMs = call.getLong("lockStartTime", System.currentTimeMillis());
+            Long endMs = call.getLong("lockEndTime", System.currentTimeMillis() + 60_000L);
+            lockObj.put("lockStartTime", startMs != null ? startMs : System.currentTimeMillis());
+            lockObj.put("lockEndTime", endMs != null ? endMs : System.currentTimeMillis() + 60_000L);
+            lockObj.put("introPlayed", Boolean.TRUE.equals(call.getBoolean("introPlayed", false)));
+            lockObj.put("earlyUnlockAllowed", Boolean.TRUE.equals(call.getBoolean("earlyUnlockAllowed", true)));
+            lockObj.put("emergencyExitEnabled", Boolean.TRUE.equals(call.getBoolean("emergencyExitEnabled", true)));
+            lockObj.put("emergencyPin", call.getString("emergencyPin", ""));
+
+            AppLockStore.upsertActiveLock(context, lockObj);
+            AppLockOverlayController ctrl = AppLockOverlayController.getInstance(context);
+            ctrl.attach(context);
+            ctrl.recheckNow();
+
+            JSObject ret = createResult(true, "已在原生层激活限时锁定规则");
+            ret.put("canOverlay", ctrl.canDisplayOverlayNow());
+            ret.put("showing", ctrl.isShowingOverlay());
+            call.resolve(ret);
+        } catch (Exception e) {
+            JSObject fail = createResult(false, "激活原生应用锁失败: " + e.getMessage());
+            fail.put("canOverlay", false);
+            call.resolve(fail);
+        }
+    }
+
+    @PluginMethod
+    public void clearNativeAppLock(PluginCall call) {
+        Context context = getContext();
+        String lockId = call.getString("lockId", "");
+        String packageName = call.getString("packageName", "");
+        boolean withAnim = Boolean.TRUE.equals(call.getBoolean("withAnimation", true));
+        AppLockOverlayController ctrl = AppLockOverlayController.getInstance(context);
+        if (withAnim && ctrl.isShowingOverlay()) {
+            ctrl.triggerEarlyUnlockWithAnimation(lockId);
+        } else {
+            if (!lockId.isEmpty()) AppLockStore.removeActiveLockById(context, lockId);
+            if (!packageName.isEmpty()) AppLockStore.removeActiveLockByPackage(context, packageName);
+            ctrl.recheckNow();
+        }
+        call.resolve(createResult(true, "已解除原生应用锁定"));
+    }
+
+    @PluginMethod
+    public void getNativeAppLockStatus(PluginCall call) {
+        Context context = getContext();
+        AppLockOverlayController ctrl = AppLockOverlayController.getInstance(context);
+        JSObject ret = new JSObject();
+        ret.put("isNativeAndroid", true);
+        ret.put("canDisplayOverlay", ctrl.canDisplayOverlayNow());
+        ret.put("accessibilityRunning", AiAccessibilityService.isRunning());
+        ret.put("overlayGranted", checkOverlayGranted(context));
+        ret.put("isShowingOverlay", ctrl.isShowingOverlay());
+        ret.put("currentLockedPackage", ctrl.getCurrentLockedPackage());
+        ret.put("activeCount", AppLockStore.getActiveLocks(context).length());
+        call.resolve(ret);
     }
 
     private JSObject createResult(boolean success, String message) {

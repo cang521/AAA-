@@ -6,6 +6,10 @@ import { isExplicitUserFreeIntent, parseUserBusyPauseIntent } from '../proactive
 import { getAiArchiveConfig, recallArchivedHistory } from '../chatArchiveDb';
 import { searchAiMemoryChunks } from '../aiMemoryVaultDb';
 import { systemNativeService } from '../systemNativeService';
+import { deviceContextManager } from '../agent/DeviceContextManager';
+import { permissionManager } from '../agent/PermissionManager';
+import { screenViewPipeline } from '../agent/ScreenViewPipeline';
+import { navigationExecutor, NavigationTarget } from '../agent/NavigationExecutor';
 import { deviceService } from '../deviceService';
 import { apiFetch } from '../localBackend';
 import { getCompactActiveLifeEventsForPrompt, applyLifeStatePatchFromReply } from '../lifeState/lifeStateStore';
@@ -164,8 +168,8 @@ export async function executeAiReplyTask(
     conversationHistory
   );
 
-  // Parallel pre-tasks including weather & menstrual context evaluation
-  const [historyResult, archiveResult, vaultRecall, weatherInfo, menstrualInfo] = await Promise.all([
+  // Parallel pre-tasks including weather, menstrual, and permission-gated device context evaluation
+  const [historyResult, archiveResult, vaultRecall, weatherInfo, menstrualInfo, deviceContextForAi] = await Promise.all([
     shouldRecallChatHistory
       ? recallCharacterMemories(activeCharacter.id, task.combinedUserText, 4).catch(() => ({
           recalledText: '',
@@ -190,6 +194,7 @@ export async function executeAiReplyTask(
       : Promise.resolve({ recalledText: '', matchedChunks: [], matchedFileNames: [], durationMs: 0 }),
     evaluateWeatherContext(activeCharacter.id, task.combinedUserText, permissions),
     evaluateMenstrualContext(activeCharacter.id, task.combinedUserText, permissions),
+    deviceContextManager.getContextForAi(activeCharacter.id).catch(() => ({ aiId: activeCharacter.id })),
   ]);
 
   let combinedRecalledMemories = historyResult.recalledText || '';
@@ -298,6 +303,9 @@ export async function executeAiReplyTask(
       : undefined;
 
   const proactiveActivityContext = buildAiSelfProactiveContext(activeCharacter.id);
+  const aiPermissionContext = permissionManager.buildAiPermissionPromptContext(activeCharacter.id);
+  const screenViewCheck = screenViewPipeline.getPermissionStatusForAi(activeCharacter.id);
+  const navCapability = navigationExecutor.getPermissionSummaryForAi(activeCharacter.id);
 
   // Send single unified request to chat API (reply + memoryOperations + lifeStatePatch + temporary DND)
   if (onStatusChange) await onStatusChange('generating');
@@ -315,12 +323,29 @@ export async function executeAiReplyTask(
       contextMetrics: contextProtection.metrics,
       crossChannelTransitionContext,
       proactiveActivityContext: proactiveActivityContext || undefined,
+      aiPermissionContext: aiPermissionContext || undefined,
+      screenViewCapability: {
+        allowed: screenViewCheck.allowed,
+        requiresAsk: screenViewCheck.requiresAsk,
+        blockedReason: screenViewCheck.blockedReason,
+      },
+      navigationCapability: navCapability,
       recalledMemoriesSummary: combinedRecalledMemories || undefined,
       userProfile,
       systemTime: systemNativeService.getRealSystemTime().summaryString,
       locationCity: weatherInfo?.city,
       menstrualInfo,
       weatherInfo,
+      deviceContextForAi,
+      realDeviceContext:
+        deviceContextForAi && 'battery' in deviceContextForAi && deviceContextForAi.battery
+          ? {
+              batteryLevel: deviceContextForAi.battery.level,
+              isCharging: deviceContextForAi.battery.isCharging,
+              isPowerSaveMode: deviceContextForAi.battery.isPowerSaveMode,
+              locationCity: weatherInfo?.city,
+            }
+          : undefined,
       devicesSummary,
       memosSummary: compactMemosSummary,
       activeLifeEvents: compactActiveLifeEvents,
@@ -570,6 +595,137 @@ export async function executeAiReplyTask(
       const imgMsg = buildGeneratedImageMessage(generateImageActions[idx], idx);
       await saveChatMessage(imgMsg);
       void generateImageForMessage(imgMsg);
+    }
+  }
+
+  // Handle explicit single-frame screen_view action if AI requested it
+  const screenViewAction = Array.isArray(data.actions)
+    ? data.actions.find((act: any) => act && act.type === 'screen_view')
+    : null;
+  if (screenViewAction && !task.isReroll) {
+    try {
+      const screenRes = await screenViewPipeline.captureAndAnalyzeScreenOnce({
+        aiId: activeCharacter.id,
+        aiName: activeCharacter.name,
+        trigger: screenViewAction.reason || effectiveUserMessage.slice(0, 60) || '聊天请求查看屏幕',
+        customPrompt: screenViewAction.prompt,
+        source: '微信聊天-AI单次屏幕查看',
+      });
+
+      if (screenRes.success && screenRes.description) {
+        const followupRes = await apiFetch('/api/gemini/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            character: activeCharacter,
+            userMessage: effectiveUserMessage || '[已完成单次屏幕查看]',
+            conversationHistory: [
+              ...contextProtection.rawMessages.slice(-20),
+              {
+                id: `screen_ctx_${Date.now()}`,
+                characterId: activeCharacter.id,
+                sender: 'ai',
+                text: cleanRawText || '我看一下你当前的屏幕。',
+                timestamp: Date.now(),
+              },
+            ],
+            screenViewObservation: {
+              description: screenRes.description,
+              detectedText: screenRes.detectedText,
+              scene: screenRes.scene,
+              objects: screenRes.objects,
+            },
+            userProfile,
+            systemTime: systemNativeService.getRealSystemTime().summaryString,
+            permissions,
+            apiConfig,
+            structuredUnifiedReply: true,
+            includeMemoryExtraction: false,
+            includeLifeStateExtraction: false,
+          }),
+        });
+        const followupData = await followupRes.json().catch(() => null);
+        const followupMsgs: string[] = Array.isArray(followupData?.messages)
+          ? followupData.messages.map((m: unknown) => (typeof m === 'string' ? sanitizeReplyText(m) : '')).filter(Boolean)
+          : followupData?.text
+          ? [sanitizeReplyText(followupData.text)]
+          : [`我刚才看了一眼屏幕：${screenRes.description}`];
+
+        const followupTurnId = `turn_screen_${activeCharacter.id}_${Date.now()}`;
+        for (let idx = 0; idx < followupMsgs.length; idx++) {
+          const msg: ChatMessage = {
+            id: `msg_scr_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+            characterId: activeCharacter.id,
+            sender: 'ai',
+            text: followupMsgs[idx],
+            messageType: 'text',
+            timestamp: Date.now() + idx * 15,
+            turnId: followupTurnId,
+            turnBubbleIndex: idx,
+            turnTotalBubbles: followupMsgs.length,
+            innerThought: idx === 0 ? sanitizeUnifiedTextField(followupData?.innerThought) || undefined : undefined,
+            reasoningSummary:
+              idx === 0 ? sanitizeUnifiedTextField(followupData?.reasoningSummary) || undefined : undefined,
+          };
+          await saveChatMessage(msg);
+        }
+      } else if (screenRes.error) {
+        const noticeMsg: ChatMessage = {
+          id: `msg_scr_err_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          characterId: activeCharacter.id,
+          sender: 'ai',
+          text: `（未能完成屏幕查看：${screenRes.error}）`,
+          messageType: 'text',
+          timestamp: Date.now() + 20,
+          turnId: `turn_screen_err_${Date.now()}`,
+        };
+        await saveChatMessage(noticeMsg);
+      }
+    } catch (scrErr: any) {
+      console.warn('[AiReplyExecutor] screen_view execution error:', scrErr);
+    }
+  }
+
+  // Handle explicit navigation actions returned in this turn
+  if (!task.isReroll && Array.isArray(data.actions)) {
+    const navActions = data.actions.filter(
+      (act: any) =>
+        act &&
+        (act.type === 'navigate_app' ||
+          act.type === 'open_external_app' ||
+          act.type === 'open_battery_settings' ||
+          act.type === 'go_home_screen')
+    );
+    for (const navAct of navActions) {
+      let target: NavigationTarget | null = null;
+      if (navAct.type === 'navigate_app' && navAct.appId) {
+        target = { type: 'internal_app', appId: String(navAct.appId).trim() };
+      } else if (navAct.type === 'open_external_app' && navAct.packageNameOrName) {
+        target = { type: 'external_app', packageNameOrName: String(navAct.packageNameOrName).trim() };
+      } else if (navAct.type === 'open_battery_settings') {
+        target = { type: 'battery_settings' };
+      } else if (navAct.type === 'go_home_screen') {
+        target = { type: 'home_screen' };
+      }
+      if (!target) continue;
+      const navRes = await navigationExecutor.executeNavigation({
+        aiId: activeCharacter.id,
+        aiName: activeCharacter.name,
+        target,
+        trigger: navAct.reason || effectiveUserMessage.slice(0, 60) || '微信对话触发页面跳转',
+        userRequested: true,
+      });
+      if (!navRes.success) {
+        await saveChatMessage({
+          id: `msg_nav_err_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          characterId: activeCharacter.id,
+          sender: 'ai',
+          text: `（跳转未完成：${navRes.message}）`,
+          messageType: 'text',
+          timestamp: Date.now() + 25,
+          turnId: `turn_nav_err_${Date.now()}`,
+        });
+      }
     }
   }
 

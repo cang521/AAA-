@@ -27,6 +27,7 @@ public final class ProactiveBackgroundStore {
     private static final String KEY_PENDING_INBOX = "pending_inbox_json";
     private static final String KEY_PENDING_API_LOGS = "pending_api_logs_json";
     private static final String KEY_PENDING_ACTIVITY_LOGS = "pending_activity_logs_json";
+    private static final String KEY_PENDING_BG_EVALUATIONS = "pending_bg_evaluations_json";
     private static final String KEY_EXECUTED_MSG_IDS = "executed_message_ids_json";
     private static final String KEY_EXECUTED_STEP_IDS = "executed_step_ids_json";
     private static final String KEY_HANDLED_EVENT_IDS = "handled_event_ids_json";
@@ -529,6 +530,7 @@ public final class ProactiveBackgroundStore {
                 result.put("messages", queue);
                 result.put("apiLogs", new JSONArray(sp.getString(KEY_PENDING_API_LOGS, "[]")));
                 result.put("activityLogs", new JSONArray(sp.getString(KEY_PENDING_ACTIVITY_LOGS, "[]")));
+                result.put("backgroundEvaluations", new JSONArray(sp.getString(KEY_PENDING_BG_EVALUATIONS, "[]")));
                 result.put("pausedUntil", sp.getLong(KEY_NATIVE_PAUSED_UNTIL, 0L));
                 result.put("pauseReason", sp.getString(KEY_NATIVE_PAUSE_REASON, ""));
                 String pauseStateRaw = sp.getString(KEY_NATIVE_PAUSE_STATE, null);
@@ -549,11 +551,34 @@ public final class ProactiveBackgroundStore {
                     .putString(KEY_PENDING_INBOX, "[]")
                     .putString(KEY_PENDING_API_LOGS, "[]")
                     .putString(KEY_PENDING_ACTIVITY_LOGS, "[]")
+                    .putString(KEY_PENDING_BG_EVALUATIONS, "[]")
                     .commit();
             } catch (Exception e) {
                 Log.w(TAG, "drainPendingInbox error: " + e.getClass().getSimpleName());
             }
             return result;
+        }
+    }
+
+    public static boolean enqueuePendingBgEvaluation(Context context, JSONObject evalObj) {
+        if (context == null || evalObj == null) return false;
+        synchronized (LOCK) {
+            try {
+                SharedPreferences sp = prefs(context);
+                JSONArray queue = new JSONArray(sp.getString(KEY_PENDING_BG_EVALUATIONS, "[]"));
+                queue.put(evalObj);
+                JSONArray trimmed = queue;
+                if (queue.length() > 200) {
+                    trimmed = new JSONArray();
+                    for (int i = queue.length() - 200; i < queue.length(); i++) {
+                        trimmed.put(queue.optJSONObject(i));
+                    }
+                }
+                return sp.edit().putString(KEY_PENDING_BG_EVALUATIONS, trimmed.toString()).commit();
+            } catch (Exception e) {
+                Log.w(TAG, "enqueuePendingBgEvaluation failed: " + e.getClass().getSimpleName());
+                return false;
+            }
         }
     }
 

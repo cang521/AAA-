@@ -85,6 +85,7 @@ export interface ProactiveDispatchParams extends GateCheckParams {
   intent?: string;
   generatedAt?: number;
   skipTypingDelay?: boolean;
+  notifySystem?: boolean;
 }
 
 export interface ProactiveDispatchResult {
@@ -552,7 +553,9 @@ class ProactiveGateService {
         params.proposedText,
         params.contextSummary || `【触发类型: ${params.triggerType}】${params.eventId}`,
         {
-          notifySystem: Boolean(settings.systemNotificationsEnabled),
+          notifySystem: typeof params.notifySystem === 'boolean'
+            ? params.notifySystem
+            : Boolean(settings.systemNotificationsEnabled),
           triggerSource: params.triggerType,
           triggerType: params.triggerType,
           eventId: params.eventId,

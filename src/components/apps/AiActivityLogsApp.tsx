@@ -24,6 +24,12 @@ import {
   ActivityEventType,
 } from '../../lib/agent/types';
 import { activityLogger, ACTIVITY_LOGS_STORAGE_KEY } from '../../lib/agent/ActivityLogger';
+import {
+  backgroundEvaluationStore,
+  BackgroundEvaluationRecord,
+  BackgroundEvaluationDecision,
+  BG_EVAL_STORAGE_KEY,
+} from '../../lib/agent/BackgroundEvaluationStore';
 import { loadCharacters } from '../../lib/storage';
 import { AiCharacter } from '../../types';
 
@@ -85,7 +91,9 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
   onBackToLauncher,
   onOpenPermissions,
 }) => {
+  const [activeSection, setActiveSection] = useState<'audit' | 'evaluations'>('audit');
   const [logs, setLogs] = useState<AiActivityLog[]>([]);
+  const [bgEvaluations, setBgEvaluations] = useState<BackgroundEvaluationRecord[]>([]);
   const [characters, setCharacters] = useState<AiCharacter[]>([]);
   const [selectedLog, setSelectedLog] = useState<AiActivityLog | null>(null);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
@@ -93,6 +101,7 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
   // Filters
   const [dateFilter, setDateFilter] = useState<'today' | '3days' | 'all'>('today');
   const [statusFilter, setStatusFilter] = useState<StatusFilterKey>('all');
+  const [evalDecisionFilter, setEvalDecisionFilter] = useState<BackgroundEvaluationDecision | 'ALL'>('ALL');
   const [aiFilter, setAiFilter] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -101,20 +110,29 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
     setCharacters(loadCharacters());
     activityLogger.reloadFromStorage();
     setLogs(activityLogger.getAllLogs());
+    backgroundEvaluationStore.reloadFromStorage();
+    setBgEvaluations(backgroundEvaluationStore.getRecords());
 
     const unsub = activityLogger.subscribe(() => {
       setLogs(activityLogger.getAllLogs());
+    });
+    const unsubEval = backgroundEvaluationStore.subscribe(() => {
+      setBgEvaluations(backgroundEvaluationStore.getRecords());
     });
 
     const onStorage = (e: StorageEvent) => {
       if (e.key === ACTIVITY_LOGS_STORAGE_KEY) {
         activityLogger.reloadFromStorage();
       }
+      if (e.key === BG_EVAL_STORAGE_KEY) {
+        backgroundEvaluationStore.reloadFromStorage();
+      }
     };
     window.addEventListener('storage', onStorage);
 
     return () => {
       unsub();
+      unsubEval();
       window.removeEventListener('storage', onStorage);
     };
   }, []);
@@ -277,9 +295,28 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
   };
 
   const handleClearByUser = () => {
-    activityLogger.clearAllLogsByUser();
+    if (activeSection === 'evaluations') {
+      backgroundEvaluationStore.clearByUser();
+    } else {
+      activityLogger.clearAllLogsByUser();
+    }
     setShowClearConfirm(false);
   };
+
+  const filteredEvaluations = bgEvaluations.filter((rec) => {
+    if (aiFilter !== 'all' && rec.aiId !== aiFilter) return false;
+    if (evalDecisionFilter !== 'ALL' && rec.decision !== evalDecisionFilter) return false;
+    if (searchQuery.trim()) {
+      const q = searchQuery.toLowerCase();
+      const hit =
+        rec.aiName.toLowerCase().includes(q) ||
+        rec.decision.toLowerCase().includes(q) ||
+        (rec.skipOrRejectReason || '').toLowerCase().includes(q) ||
+        rec.contextTypesUsed.join(' ').toLowerCase().includes(q);
+      if (!hit) return false;
+    }
+    return true;
+  });
 
   return (
     <div className="relative w-full h-full flex flex-col bg-zinc-950 text-white font-sans overflow-hidden select-none">
@@ -323,37 +360,68 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
         </div>
       </div>
 
-      {/* Audit Banner & Today Statistics */}
+      {/* Section Switcher + Audit Banner & Today Statistics */}
       <div className="p-3 bg-zinc-900/60 border-b border-zinc-800/60 shrink-0 space-y-2.5">
+        <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-zinc-950 border border-zinc-800 text-xs">
+          <button
+            onClick={() => setActiveSection('audit')}
+            className={`py-1.5 rounded-lg font-medium transition ${
+              activeSection === 'audit'
+                ? 'bg-indigo-600/30 text-indigo-200 border border-indigo-500/40'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            行为审计日志 ({logs.length})
+          </button>
+          <button
+            onClick={() => setActiveSection('evaluations')}
+            className={`py-1.5 rounded-lg font-medium transition ${
+              activeSection === 'evaluations'
+                ? 'bg-indigo-600/30 text-indigo-200 border border-indigo-500/40'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            后台评估记录 ({bgEvaluations.length})
+          </button>
+        </div>
+
         <div className="p-2.5 rounded-2xl bg-zinc-900 border border-zinc-800 text-[11px] text-zinc-300 leading-relaxed space-y-1">
           <div className="flex items-center gap-1.5 font-semibold text-indigo-300">
             <ShieldCheck className="w-3.5 h-3.5" />
-            <span>真实主动行为审计（无虚构示例数据）</span>
+            <span>
+              {activeSection === 'evaluations'
+                ? '后台关怀评估审计（含跳过/拦截/触发全记录）'
+                : '真实主动行为审计（无虚构示例数据）'}
+            </span>
           </div>
           <p className="text-[10px] text-zinc-400">
-            仅记录 AI 主动发起、定时追问、前台/后台巡检拦截及权限变更；普通聊天不混入，被前置拦截的尝试均标注「未调用API｜Token消耗0」。
+            {activeSection === 'evaluations'
+              ? '记录每次后台服务、WorkManager 或前台评估周期中各 AI 角色的决策依据、使用的上下文权限范围及真实执行结果。'
+              : '仅记录 AI 主动发起、定时追问、前台/后台巡检拦截及权限变更；普通聊天不混入，被前置拦截的尝试均标注「未调用API｜Token消耗0」。'}
           </p>
         </div>
 
         {/* Today Audit Statistics Row */}
-        <div className="grid grid-cols-4 gap-1.5 text-center">
-          <div className="p-2 rounded-xl bg-zinc-900 border border-zinc-800">
-            <div className="text-xs font-mono font-bold text-zinc-100">{todayLogs.length}</div>
-            <div className="text-[9px] text-zinc-400 mt-0.5">今日记录</div>
+        {activeSection === 'audit' && (
+          <div className="grid grid-cols-4 gap-1.5 text-center">
+            <div className="p-2 rounded-xl bg-zinc-900 border border-zinc-800">
+              <div className="text-xs font-mono font-bold text-zinc-100">{todayLogs.length}</div>
+              <div className="text-[9px] text-zinc-400 mt-0.5">今日记录</div>
+            </div>
+            <div className="p-2 rounded-xl bg-zinc-900 border border-emerald-500/20">
+              <div className="text-xs font-mono font-bold text-emerald-400">{successCount}</div>
+              <div className="text-[9px] text-emerald-300 mt-0.5">已发送</div>
+            </div>
+            <div className="p-2 rounded-xl bg-zinc-900 border border-rose-500/20">
+              <div className="text-xs font-mono font-bold text-rose-400">{blockedCount}</div>
+              <div className="text-[9px] text-rose-300 mt-0.5">被拦截</div>
+            </div>
+            <div className="p-2 rounded-xl bg-zinc-900 border border-amber-500/20">
+              <div className="text-xs font-mono font-bold text-amber-300">{failedOrDeferredCount}</div>
+              <div className="text-[9px] text-amber-300 mt-0.5">失败/暂缓</div>
+            </div>
           </div>
-          <div className="p-2 rounded-xl bg-zinc-900 border border-emerald-500/20">
-            <div className="text-xs font-mono font-bold text-emerald-400">{successCount}</div>
-            <div className="text-[9px] text-emerald-300 mt-0.5">已发送</div>
-          </div>
-          <div className="p-2 rounded-xl bg-zinc-900 border border-rose-500/20">
-            <div className="text-xs font-mono font-bold text-rose-400">{blockedCount}</div>
-            <div className="text-[9px] text-rose-300 mt-0.5">被拦截</div>
-          </div>
-          <div className="p-2 rounded-xl bg-zinc-900 border border-amber-500/20">
-            <div className="text-xs font-mono font-bold text-amber-300">{failedOrDeferredCount}</div>
-            <div className="text-[9px] text-amber-300 mt-0.5">失败/暂缓</div>
-          </div>
-        </div>
+        )}
 
         {/* Filter Controls */}
         <div className="space-y-2">
@@ -361,94 +429,205 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
             <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
             <StableTextInput
               type="text"
-              placeholder="搜索角色、原因、eventId / requestId / messageId..."
+              placeholder={
+                activeSection === 'evaluations'
+                  ? '搜索角色、决策结果、上下文类型或跳过原因...'
+                  : '搜索角色、原因、eventId / requestId / messageId...'
+              }
               value={searchQuery}
               onValueChange={setSearchQuery}
               className="w-full h-8 pl-8 pr-3 rounded-xl bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-indigo-500"
             />
           </div>
 
-          {/* Status Filter Row */}
-          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar text-[10px]">
-            {(
-              [
-                { key: 'all', label: '全部状态' },
-                { key: 'success', label: '成功' },
-                { key: 'blocked', label: '被拦截' },
-                { key: 'failed', label: '失败' },
-                { key: 'deferred', label: '暂缓' },
-              ] as Array<{ key: StatusFilterKey; label: string }>
-            ).map((opt) => (
-              <button
-                key={opt.key}
-                onClick={() => setStatusFilter(opt.key)}
-                className={`px-2.5 py-1 rounded-lg border transition shrink-0 ${
-                  statusFilter === opt.key
-                    ? 'bg-indigo-600/30 border-indigo-500/60 text-indigo-200 font-medium'
-                    : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          {activeSection === 'audit' ? (
+            <>
+              {/* Status Filter Row */}
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar text-[10px]">
+                {(
+                  [
+                    { key: 'all', label: '全部状态' },
+                    { key: 'success', label: '成功' },
+                    { key: 'blocked', label: '被拦截' },
+                    { key: 'failed', label: '失败' },
+                    { key: 'deferred', label: '暂缓' },
+                  ] as Array<{ key: StatusFilterKey; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.key}
+                    onClick={() => setStatusFilter(opt.key)}
+                    className={`px-2.5 py-1 rounded-lg border transition shrink-0 ${
+                      statusFilter === opt.key
+                        ? 'bg-indigo-600/30 border-indigo-500/60 text-indigo-200 font-medium'
+                        : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
 
-          {/* Date, AI, Type Filters */}
-          <div className="flex items-center justify-between gap-1 text-[10px]">
-            <div className="flex rounded-lg bg-zinc-950 p-0.5 border border-zinc-800">
-              <button
-                onClick={() => setDateFilter('today')}
-                className={`px-2 py-1 rounded-md transition ${dateFilter === 'today' ? 'bg-zinc-800 text-indigo-300 font-medium' : 'text-zinc-400'}`}
+              {/* Date, AI, Type Filters */}
+              <div className="flex items-center justify-between gap-1 text-[10px]">
+                <div className="flex rounded-lg bg-zinc-950 p-0.5 border border-zinc-800">
+                  <button
+                    onClick={() => setDateFilter('today')}
+                    className={`px-2 py-1 rounded-md transition ${dateFilter === 'today' ? 'bg-zinc-800 text-indigo-300 font-medium' : 'text-zinc-400'}`}
+                  >
+                    今天
+                  </button>
+                  <button
+                    onClick={() => setDateFilter('3days')}
+                    className={`px-2 py-1 rounded-md transition ${dateFilter === '3days' ? 'bg-zinc-800 text-indigo-300 font-medium' : 'text-zinc-400'}`}
+                  >
+                    近3天
+                  </button>
+                  <button
+                    onClick={() => setDateFilter('all')}
+                    className={`px-2 py-1 rounded-md transition ${dateFilter === 'all' ? 'bg-zinc-800 text-indigo-300 font-medium' : 'text-zinc-400'}`}
+                  >
+                    全部
+                  </button>
+                </div>
+
+                <select
+                  value={aiFilter}
+                  onChange={(e) => setAiFilter(e.target.value)}
+                  className="h-7 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-[10px] text-zinc-300 focus:outline-none"
+                >
+                  <option value="all">全部 AI</option>
+                  {characters.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={typeFilter}
+                  onChange={(e) => setTypeFilter(e.target.value)}
+                  className="h-7 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-[10px] text-zinc-300 focus:outline-none"
+                >
+                  <option value="all">全部类型</option>
+                  <option value="PROACTIVE_MESSAGE">主动消息</option>
+                  <option value="PERMISSION_CHANGED">权限变更</option>
+                  <option value="ACTION_REQUEST">动作请求</option>
+                  <option value="PERMISSION_CHECK">权限检查</option>
+                  <option value="CAPABILITY_CHECK">能力检测</option>
+                  <option value="DIAGNOSTIC">环境诊断</option>
+                </select>
+              </div>
+            </>
+          ) : (
+            <div className="flex items-center justify-between gap-2 text-[10px]">
+              <select
+                value={aiFilter}
+                onChange={(e) => setAiFilter(e.target.value)}
+                className="h-7 flex-1 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-[10px] text-zinc-300 focus:outline-none"
               >
-                今天
-              </button>
-              <button
-                onClick={() => setDateFilter('3days')}
-                className={`px-2 py-1 rounded-md transition ${dateFilter === '3days' ? 'bg-zinc-800 text-indigo-300 font-medium' : 'text-zinc-400'}`}
+                <option value="all">全部 AI</option>
+                {characters.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={evalDecisionFilter}
+                onChange={(e) => setEvalDecisionFilter(e.target.value as any)}
+                className="h-7 flex-1 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-[10px] text-zinc-300 focus:outline-none"
               >
-                近3天
-              </button>
-              <button
-                onClick={() => setDateFilter('all')}
-                className={`px-2 py-1 rounded-md transition ${dateFilter === 'all' ? 'bg-zinc-800 text-indigo-300 font-medium' : 'text-zinc-400'}`}
-              >
-                全部
-              </button>
+                <option value="ALL">全部决策结果</option>
+                <option value="TRIGGER_CARE">触发关怀 (TRIGGER_CARE)</option>
+                <option value="TRIGGER_MESSAGE">触发消息 (TRIGGER_MESSAGE)</option>
+                <option value="BLOCKED">权限/Gate拦截 (BLOCKED)</option>
+                <option value="WAIT">暂缓等待 (WAIT)</option>
+                <option value="SKIP">无事件跳过 (SKIP)</option>
+                <option value="FAILED">执行失败 (FAILED)</option>
+              </select>
             </div>
-
-            <select
-              value={aiFilter}
-              onChange={(e) => setAiFilter(e.target.value)}
-              className="h-7 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-[10px] text-zinc-300 focus:outline-none"
-            >
-              <option value="all">全部 AI</option>
-              {characters.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-
-            <select
-              value={typeFilter}
-              onChange={(e) => setTypeFilter(e.target.value)}
-              className="h-7 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-[10px] text-zinc-300 focus:outline-none"
-            >
-              <option value="all">全部类型</option>
-              <option value="PROACTIVE_MESSAGE">主动消息</option>
-              <option value="PERMISSION_CHANGED">权限变更</option>
-              <option value="ACTION_REQUEST">动作请求</option>
-              <option value="PERMISSION_CHECK">权限检查</option>
-              <option value="CAPABILITY_CHECK">能力检测</option>
-              <option value="DIAGNOSTIC">环境诊断</option>
-            </select>
-          </div>
+          )}
         </div>
       </div>
 
       {/* Main Activity Log List */}
       <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
-        {filteredLogs.length === 0 ? (
+        {activeSection === 'evaluations' ? (
+          filteredEvaluations.length === 0 ? (
+            <div className="py-16 text-center space-y-2">
+              <FileText className="w-8 h-8 text-zinc-600 mx-auto" />
+              <p className="text-xs text-zinc-400">暂无后台评估记录</p>
+              <p className="text-[10px] text-zinc-500">触发真实后台巡检或主动关怀评估后，此处将显示真实记录</p>
+            </div>
+          ) : (
+            filteredEvaluations.map((rec) => {
+              const sourceLabel =
+                rec.source === 'android_service'
+                  ? 'Android 守护服务'
+                  : rec.source === 'workmanager'
+                  ? 'Android WorkManager'
+                  : '前台巡检周期';
+              const decisionTone =
+                rec.decision === 'TRIGGER_CARE' || rec.decision === 'TRIGGER_MESSAGE'
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                  : rec.decision === 'BLOCKED'
+                  ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                  : rec.decision === 'FAILED'
+                  ? 'bg-orange-500/15 text-orange-300 border-orange-500/30'
+                  : rec.decision === 'WAIT'
+                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                  : 'bg-zinc-800 text-zinc-300 border-zinc-700';
+              return (
+                <div
+                  key={rec.id}
+                  className="p-3 rounded-2xl bg-zinc-900 border border-zinc-800/80 space-y-2 text-[11px]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-xs font-semibold text-zinc-100">{rec.aiName}</span>
+                      <span className={`px-2 py-0.5 rounded-md border text-[10px] font-mono ${decisionTone}`}>
+                        {rec.decision}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 text-[9px]">
+                        {sourceLabel}
+                      </span>
+                    </div>
+                    <span className="text-[10px] text-zinc-500 font-mono shrink-0">
+                      {new Date(rec.evaluatedAt).toLocaleString()}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
+                    <span className="text-zinc-500">上下文范围:</span>
+                    {rec.contextTypesUsed.length > 0 ? (
+                      rec.contextTypesUsed.map((ctx) => (
+                        <span
+                          key={ctx}
+                          className="px-1.5 py-0.5 rounded bg-zinc-950 border border-zinc-800 text-indigo-300 font-mono"
+                        >
+                          {ctx}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="text-zinc-500">无（已阻止读取）</span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                    <span>是否触发: {rec.triggered ? '是' : '否'}</span>
+                    <span>执行结果: {rec.executionResult}</span>
+                  </div>
+
+                  {rec.skipOrRejectReason && (
+                    <div className="p-2 rounded-xl bg-zinc-950 border border-zinc-800 text-[10px] text-zinc-300 leading-relaxed">
+                      原因: {rec.skipOrRejectReason}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )
+        ) : filteredLogs.length === 0 ? (
           <div className="py-16 text-center space-y-2">
             <FileText className="w-8 h-8 text-zinc-600 mx-auto" />
             <p className="text-xs text-zinc-400">暂无符合筛选条件的真实活动记录</p>

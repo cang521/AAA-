@@ -48,8 +48,8 @@ export const AI_PERMISSION_ITEMS: AiPermissionItemDef[] = [
   {
     id: 'battery_network',
     category: 'basic_sense',
-    name: '感知手机电量与网络状态',
-    description: '感知当前电池电量、充电状态、Wi-Fi/蜂窝网络连接',
+    name: '感知手机电量',
+    description: '感知当前电池电量、充电状态与省电模式',
     defaultLevel: 'ALLOW',
     isSensitive: false,
   },
@@ -115,6 +115,15 @@ export const AI_PERMISSION_ITEMS: AiPermissionItemDef[] = [
     name: '辅助点击与外部 App 控制 (Phase 2)',
     description: '通过无障碍服务辅助点击、滑动或输入',
     defaultLevel: 'DENY',
+    requiredCapabilityId: 'accessibility',
+    isSensitive: true,
+  },
+  {
+    id: 'app_time_limit',
+    category: 'ui_control',
+    name: '限制指定App的使用时间',
+    description: '在指定第三方App超时使用后先聊天劝导并实施限时锁定遮罩',
+    defaultLevel: 'ASK',
     requiredCapabilityId: 'accessibility',
     isSensitive: true,
   },
@@ -665,6 +674,59 @@ class PermissionManager {
   public getMyAvailableActions(aiId: string): string[] {
     const view = this.getMyPermissions(aiId);
     return view ? view.allowedActions : [];
+  }
+
+  /**
+   * Build permission-change awareness prompt strictly isolated to this AI character.
+   * Returns empty string when `allowAwarePermissionChanges === false`.
+   */
+  public buildAiPermissionPromptContext(aiId: string): string {
+    this.syncWithExistingCharacters();
+    const config = this.aiConfigs[aiId];
+    if (!config || !config.allowAwarePermissionChanges) {
+      return '';
+    }
+
+    const view = this.getMyPermissions(aiId);
+    if (!view) return '';
+
+    const allowLabels: string[] = [];
+    const askLabels: string[] = [];
+    const denyLabels: string[] = [];
+
+    AI_PERMISSION_ITEMS.forEach((item) => {
+      const level = view.permissions[item.id] || 'DENY';
+      const capReady = item.requiredCapabilityId
+        ? view.systemCapabilities[item.requiredCapabilityId] === 'GRANTED' ||
+          view.systemCapabilities[item.requiredCapabilityId] === 'TEMPORARY'
+        : true;
+      const capHint = item.requiredCapabilityId && !capReady ? '(系统能力未授权)' : '';
+      if (level === 'ALLOW' && capReady) {
+        allowLabels.push(`${item.name}`);
+      } else if (level === 'ASK') {
+        askLabels.push(`${item.name}${capHint}`);
+      } else {
+        denyLabels.push(`${item.name}${level === 'ALLOW' && !capReady ? '(你被设为允许但系统未就绪)' : ''}`);
+      }
+    });
+
+    const recentChangesLines = view.recentPermissionChanges.slice(0, 5).map((ev) => {
+      const t = new Date(ev.timestamp).toLocaleString();
+      return `- [${t}] 「${ev.permissionName}」: ${ev.oldValue} → ${ev.newValue}`;
+    });
+
+    return [
+      `【🔐 角色自身手机权限认知（仅限 ${config.aiName} 本人，严禁窥探或提及他人权限）】:`,
+      `- 全局静默状态（今天别管我）：${view.doNotDisturbActive ? '已开启（除当前被动回消息外，所有主动感知/主动消息/跳转/提醒均被暂停）' : '未开启'}`,
+      `- 当前场景模式：${view.currentSceneRules.sceneName}`,
+      `- 你当前【已授权可用】的权限：${allowLabels.length > 0 ? allowLabels.join('、') : '无'}`,
+      `- 你当前【每次需询问用户】的权限：${askLabels.length > 0 ? askLabels.join('、') : '无'}`,
+      `- 你当前【被禁止或系统未就绪】的权限：${denyLabels.length > 0 ? denyLabels.join('、') : '无'}`,
+      recentChangesLines.length > 0
+        ? `- 用户近期对你进行的权限调整记录：\n${recentChangesLines.join('\n')}`
+        : `- 近期权限调整记录：暂无新变更`,
+      `【权限遵守铁律】：你只能知道自己的权限。若某项权限被禁止或系统未授权，你不得假装自己已经看到或执行了它，只能在话题合适时自然表达理解或礼貌询问，绝不可尝试绕过。`,
+    ].join('\n');
   }
 
   // ==========================================

@@ -75,8 +75,12 @@ import { initAllAiMemoryVaults } from './lib/aiMemoryVaultDb';
 import { checkAndRunScheduledArchives, startContinuousArchiveProtection } from './lib/chatArchiveDb';
 import { InPhoneAskDialog } from './components/agent/InPhoneAskDialog';
 import { InPhoneNotificationBanner } from './components/agent/InPhoneNotificationBanner';
+import { AppLockOverlayModal } from './components/agent/AppLockOverlayModal';
 import { agentOrchestrator } from './lib/agent/AgentOrchestrator';
+import { scheduledWakeupStore } from './lib/agent/ScheduledWakeupStore';
+import { appLockManager, OverlayViewState } from './lib/agent/AppLockManager';
 import { proactiveScheduler } from './lib/proactive/ProactiveScheduler';
+import { proactiveEngine } from './lib/proactive/proactiveEngine';
 import { aiReplyTaskManager } from './lib/aiReply/AiReplyTaskManager';
 import { groupReplyTaskManager } from './lib/group/GroupReplyTaskManager';
 import { initCrossChannelRecovery } from './lib/crossChannel/crossChannelExecutor';
@@ -266,6 +270,7 @@ export function App() {
   // Phase 2: Agent Orchestration states
   const [activeAskPrompt, setActiveAskPrompt] = useState<AgentAskPrompt | null>(null);
   const [activeNotification, setActiveNotification] = useState<InPhoneNotification | null>(null);
+  const [activeAppLockOverlay, setActiveAppLockOverlay] = useState<OverlayViewState | null>(null);
 
   const navigateToWechatChat = useCallback((aiId: string) => {
     const targetId = (aiId || '').trim();
@@ -314,7 +319,16 @@ export function App() {
 
     const handleAiNavigateApp = (e: Event) => {
       const appId = String((e as CustomEvent<{ appId?: string }>).detail?.appId || '').trim();
-      if (appId) setActiveAppId(appId);
+      if (!appId) return;
+      if (appId === '__home__') {
+        setActiveAppId(null);
+        return;
+      }
+      if (securityStatusRef.current === 'LOCKED' || securityStatusRef.current === 'LOADING_SECURITY') {
+        setPendingNavigation({ appId });
+      } else {
+        setActiveAppId(appId);
+      }
     };
     window.addEventListener('ai_navigate_app', handleAiNavigateApp);
 
@@ -348,6 +362,18 @@ export function App() {
   // Subscribe to Agent Orchestrator & Start Background Proactive Scheduler
   useEffect(() => {
     proactiveScheduler.start();
+    const stopWakeupLoop = scheduledWakeupStore.startSchedulerLoop();
+    const stopAppLockMonitor = appLockManager.startMonitoring();
+    const unsubLockOverlay = appLockManager.subscribeOverlay((ov) => {
+      setActiveAppLockOverlay(ov);
+    });
+
+    const handleScheduledBgCare = () => {
+      void proactiveEngine.checkAndTriggerProactiveMessages().catch((err) => {
+        console.warn('[App] scheduled_wakeup_background_care check warning:', err);
+      });
+    };
+    window.addEventListener('scheduled_wakeup_background_care', handleScheduledBgCare);
 
     const unsubAsk = agentOrchestrator.subscribeAskPrompt((prompt) => {
       setActiveAskPrompt(prompt);
@@ -373,6 +399,10 @@ export function App() {
     });
 
     return () => {
+      stopWakeupLoop();
+      stopAppLockMonitor();
+      unsubLockOverlay();
+      window.removeEventListener('scheduled_wakeup_background_care', handleScheduledBgCare);
       unsubAsk();
       unsubNotif();
       unsubChars();
@@ -1018,6 +1048,15 @@ export function App() {
         {/* In-Phone Native Style ASK Handshake Dialog */}
         {activeAskPrompt && (
           <InPhoneAskDialog prompt={activeAskPrompt} />
+        )}
+
+        {/* Timed App Lock Overlay Modal (separate from floating_bubble) */}
+        {activeAppLockOverlay && (
+          <AppLockOverlayModal
+            overlayState={activeAppLockOverlay}
+            onGoToChat={(aiId) => navigateToWechatChat(aiId)}
+            onGoHome={() => setActiveAppId(null)}
+          />
         )}
       </PhoneContainer>
     </div>

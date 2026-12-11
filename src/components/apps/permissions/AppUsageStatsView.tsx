@@ -17,9 +17,13 @@ import {
   Eye,
   EyeOff,
   AlertTriangle,
+  BatteryCharging,
+  Battery,
+  Activity,
 } from 'lucide-react';
 import { AppUsageDetail, AppUsageMonitoringConfig } from '../../../types';
 import { androidPermissionBridgeClient } from '../../../lib/agent/AndroidPermissionBridgeClient';
+import { deviceContextManager, DeviceDiagnosticsSnapshot } from '../../../lib/agent/DeviceContextManager';
 import { loadFromStorage, saveToStorage } from '../../../lib/storage';
 import { PressableButton, ElasticToggle } from '../../ui/interaction';
 import { StableTextInput } from '../../common/StableTextInput';
@@ -34,6 +38,7 @@ export const AppUsageStatsView: React.FC<AppUsageStatsViewProps> = ({ onBack }) 
   const [hasUsagePermission, setHasUsagePermission] = useState<boolean | null>(null);
   const [isNative, setIsNative] = useState<boolean>(false);
   const [appList, setAppList] = useState<AppUsageDetail[]>([]);
+  const [diagSnapshot, setDiagSnapshot] = useState<DeviceDiagnosticsSnapshot | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(null);
 
@@ -56,6 +61,13 @@ export const AppUsageStatsView: React.FC<AppUsageStatsViewProps> = ({ onBack }) 
     setIsLoading(true);
     const native = androidPermissionBridgeClient.isNativeAndroid();
     setIsNative(native);
+
+    try {
+      const snapshot = await deviceContextManager.getDiagnosticsSnapshot(true);
+      setDiagSnapshot(snapshot);
+    } catch (e) {
+      console.warn('[AppUsageStatsView] Error fetching device diagnostics:', e);
+    }
 
     if (native) {
       try {
@@ -233,6 +245,127 @@ export const AppUsageStatsView: React.FC<AppUsageStatsViewProps> = ({ onBack }) 
           </span>
         </div>
 
+        {/* Live Foreground App & Battery Diagnostics Cards */}
+        {diagSnapshot && (
+          <div className="grid grid-cols-1 gap-2.5">
+            {/* Foreground App Real-time Card */}
+            <div className="p-3.5 rounded-2xl bg-white dark:bg-zinc-900 border border-sky-100 dark:border-zinc-800 shadow-xs space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-900 dark:text-zinc-100 flex items-center gap-1.5">
+                  <Activity className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                  <span>当前前台应用实时读取</span>
+                </span>
+                <span className="text-[10px] font-mono text-slate-400 dark:text-zinc-500">
+                  {lastRefreshedAt ? new Date(lastRefreshedAt).toLocaleTimeString() : '--'}
+                </span>
+              </div>
+
+              {diagSnapshot.foregroundApp.available ? (
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2.5">
+                    {diagSnapshot.foregroundApp.iconDataUrl ? (
+                      <img
+                        src={diagSnapshot.foregroundApp.iconDataUrl}
+                        alt={diagSnapshot.foregroundApp.appName || ''}
+                        className="w-9 h-9 rounded-xl object-cover border border-sky-100 dark:border-zinc-700 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-9 h-9 rounded-xl bg-sky-100 dark:bg-zinc-800 text-sky-700 dark:text-sky-300 font-bold text-xs flex items-center justify-center shrink-0">
+                        {(diagSnapshot.foregroundApp.appName || 'A').slice(0, 1)}
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-bold text-slate-900 dark:text-zinc-100 truncate">
+                        {diagSnapshot.foregroundApp.appName}
+                      </div>
+                      <div className="text-[10px] text-slate-400 dark:text-zinc-500 font-mono truncate">
+                        {diagSnapshot.foregroundApp.packageName}
+                      </div>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300 text-[10px] font-bold shrink-0">
+                      {diagSnapshot.foregroundApp.source || 'usage_stats'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 text-[10px]">
+                    <div className="p-2 rounded-xl bg-sky-50/70 dark:bg-zinc-800/70">
+                      <span className="text-slate-400 dark:text-zinc-500 block">本次连续</span>
+                      <span className="font-bold text-slate-800 dark:text-zinc-200">
+                        {diagSnapshot.foregroundApp.continuousUsageMinutes || 0} 分钟
+                        {(diagSnapshot.foregroundApp.continuousUsageSeconds || 0) < 120
+                          ? ` (${diagSnapshot.foregroundApp.continuousUsageSeconds || 0}秒)`
+                          : ''}
+                      </span>
+                    </div>
+                    <div className="p-2 rounded-xl bg-slate-50 dark:bg-zinc-800/70">
+                      <span className="text-slate-400 dark:text-zinc-500 block">该应用今日</span>
+                      <span className="font-bold text-slate-800 dark:text-zinc-200">
+                        {formatMinutes(diagSnapshot.foregroundApp.todayTotalMinutes || 0)}
+                      </span>
+                    </div>
+                    <div className="p-2 rounded-xl bg-slate-50 dark:bg-zinc-800/70">
+                      <span className="text-slate-400 dark:text-zinc-500 block">今日总亮屏</span>
+                      <span className="font-bold text-slate-800 dark:text-zinc-200">
+                        {formatMinutes(diagSnapshot.foregroundApp.todayScreenTimeMinutes || 0)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-zinc-800/60 border border-slate-200 dark:border-zinc-700/60 text-[11px] text-slate-600 dark:text-zinc-400 space-y-1">
+                  <div className="font-bold text-slate-700 dark:text-zinc-200">
+                    暂未获取到真实前台 App ({diagSnapshot.foregroundApp.unavailableReason || 'UNAVAILABLE'})
+                  </div>
+                  <p className="text-[10px]">
+                    {diagSnapshot.foregroundApp.message || '请确认已授予使用情况访问权限或无障碍服务，或安装 Android APK 真机查看。'}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* Battery Real-time Card */}
+            <div className="p-3.5 rounded-2xl bg-white dark:bg-zinc-900 border border-sky-100 dark:border-zinc-800 shadow-xs space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-900 dark:text-zinc-100 flex items-center gap-1.5">
+                  {diagSnapshot.battery.isCharging ? (
+                    <BatteryCharging className="w-4 h-4 text-emerald-500" />
+                  ) : (
+                    <Battery className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                  )}
+                  <span>手机电池实时读取</span>
+                </span>
+                <span className="text-[10px] font-mono text-slate-400 dark:text-zinc-500">
+                  来源: {diagSnapshot.battery.source || 'unknown'}
+                </span>
+              </div>
+
+              {diagSnapshot.battery.isSupported ? (
+                <div className="flex items-center justify-between text-xs pt-0.5">
+                  <span className="font-bold text-slate-800 dark:text-zinc-100">
+                    当前电量 {diagSnapshot.battery.level}% ·{' '}
+                    {diagSnapshot.battery.isCharging
+                      ? `充电中 (${(diagSnapshot.battery.pluggedType || 'ac').toUpperCase()})`
+                      : '未充电'}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                      diagSnapshot.battery.isPowerSaveMode
+                        ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                        : 'bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-zinc-300'
+                    }`}
+                  >
+                    {diagSnapshot.battery.isPowerSaveMode ? '省电模式已开启' : '正常供电模式'}
+                  </span>
+                </div>
+              ) : (
+                <p className="text-[10px] text-amber-700 dark:text-amber-300">
+                  当前环境无法读取硬件电量 ({diagSnapshot.battery.unavailableReason || 'UNSUPPORTED'})，系统不伪造假电量。
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Permission Status & Jump Control Banner */}
         <div
           className={`p-3.5 rounded-2xl border transition shadow-xs space-y-2.5 ${
@@ -409,9 +542,17 @@ export const AppUsageStatsView: React.FC<AppUsageStatsViewProps> = ({ onBack }) 
               >
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-sky-400 to-blue-600 text-white font-bold text-sm flex items-center justify-center shrink-0 shadow-xs">
-                      {app.appName ? app.appName.slice(0, 1) : 'A'}
-                    </div>
+                    {app.iconDataUrl ? (
+                      <img
+                        src={app.iconDataUrl}
+                        alt={app.appName}
+                        className="w-10 h-10 rounded-2xl object-cover border border-sky-100 dark:border-zinc-700 shrink-0 shadow-xs"
+                      />
+                    ) : (
+                      <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-sky-400 to-blue-600 text-white font-bold text-sm flex items-center justify-center shrink-0 shadow-xs">
+                        {app.appName ? app.appName.slice(0, 1) : 'A'}
+                      </div>
+                    )}
 
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">

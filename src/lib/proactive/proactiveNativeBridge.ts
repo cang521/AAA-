@@ -30,6 +30,8 @@ import { mutateCharactersAtomic } from '../characterPersistence';
 import { getRecentChatMessages, hasChatMessage, saveChatMessage } from '../chatDb';
 import { permissionManager } from '../agent/PermissionManager';
 import { activityLogger } from '../agent/ActivityLogger';
+import { backgroundEvaluationStore } from '../agent/BackgroundEvaluationStore';
+import { getAiMemoryChunks } from '../aiMemoryVaultDb';
 import { getLifeEventsSync } from '../lifeState/lifeStateStore';
 import { aiReplyTaskManager } from '../aiReply/AiReplyTaskManager';
 import { getAllOfflineAiIds } from '../offline/offlineInteractionState';
@@ -66,6 +68,14 @@ interface ProactiveBackgroundPluginInterface {
     pausedUntil?: number;
     pauseReason?: string;
   }>;
+  startBackgroundService(): Promise<{ running: boolean; message?: string }>;
+  stopBackgroundService(): Promise<{ running: boolean; message?: string }>;
+  getBackgroundServiceStatus(): Promise<{
+    running: boolean;
+    lastHeartbeatAt?: number;
+    lastInspectionAt?: number;
+    lastInspectionSummary?: string;
+  }>;
 }
 
 const ProactiveBackground = registerPlugin<ProactiveBackgroundPluginInterface>('ProactiveBackground');
@@ -79,6 +89,15 @@ export interface NativeWorkerStatus {
   lastInspectionSummary: string;
   pausedUntil?: number;
   pauseReason?: string;
+}
+
+export interface NativeBackgroundServiceStatus {
+  isAndroidNative: boolean;
+  running: boolean;
+  lastHeartbeatAt: number;
+  lastInspectionAt: number;
+  lastInspectionSummary: string;
+  message?: string;
 }
 
 let syncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -158,13 +177,25 @@ export async function syncProactiveStateToNative(opts?: {
     const lifeEvents = getLifeEventsSync({ status: ['pending', 'ongoing', 'waiting'] });
 
     const aiPermissions: Record<string, string> = {};
+    const aiContextCarePermissions: Record<string, string> = {};
+    const aiBackgroundDecisionPermissions: Record<string, string> = {};
+    const aiBatteryPermissions: Record<string, string> = {};
+    const aiAppAwarenessPermissions: Record<string, string> = {};
     const thinkingAiIds: string[] = [];
     const leanCharacters: any[] = [];
 
     for (const ch of characters) {
-      const aiCfg = permissionManager.getAiConfig(ch.id);
-      const perm = aiCfg?.permissions?.['proactive_chat'] || 'ALLOW';
-      aiPermissions[ch.id] = perm;
+      const proactivePerm = permissionManager.checkAiPermission(ch.id, 'proactive_chat');
+      const contextCarePerm = permissionManager.checkAiPermission(ch.id, 'context_care');
+      const bgDecisionPerm = permissionManager.checkAiPermission(ch.id, 'background_ai_decision');
+      const batteryPerm = permissionManager.checkAiPermission(ch.id, 'battery_network');
+      const appAwarenessPerm = permissionManager.checkAiPermission(ch.id, 'app_awareness');
+
+      aiPermissions[ch.id] = proactivePerm;
+      aiContextCarePermissions[ch.id] = contextCarePerm;
+      aiBackgroundDecisionPermissions[ch.id] = bgDecisionPerm;
+      aiBatteryPermissions[ch.id] = batteryPerm;
+      aiAppAwarenessPermissions[ch.id] = appAwarenessPerm;
 
       if (aiReplyTaskManager.isCharacterThinking(ch.id)) {
         thinkingAiIds.push(ch.id);
@@ -179,6 +210,28 @@ export async function syncProactiveStateToNative(opts?: {
         isProactive: Boolean(m.isProactive),
       }));
 
+      // Strictly isolate long-term memories to ch.id ONLY, and omit completely if context_care === DENY
+      let leanMemories: string[] = [];
+      let vaultSummary = '';
+      if (contextCarePerm !== 'DENY') {
+        leanMemories = (ch.memories || [])
+          .slice(-10)
+          .map((m) => String(m || '').slice(0, 140))
+          .filter(Boolean);
+        try {
+          const chunks = await getAiMemoryChunks(ch.id);
+          if (chunks.length > 0) {
+            vaultSummary = chunks
+              .slice(-4)
+              .map((c) => `${c.fileName}: ${(c.text || '').replace(/\s+/g, ' ').slice(0, 80)}`)
+              .join('；')
+              .slice(0, 360);
+          }
+        } catch {
+          vaultSummary = '';
+        }
+      }
+
       leanCharacters.push({
         id: ch.id,
         name: ch.name,
@@ -186,6 +239,8 @@ export async function syncProactiveStateToNative(opts?: {
         personality: (ch.personality || '').slice(0, 200),
         relationship: (ch.relationship || '').slice(0, 100),
         modelName: ch.modelConfig?.modelName || '',
+        memories: leanMemories,
+        vaultSummary,
         recentMessages: leanMsgs,
       });
     }
@@ -217,6 +272,10 @@ export async function syncProactiveStateToNative(opts?: {
       quotaExhaustedUntil: runtimeState.quotaExhaustedUntil || 0,
       userName: userProfile?.name || '用户',
       aiPermissions,
+      aiContextCarePermissions,
+      aiBackgroundDecisionPermissions,
+      aiBatteryPermissions,
+      aiAppAwarenessPermissions,
       thinkingAiIds,
       offlineAiIds: getAllOfflineAiIds(),
       characters: leanCharacters,
@@ -308,11 +367,14 @@ export async function drainAndMergeNativeInbox(): Promise<{
     const inboxMessages: ChatMessage[] = Array.isArray(payload.messages) ? payload.messages : [];
     const nativeApiLogs: ApiLog[] = Array.isArray(payload.apiLogs) ? payload.apiLogs : [];
     const nativeActivityLogs: any[] = Array.isArray(payload.activityLogs) ? payload.activityLogs : [];
+    const nativeBgEvaluations: any[] = Array.isArray(payload.backgroundEvaluations)
+      ? payload.backgroundEvaluations
+      : [];
     const unreadDeltaByChar = new Map<string, number>();
     let mergedCount = 0;
 
-    // Native WorkManager calls the provider while WebView is closed. Merge those
-    // durable records (API logs + AI activity logs) idempotently before processing messages.
+    // Native WorkManager / Foreground Service calls the provider while WebView is closed. Merge those
+    // durable records (API logs + AI activity logs + background evaluations) idempotently before processing messages.
     for (const nativeLog of nativeApiLogs) {
       if (!nativeLog || !nativeLog.id || !nativeLog.appName) continue;
       persistApiLog(nativeLog);
@@ -320,6 +382,10 @@ export async function drainAndMergeNativeInbox(): Promise<{
 
     if (nativeActivityLogs.length > 0) {
       activityLogger.importNativeActivityLogs(nativeActivityLogs);
+    }
+
+    if (nativeBgEvaluations.length > 0) {
+      backgroundEvaluationStore.importNativeEvaluations(nativeBgEvaluations);
     }
 
     // 1. Idempotently write background messages into ChatDB IndexedDB
@@ -519,3 +585,84 @@ export async function getNativeWorkerStatus(): Promise<NativeWorkerStatus> {
     };
   }
 }
+
+export async function startBackgroundEvaluationService(): Promise<{
+  running: boolean;
+  message: string;
+}> {
+  if (!isAndroidNativeRuntime()) {
+    return {
+      running: false,
+      message: 'Web 预览环境不支持 Android 前台保活服务，需安装 Android APK',
+    };
+  }
+  try {
+    await syncProactiveStateToNative();
+    const res = await ProactiveBackground.startBackgroundService();
+    return {
+      running: Boolean(res?.running),
+      message: res?.message || (res?.running ? 'Android 后台评估服务已启动' : '未能启动后台评估服务'),
+    };
+  } catch (e: any) {
+    return {
+      running: false,
+      message: e?.message || '启动 Android 后台评估服务失败',
+    };
+  }
+}
+
+export async function stopBackgroundEvaluationService(): Promise<{
+  running: boolean;
+  message: string;
+}> {
+  if (!isAndroidNativeRuntime()) {
+    return {
+      running: false,
+      message: 'Web 预览环境无运行中的 Android 原生后台服务',
+    };
+  }
+  try {
+    const res = await ProactiveBackground.stopBackgroundService();
+    return {
+      running: Boolean(res?.running),
+      message: res?.message || 'Android 后台评估服务已停止',
+    };
+  } catch (e: any) {
+    return {
+      running: false,
+      message: e?.message || '停止 Android 后台评估服务失败',
+    };
+  }
+}
+
+export async function getBackgroundEvaluationServiceStatus(): Promise<NativeBackgroundServiceStatus> {
+  if (!isAndroidNativeRuntime()) {
+    const rt = loadProactiveRuntimeState();
+    return {
+      isAndroidNative: false,
+      running: false,
+      lastHeartbeatAt: 0,
+      lastInspectionAt: rt.lastGlobalCheckAt || 0,
+      lastInspectionSummary: '当前为 Web 预览环境（Android 前台服务需真机 APK）',
+    };
+  }
+  try {
+    const res = await ProactiveBackground.getBackgroundServiceStatus();
+    return {
+      isAndroidNative: true,
+      running: Boolean(res?.running),
+      lastHeartbeatAt: res?.lastHeartbeatAt || 0,
+      lastInspectionAt: res?.lastInspectionAt || 0,
+      lastInspectionSummary: res?.lastInspectionSummary || '等待首次后台巡检',
+    };
+  } catch {
+    return {
+      isAndroidNative: true,
+      running: false,
+      lastHeartbeatAt: 0,
+      lastInspectionAt: 0,
+      lastInspectionSummary: '查询 Android 后台评估服务状态失败',
+    };
+  }
+}
+

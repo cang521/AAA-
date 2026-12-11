@@ -28,6 +28,11 @@ import {
   History,
   FileText,
   Lock,
+  Battery,
+  BatteryCharging,
+  Activity,
+  BarChart3,
+  AlarmClock,
 } from 'lucide-react';
 import {
   CapabilityStatus,
@@ -56,6 +61,22 @@ import {
   NotificationDiagnostics,
 } from '../../lib/agent/AndroidPermissionBridgeClient';
 import { nativeNotificationService } from '../../lib/NativeNotificationService';
+import {
+  deviceContextManager,
+  DeviceDiagnosticsSnapshot,
+} from '../../lib/agent/DeviceContextManager';
+import {
+  getBackgroundEvaluationServiceStatus,
+  getNativeWorkerStatus,
+  startBackgroundEvaluationService,
+  stopBackgroundEvaluationService,
+  NativeBackgroundServiceStatus,
+  NativeWorkerStatus,
+} from '../../lib/proactive/proactiveNativeBridge';
+import { AppUsageStatsView } from './permissions/AppUsageStatsView';
+import { ScheduledWakeupView } from './permissions/ScheduledWakeupView';
+import { AppLockSettingsView } from './permissions/AppLockSettingsView';
+import { screenViewPipeline, ScreenViewResult } from '../../lib/agent/ScreenViewPipeline';
 
 interface AiPermissionsAppProps {
   onBackToLauncher: () => void;
@@ -66,6 +87,9 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
   onBackToLauncher,
   onOpenActivityLogs,
 }) => {
+  // Sub-view navigation inside AI Permissions
+  const [subView, setSubView] = useState<'main' | 'usage_stats' | 'wakeups' | 'app_locks'>('main');
+
   // Tabs: 1. 系统权限, 2. AI权限, 3. 场景规则
   const [activeTab, setActiveTab] = useState<'system' | 'ai' | 'scene'>('system');
 
@@ -80,12 +104,19 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
   const [apkRequirementCap, setApkRequirementCap] = useState<SystemCapabilityDef | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [notifDiag, setNotifDiag] = useState<NotificationDiagnostics | null>(null);
+  const [deviceDiag, setDeviceDiag] = useState<DeviceDiagnosticsSnapshot | null>(null);
+  const [isRefreshingDeviceDiag, setIsRefreshingDeviceDiag] = useState(false);
   const [lastNotifTestResult, setLastNotifTestResult] = useState<{
     code: string;
     message: string;
     success: boolean;
   } | null>(null);
   const [isSendingTestNotif, setIsSendingTestNotif] = useState(false);
+  const [bgServiceStatus, setBgServiceStatus] = useState<NativeBackgroundServiceStatus | null>(null);
+  const [bgWorkerStatus, setBgWorkerStatus] = useState<NativeWorkerStatus | null>(null);
+  const [isTogglingBgService, setIsTogglingBgService] = useState(false);
+  const [isTestingScreenView, setIsTestingScreenView] = useState(false);
+  const [screenTestResult, setScreenTestResult] = useState<ScreenViewResult | null>(null);
 
   // AI independent permissions state
   const [characters, setCharacters] = useState<AiCharacter[]>([]);
@@ -118,11 +149,17 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
     // Auto-check real permissions on mount
     systemCapabilityManager.recheckAll();
     androidPermissionBridgeClient.getNotificationDiagnostics().then(setNotifDiag).catch(() => {});
+    deviceContextManager.getDiagnosticsSnapshot(true).then(setDeviceDiag).catch(() => {});
+    getBackgroundEvaluationServiceStatus().then(setBgServiceStatus).catch(() => {});
+    getNativeWorkerStatus().then(setBgWorkerStatus).catch(() => {});
 
     // Recheck immediately when user returns to app from Android Settings
     const handleFocusReturn = () => {
       systemCapabilityManager.recheckAll();
       androidPermissionBridgeClient.getNotificationDiagnostics().then(setNotifDiag).catch(() => {});
+      deviceContextManager.getDiagnosticsSnapshot(true).then(setDeviceDiag).catch(() => {});
+      getBackgroundEvaluationServiceStatus().then(setBgServiceStatus).catch(() => {});
+      getNativeWorkerStatus().then(setBgWorkerStatus).catch(() => {});
     };
     window.addEventListener('focus', handleFocusReturn);
 
@@ -145,12 +182,75 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
     triggerToast(next ? '已开启【今天别管我】静默模式' : '已关闭【今天别管我】，恢复原有权限');
   };
 
+  const handleRefreshDeviceDiag = async () => {
+    setIsRefreshingDeviceDiag(true);
+    try {
+      const snap = await deviceContextManager.getDiagnosticsSnapshot(true);
+      setDeviceDiag(snap);
+    } finally {
+      setIsRefreshingDeviceDiag(false);
+    }
+  };
+
+  const handleRefreshBgStatus = async () => {
+    const [svc, wrk] = await Promise.all([
+      getBackgroundEvaluationServiceStatus().catch(() => null),
+      getNativeWorkerStatus().catch(() => null),
+    ]);
+    if (svc) setBgServiceStatus(svc);
+    if (wrk) setBgWorkerStatus(wrk);
+  };
+
+  const handleToggleBgService = async () => {
+    setIsTogglingBgService(true);
+    try {
+      const currentlyRunning = Boolean(bgServiceStatus?.running);
+      const res = currentlyRunning
+        ? await stopBackgroundEvaluationService()
+        : await startBackgroundEvaluationService();
+      triggerToast(res.message);
+      await handleRefreshBgStatus();
+    } finally {
+      setIsTogglingBgService(false);
+    }
+  };
+
+  const handleTestScreenView = async () => {
+    setIsTestingScreenView(true);
+    try {
+      const targetAi = characters.find((c) => c.id === selectedAiId) || characters[0];
+      const result = await screenViewPipeline.captureAndAnalyzeScreenOnce({
+        aiId: targetAi?.id || 'system_screen_test',
+        aiName: targetAi?.name || '系统诊断',
+        trigger: '权限中心单次屏幕查看与识别测试',
+        source: 'AI权限中心-单次屏幕查看诊断',
+      });
+      setScreenTestResult(result);
+      triggerToast(
+        result.success
+          ? '单次屏幕查看与识别成功，临时画面已销毁'
+          : result.error || '未能完成屏幕查看测试'
+      );
+      await systemCapabilityManager.recheckAll();
+    } finally {
+      setIsTestingScreenView(false);
+    }
+  };
+
   const handleRecheckAll = async () => {
     setIsCheckingAll(true);
     triggerToast('正在读取系统底层真实权限状态...');
     await systemCapabilityManager.recheckAll();
-    const diag = await androidPermissionBridgeClient.getNotificationDiagnostics().catch(() => null);
+    const [diag, devSnap, svc, wrk] = await Promise.all([
+      androidPermissionBridgeClient.getNotificationDiagnostics().catch(() => null),
+      deviceContextManager.getDiagnosticsSnapshot(true).catch(() => null),
+      getBackgroundEvaluationServiceStatus().catch(() => null),
+      getNativeWorkerStatus().catch(() => null),
+    ]);
     if (diag) setNotifDiag(diag);
+    if (devSnap) setDeviceDiag(devSnap);
+    if (svc) setBgServiceStatus(svc);
+    if (wrk) setBgWorkerStatus(wrk);
     setIsCheckingAll(false);
     triggerToast('系统真实权限检测已完成');
   };
@@ -271,6 +371,39 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
   // Currently selected AI Character
   const currentAi = characters.find((c) => c.id === selectedAiId) || characters[0];
   const currentAiConfig = currentAi ? aiConfigs[currentAi.id] : null;
+
+  if (subView === 'usage_stats') {
+    return (
+      <AppUsageStatsView
+        onBack={() => {
+          setSubView('main');
+          void handleRefreshDeviceDiag();
+        }}
+      />
+    );
+  }
+
+  if (subView === 'wakeups') {
+    return (
+      <ScheduledWakeupView
+        onBack={() => {
+          setSubView('main');
+          void systemCapabilityManager.recheckAll();
+        }}
+      />
+    );
+  }
+
+  if (subView === 'app_locks') {
+    return (
+      <AppLockSettingsView
+        onBack={() => {
+          setSubView('main');
+          void systemCapabilityManager.recheckAll();
+        }}
+      />
+    );
+  }
 
   return (
     <div className="relative w-full h-full flex flex-col bg-white dark:bg-zinc-950 text-[#243040] dark:text-white font-sans overflow-hidden select-none">
@@ -436,9 +569,76 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
         {/* ========================================== */}
         {activeTab === 'system' && (
           <div className="space-y-3">
+            {/* Live Battery + Foreground App + Usage Stats Diagnostic Panel */}
+            <div className="p-3 rounded-2xl bg-[#F7FBFF] dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800 space-y-2 shadow-2xs">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[#243040] dark:text-zinc-100">
+                  <Activity className="w-4 h-4 text-[#59B6E8] dark:text-indigo-400" />
+                  <span>设备实时感知诊断（电量 / 前台应用）</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={handleRefreshDeviceDiag}
+                    disabled={isRefreshingDeviceDiag}
+                    className="px-2 py-1 rounded-lg bg-white dark:bg-zinc-800 border border-[#D9EAF7] dark:border-zinc-700 text-[10px] font-medium text-[#5B6B7C] dark:text-zinc-300 hover:bg-[#EAF7FF] dark:hover:bg-zinc-700 transition cursor-pointer flex items-center gap-1"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isRefreshingDeviceDiag ? 'animate-spin' : ''}`} />
+                    <span>刷新读取</span>
+                  </button>
+                  <button
+                    onClick={() => setSubView('usage_stats')}
+                    className="px-2.5 py-1 rounded-lg bg-[#59B6E8] hover:bg-[#40A4DC] dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white text-[10px] font-bold transition cursor-pointer flex items-center gap-1"
+                  >
+                    <BarChart3 className="w-3 h-3" />
+                    <span>使用时长统计</span>
+                  </button>
+                  <button
+                    onClick={() => setSubView('app_locks')}
+                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-800 border border-[#9DD8F5] dark:border-indigo-500/40 text-[#0369A1] dark:text-indigo-300 hover:bg-[#EAF7FF] dark:hover:bg-zinc-700 text-[10px] font-bold transition cursor-pointer flex items-center gap-1"
+                  >
+                    <Lock className="w-3 h-3" />
+                    <span>限时锁屏</span>
+                  </button>
+                </div>
+              </div>
+
+              {deviceDiag ? (
+                <div className="grid grid-cols-1 gap-1.5 text-[10px]">
+                  <div className="p-2 rounded-xl bg-white dark:bg-zinc-950/70 border border-[#D9EAF7] dark:border-zinc-800 flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-medium text-[#243040] dark:text-zinc-200">
+                      {deviceDiag.battery.isCharging ? (
+                        <BatteryCharging className="w-3.5 h-3.5 text-emerald-500" />
+                      ) : (
+                        <Battery className="w-3.5 h-3.5 text-[#59B6E8] dark:text-indigo-400" />
+                      )}
+                      {deviceDiag.battery.isSupported
+                        ? `电量 ${deviceDiag.battery.level}% · ${deviceDiag.battery.isCharging ? `充电中 (${(deviceDiag.battery.pluggedType || 'ac').toUpperCase()})` : '未充电'}${deviceDiag.battery.isPowerSaveMode ? ' · 省电模式' : ''}`
+                        : `电量读取受限 (${deviceDiag.battery.unavailableReason || 'UNSUPPORTED'})`}
+                    </span>
+                    <span className="font-mono text-[#5B6B7C] dark:text-zinc-500 shrink-0">
+                      {deviceDiag.battery.source || 'web'}
+                    </span>
+                  </div>
+
+                  <div className="p-2 rounded-xl bg-white dark:bg-zinc-950/70 border border-[#D9EAF7] dark:border-zinc-800 flex items-center justify-between gap-2">
+                    <span className="truncate font-medium text-[#243040] dark:text-zinc-200">
+                      {deviceDiag.foregroundApp.available
+                        ? `前台: ${deviceDiag.foregroundApp.appName} (${deviceDiag.foregroundApp.packageName}) · 本次连续 ${deviceDiag.foregroundApp.continuousUsageMinutes || 0}m · 今日 ${deviceDiag.foregroundApp.todayTotalMinutes || 0}m`
+                        : `前台读取未就绪 (${deviceDiag.foregroundApp.unavailableReason || 'UNAVAILABLE'})`}
+                    </span>
+                    <span className="font-mono text-[#5B6B7C] dark:text-zinc-500 shrink-0">
+                      {deviceDiag.foregroundApp.source || 'none'}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">正在读取真实设备状态...</p>
+              )}
+            </div>
+
             <div className="px-1 flex items-center justify-between text-[11px] text-[#5B6B7C] dark:text-zinc-400 font-medium">
               <span>Android 原生能力与宿主硬件环境对接清单</span>
-              <span>14 项核心能力</span>
+              <span>{SYSTEM_CAPABILITIES_LIST.length} 项核心能力</span>
             </div>
 
             <div className="space-y-2.5">
@@ -526,6 +726,118 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                       </div>
                     )}
 
+                    {/* Live Background Evaluation Service & WorkManager Diagnostics */}
+                    {cap.id === 'background_execution' && (
+                      <div className="p-2.5 rounded-xl bg-[#F7FBFF] dark:bg-zinc-950/80 border border-[#D9EAF7] dark:border-zinc-800 space-y-2 text-[10px]">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="font-bold text-[#243040] dark:text-zinc-200">
+                            后台评估守护服务状态
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <PressableButton
+                              onClick={handleRefreshBgStatus}
+                              className="px-2 py-1 rounded-lg bg-white dark:bg-zinc-800 border border-[#D9EAF7] dark:border-zinc-700 text-[#5B6B7C] dark:text-zinc-300 text-[10px] font-medium cursor-pointer"
+                            >
+                              刷新状态
+                            </PressableButton>
+                            <PressableButton
+                              onClick={handleToggleBgService}
+                              disabled={isTogglingBgService}
+                              className={`px-2.5 py-1 rounded-lg text-white font-bold text-[10px] cursor-pointer disabled:opacity-60 ${
+                                bgServiceStatus?.running
+                                  ? 'bg-rose-500 hover:bg-rose-600'
+                                  : 'bg-[#59B6E8] hover:bg-[#40A4DC] dark:bg-indigo-600 dark:hover:bg-indigo-500'
+                              }`}
+                            >
+                              {bgServiceStatus?.running ? '停止后台守护' : '启动后台评估服务'}
+                            </PressableButton>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-1 text-[#5B6B7C] dark:text-zinc-400 font-mono">
+                          <span>
+                            前台评估服务:{' '}
+                            {bgServiceStatus?.isAndroidNative
+                              ? bgServiceStatus.running
+                                ? '运行中 (FOREGROUND_SERVICE_DATA_SYNC)'
+                                : '未启动'
+                              : 'Web 预览（需真机 APK）'}
+                          </span>
+                          <span>
+                            WorkManager 每小时巡检:{' '}
+                            {bgWorkerStatus
+                              ? `${bgWorkerStatus.registered ? '已注册' : '未注册'} (${bgWorkerStatus.state})`
+                              : '检测中'}
+                          </span>
+                          <span>
+                            最近巡检摘要: {bgServiceStatus?.lastInspectionSummary || bgWorkerStatus?.lastInspectionSummary || '暂无'}
+                          </span>
+                        </div>
+
+                        <div className="pt-1 flex items-center justify-between gap-2 border-t border-[#D9EAF7] dark:border-zinc-800/70">
+                          <span className="text-[#5B6B7C] dark:text-zinc-400">
+                            系统级定时唤醒 / AlarmManager 闹钟备忘
+                          </span>
+                          <PressableButton
+                            onClick={() => setSubView('wakeups')}
+                            className="px-2.5 py-1 rounded-lg bg-[#EAF7FF] dark:bg-indigo-500/20 text-[#0369A1] dark:text-indigo-300 border border-[#9DD8F5] dark:border-indigo-500/30 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <AlarmClock className="w-3 h-3" />
+                            <span>管理定时唤醒</span>
+                          </PressableButton>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Single-Frame Screen Capture + Image Recognition Diagnostic Panel */}
+                    {cap.id === 'screen_capture' && (
+                      <div className="p-2.5 rounded-xl bg-[#F7FBFF] dark:bg-zinc-950/80 border border-[#D9EAF7] dark:border-zinc-800 space-y-2 text-[10px]">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="font-bold text-[#243040] dark:text-zinc-200">
+                            单次屏幕查看与识别链路诊断
+                          </span>
+                          <PressableButton
+                            onClick={handleTestScreenView}
+                            disabled={isTestingScreenView}
+                            withRipple
+                            rippleTone="light"
+                            className="px-2.5 py-1 rounded-lg bg-[#59B6E8] hover:bg-[#40A4DC] dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white font-bold text-[10px] cursor-pointer disabled:opacity-60"
+                          >
+                            {isTestingScreenView ? '捕获识别中...' : '测试单次屏幕查看与识别'}
+                          </PressableButton>
+                        </div>
+                        <p className="text-[#5B6B7C] dark:text-zinc-400 leading-relaxed">
+                          严格校验证照/场景规则 → 仅抓拍一帧内存图像 → 调用「图像识别 API」→ 立即销毁图像引用，绝不落盘或存入相册。
+                        </p>
+                        {screenTestResult && (
+                          <div
+                            className={`p-2 rounded-lg border space-y-1 ${
+                              screenTestResult.success
+                                ? 'bg-[#DCFCE7] text-[#166534] border-[#86EFAC] dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30'
+                                : 'bg-[#FEF3C7] text-[#92400E] border-[#FDE68A] dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30'
+                            }`}
+                          >
+                            {screenTestResult.success ? (
+                              <>
+                                <div className="font-bold">
+                                  识别完成（{screenTestResult.captureSource} · {screenTestResult.width}×{screenTestResult.height} · 耗时 {screenTestResult.latencyMs}ms · 临时图像已清除）
+                                </div>
+                                <div>画面描述：{screenTestResult.description}</div>
+                                {screenTestResult.detectedText && (
+                                  <div className="opacity-90">可见文字：{screenTestResult.detectedText}</div>
+                                )}
+                              </>
+                            ) : (
+                              <div>
+                                未执行/失败：{screenTestResult.error}
+                                {screenTestResult.blockedByTier ? ` (拦截层级: ${screenTestResult.blockedByTier})` : ''}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {/* Action Buttons */}
                     <div className="pt-1 flex items-center justify-end gap-2 flex-wrap border-t border-[#D9EAF7] dark:border-zinc-800/60">
                       {isNeedApk && (
@@ -604,6 +916,16 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                         </>
                       )}
 
+                      {cap.id === 'usage_stats' && (
+                        <PressableButton
+                          onClick={() => setSubView('usage_stats')}
+                          className="px-2.5 py-1 rounded-xl bg-[#EAF7FF] dark:bg-indigo-500/15 hover:bg-[#DCF1FE] dark:hover:bg-indigo-500/25 text-[#0369A1] dark:text-indigo-300 border border-[#9DD8F5] dark:border-indigo-500/30 text-[11px] font-bold transition flex items-center gap-1 cursor-pointer"
+                        >
+                          <BarChart3 className="w-3 h-3" />
+                          <span>应用统计</span>
+                        </PressableButton>
+                      )}
+
                       {isSettings && (
                         <>
                           <PressableButton
@@ -639,8 +961,8 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
         {activeTab === 'ai' && (
           <div className="space-y-3.5">
             {/* AI Selector */}
-            <div className="p-3 rounded-2xl bg-zinc-900 border border-zinc-800/80 space-y-2.5">
-              <label className="text-[11px] text-zinc-400 font-medium">选择需要配置独立权限的 AI 角色：</label>
+            <div className="p-3 rounded-2xl bg-white dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800/80 space-y-2.5 shadow-2xs">
+              <label className="text-[11px] text-[#5B6B7C] dark:text-zinc-400 font-medium">选择需要配置独立权限的 AI 角色：</label>
               <div className="flex gap-2 overflow-x-auto pb-1 scrollbar-none">
                 {characters.map((char) => {
                   const isSelected = char.id === selectedAiId;
@@ -695,7 +1017,9 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
 
             {/* Quick Link to AI Permission Change History */}
             <div className="flex items-center justify-between px-1">
-              <span className="text-[11px] text-[#5B6B7C] dark:text-zinc-400 font-bold">7 大类独立能力细则</span>
+              <span className="text-[11px] text-[#5B6B7C] dark:text-zinc-400 font-bold">
+                7 大类 · {AI_PERMISSION_ITEMS.length} 项独立能力细则
+              </span>
               <button
                 onClick={() => setShowHistoryModal(true)}
                 className="text-[11px] text-[#59B6E8] dark:text-indigo-400 hover:underline flex items-center gap-1 font-bold cursor-pointer"
@@ -802,6 +1126,36 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                           </span>
                         </div>
                       )}
+
+                      {item.id === 'scheduled_alarm_wake' && (
+                        <div className="flex items-center justify-between pt-1 border-t border-[#D9EAF7] dark:border-zinc-800/70">
+                          <span className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">
+                            创建或管理该角色的定时唤醒与每日闹钟提醒
+                          </span>
+                          <PressableButton
+                            onClick={() => setSubView('wakeups')}
+                            className="px-2.5 py-1 rounded-lg bg-[#EAF7FF] dark:bg-indigo-500/20 text-[#0369A1] dark:text-indigo-300 border border-[#9DD8F5] dark:border-indigo-500/30 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <AlarmClock className="w-3 h-3" />
+                            <span>定时唤醒设置</span>
+                          </PressableButton>
+                        </div>
+                      )}
+
+                      {item.id === 'app_time_limit' && (
+                        <div className="flex items-center justify-between pt-1 border-t border-[#D9EAF7] dark:border-zinc-800/70">
+                          <span className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">
+                            配置指定外部应用的连续使用阈值、宽限与锁屏动画测试
+                          </span>
+                          <PressableButton
+                            onClick={() => setSubView('app_locks')}
+                            className="px-2.5 py-1 rounded-lg bg-[#EAF7FF] dark:bg-indigo-500/20 text-[#0369A1] dark:text-indigo-300 border border-[#9DD8F5] dark:border-indigo-500/30 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Lock className="w-3 h-3" />
+                            <span>限时锁屏设置</span>
+                          </PressableButton>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -815,8 +1169,8 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
         {/* ========================================== */}
         {activeTab === 'scene' && (
           <div className="space-y-3.5">
-            <div className="p-3 rounded-2xl bg-zinc-900 border border-zinc-800/80 space-y-2">
-              <label className="text-[11px] text-zinc-400 font-medium">选择需要调整的场景情境：</label>
+            <div className="p-3 rounded-2xl bg-white dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800/80 space-y-2 shadow-2xs">
+              <label className="text-[11px] text-[#5B6B7C] dark:text-zinc-400 font-medium">选择需要调整的场景情境：</label>
               <div className="grid grid-cols-2 gap-1.5">
                 {Object.values(sceneRules).map((rule) => {
                   const isSelected = rule.sceneId === selectedSceneId;
@@ -824,14 +1178,14 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                     <button
                       key={rule.sceneId}
                       onClick={() => setSelectedSceneId(rule.sceneId)}
-                      className={`p-2 rounded-xl border text-left transition ${
+                      className={`p-2 rounded-xl border text-left transition cursor-pointer ${
                         isSelected
-                          ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-sm'
-                          : 'bg-zinc-800/70 border-zinc-700/60 text-zinc-300 hover:bg-zinc-800'
+                          ? 'bg-[#EAF7FF] dark:bg-indigo-600/20 border-[#59B6E8] dark:border-indigo-500 text-[#243040] dark:text-indigo-200 shadow-2xs'
+                          : 'bg-[#F7FBFF] dark:bg-zinc-800/70 border-[#D9EAF7] dark:border-zinc-700/60 text-[#5B6B7C] dark:text-zinc-300 hover:bg-[#EAF7FF] dark:hover:bg-zinc-800'
                       }`}
                     >
                       <div className="text-xs font-semibold">{rule.sceneName}</div>
-                      <div className="text-[10px] text-zinc-400 truncate mt-0.5">{rule.description}</div>
+                      <div className="text-[10px] text-[#5B6B7C] dark:text-zinc-400 truncate mt-0.5">{rule.description}</div>
                     </button>
                   );
                 })}
@@ -840,53 +1194,50 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
 
             {/* Selected Scene Detailed Controls */}
             {sceneRules[selectedSceneId] && (
-              <div className="p-3.5 rounded-2xl bg-zinc-900 border border-zinc-800 space-y-3">
-                <div className="border-b border-zinc-800 pb-2">
-                  <h4 className="text-xs font-bold text-zinc-100 flex items-center gap-1.5">
-                    <Sliders className="w-4 h-4 text-indigo-400" />
+              <div className="p-3.5 rounded-2xl bg-white dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800 space-y-3 shadow-2xs">
+                <div className="border-b border-[#D9EAF7] dark:border-zinc-800 pb-2">
+                  <h4 className="text-xs font-bold text-[#243040] dark:text-zinc-100 flex items-center gap-1.5">
+                    <Sliders className="w-4 h-4 text-[#59B6E8] dark:text-indigo-400" />
                     【{sceneRules[selectedSceneId].sceneName}】规则配置
                   </h4>
-                  <p className="text-[10px] text-zinc-400 mt-0.5">
+                  <p className="text-[10px] text-[#5B6B7C] dark:text-zinc-400 mt-0.5">
                     {sceneRules[selectedSceneId].description}
                   </p>
                 </div>
 
                 {/* Special Callouts for Gaming or Short Video */}
                 {selectedSceneId === 'gaming' && (
-                  <div className="p-2.5 rounded-xl bg-blue-500/10 border border-blue-500/30 text-[11px] text-blue-200 space-y-1">
+                  <div className="p-2.5 rounded-xl bg-[#E0F2FE] dark:bg-blue-500/10 border border-[#7DD3FC] dark:border-blue-500/30 text-[11px] text-[#075985] dark:text-blue-200 space-y-1">
                     <div className="font-semibold flex items-center gap-1">
-                      <Shield className="w-3.5 h-3.5 text-blue-400" />
+                      <Shield className="w-3.5 h-3.5 text-[#0284C7] dark:text-blue-400" />
                       游戏默认保护规则：
                     </div>
-                    <p className="text-[10px] text-blue-300/90 leading-relaxed">
+                    <p className="text-[10px] text-[#0369A1] dark:text-blue-300/90 leading-relaxed">
                       允许感知正在游戏与使用时长；允许主动消息与通知；悬浮窗可配；严禁主动抢占前台与外部界面控制，防止对战被强退打断。
                     </p>
                   </div>
                 )}
 
                 {selectedSceneId === 'short_video' && (
-                  <div className="p-2.5 rounded-xl bg-purple-500/10 border border-purple-500/30 text-[11px] text-purple-200 space-y-2">
+                  <div className="p-2.5 rounded-xl bg-[#F3E8FF] dark:bg-purple-500/10 border border-[#D8B4FE] dark:border-purple-500/30 text-[11px] text-[#6B21A8] dark:text-purple-200 space-y-2">
                     <div className="font-semibold flex items-center gap-1">
-                      <Clock className="w-3.5 h-3.5 text-purple-400" />
-                      短视频分阶段温和介入阈值规则预留：
+                      <Clock className="w-3.5 h-3.5 text-[#9333EA] dark:text-purple-400" />
+                      短视频分阶段温和介入阈值规则：
                     </div>
-                    <div className="grid grid-cols-2 gap-2 text-[10px] text-purple-300">
-                      <div className="p-2 rounded-lg bg-zinc-950/50 border border-purple-500/20">
+                    <div className="grid grid-cols-2 gap-2 text-[10px] text-[#6B21A8] dark:text-purple-300">
+                      <div className="p-2 rounded-lg bg-white/80 dark:bg-zinc-950/50 border border-[#D8B4FE] dark:border-purple-500/20">
                         20 分钟: 允许主动发消息
                       </div>
-                      <div className="p-2 rounded-lg bg-zinc-950/50 border border-purple-500/20">
-                        30 分钟: 允许轻量悬浮提醒
+                      <div className="p-2 rounded-lg bg-white/80 dark:bg-zinc-950/50 border border-[#D8B4FE] dark:border-purple-500/20">
+                        30 分钟: 允许轻量提醒
                       </div>
-                      <div className="p-2 rounded-lg bg-zinc-950/50 border border-purple-500/20">
+                      <div className="p-2 rounded-lg bg-white/80 dark:bg-zinc-950/50 border border-[#D8B4FE] dark:border-purple-500/20">
                         45 分钟: 允许请求打开小手机
                       </div>
-                      <div className="p-2 rounded-lg bg-zinc-950/50 border border-purple-500/20">
-                        60 分钟: 允许尝试主动拉起
+                      <div className="p-2 rounded-lg bg-white/80 dark:bg-zinc-950/50 border border-[#D8B4FE] dark:border-purple-500/20">
+                        60 分钟: 允许尝试主动提醒介入
                       </div>
                     </div>
-                    <p className="text-[9px] text-purple-400">
-                      * Phase 1 数据结构已生效，底层无感记录；Phase 2 将与 Android 原生守护线程联动。
-                    </p>
                   </div>
                 )}
 
@@ -894,24 +1245,24 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                 <div className="space-y-2 pt-1">
                   {[
                     { key: 'allowSense', label: '是否允许感知当前状态', desc: '感知进入此场景与已停留时长' },
-                    { key: 'allowScreen', label: '是否允许查看当前屏幕', desc: '截图画面交由 AI 阅读理解' },
+                    { key: 'allowScreen', label: '是否允许查看当前屏幕', desc: '单次截屏画面交由 AI 阅读理解' },
                     { key: 'allowProactiveMessage', label: '是否允许主动发送微信消息', desc: '在微信中主动发起新会话' },
                     { key: 'allowNotification', label: '是否允许推送系统通知', desc: '在通知栏展示提醒' },
-                    { key: 'allowFloating', label: '是否允许弹出悬浮气泡', desc: '在其他应用上方轻量悬浮' },
+                    { key: 'allowFloating', label: '是否允许弹出悬浮提醒', desc: '在其他应用上层限时/轻量展示' },
                     { key: 'allowRequestOpenPhone', label: '是否允许请求打开小手机', desc: '弹出友好弹窗征求用户同意' },
                     { key: 'allowForceOpenPhone', label: '是否允许主动拉起小手机', desc: '直接将小手机切至前台' },
-                    { key: 'allowExternalControl', label: '是否允许外部界面辅助控制', desc: '通过无障碍模拟点击' },
+                    { key: 'allowExternalControl', label: '是否允许外部界面辅助控制', desc: '通过无障碍服务执行限流锁定或返回桌面' },
                   ].map((dim) => {
                     const rule = sceneRules[selectedSceneId];
                     const isChecked = Boolean((rule as any)[dim.key]);
                     return (
                       <div
                         key={dim.key}
-                        className="flex items-center justify-between p-2 rounded-xl bg-zinc-950/60 border border-zinc-800/80"
+                        className="flex items-center justify-between p-2 rounded-xl bg-[#F7FBFF] dark:bg-zinc-950/60 border border-[#D9EAF7] dark:border-zinc-800/80"
                       >
                         <div className="space-y-0.5">
-                          <div className="text-xs font-medium text-zinc-200">{dim.label}</div>
-                          <div className="text-[10px] text-zinc-400">{dim.desc}</div>
+                          <div className="text-xs font-medium text-[#243040] dark:text-zinc-200">{dim.label}</div>
+                          <div className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">{dim.desc}</div>
                         </div>
 
                         <ElasticToggle
@@ -922,7 +1273,7 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                             });
                           }}
                           size="sm"
-                          accent="indigo"
+                          accent="sky"
                           ariaLabel={dim.label}
                         />
                       </div>
@@ -977,6 +1328,37 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                   {activeDiagnostic.nativeInterfaceExists ? '存在且可用' : '当前环境无原生守护'}
                 </span>
               </div>
+              <div className="flex justify-between py-1 border-b border-zinc-800/60">
+                <span className="text-zinc-400">最近检测时间:</span>
+                <span className="font-mono text-zinc-300">
+                  {systemCapabilityManager.getLastCheckTimestamp()
+                    ? new Date(systemCapabilityManager.getLastCheckTimestamp()).toLocaleTimeString()
+                    : new Date(activeDiagnostic.timestamp).toLocaleTimeString()}
+                </span>
+              </div>
+
+              {(() => {
+                const dependentItems = AI_PERMISSION_ITEMS.filter(
+                  (it) => it.requiredCapabilityId === activeDiagnostic.targetCapabilityId
+                );
+                if (dependentItems.length === 0) return null;
+                return (
+                  <div className="p-2 rounded-xl bg-zinc-950/70 border border-zinc-800/80 space-y-1 text-[10px]">
+                    <div className="text-zinc-400 font-medium">
+                      关联 AI 权限状态（{currentAi ? currentAi.name : '当前角色'}）：
+                    </div>
+                    {dependentItems.map((it) => {
+                      const lvl = currentAiConfig?.permissions?.[it.id] || 'DENY';
+                      return (
+                        <div key={it.id} className="flex items-center justify-between">
+                          <span className="text-zinc-300">{it.name}</span>
+                          <span className="font-mono text-indigo-300">{lvl}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
 
               {activeDiagnostic.notSupportedReason && (
                 <div className="p-2 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-[10px]">

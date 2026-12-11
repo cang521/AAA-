@@ -688,6 +688,7 @@ export interface AppUsageDetail {
   packageName: string;
   appName: string;
   appIcon?: string;
+  iconDataUrl?: string;
   totalUsageMinutesToday: number;
   continuousUsageMinutes: number;
   lastTimeUsed: number;

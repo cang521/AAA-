@@ -17,6 +17,7 @@ import { deviceContextManager } from './DeviceContextManager';
 import { proactiveGate } from '../proactive/ProactiveGate';
 import { loadCharacters } from '../storage';
 import { actionExecutor } from './ActionExecutor';
+import { askPromptBridge, AskConfirmationParams } from './askPromptBridge';
 
 type AskPromptListener = (prompt: AgentAskPrompt | null) => void;
 type NotificationListener = (notif: InPhoneNotification | null) => void;
@@ -50,11 +51,13 @@ class AgentOrchestrator {
 
   // Subscribe UI to Ask prompts (when permission is ASK)
   public subscribeAskPrompt(listener: AskPromptListener): () => void {
-    this.askListeners.add(listener);
-    listener(this.activeAskPrompt);
-    return () => {
-      this.askListeners.delete(listener);
-    };
+    return askPromptBridge.subscribe(listener);
+  }
+
+  public requestUserConfirmation(
+    params: AskConfirmationParams
+  ): Promise<{ allowed: boolean; always?: boolean }> {
+    return askPromptBridge.requestUserConfirmation(params);
   }
 
   // Subscribe UI to in-phone Heads-up notifications
@@ -495,37 +498,13 @@ class AgentOrchestrator {
     candidate: ActionCandidate,
     sceneName: string
   ): Promise<{ allowed: boolean; always?: boolean }> {
-    return new Promise((resolve) => {
-      const characters = loadCharacters();
-      const char = characters.find((c) => c.id === candidate.targetAiId);
-
-      const prompt: AgentAskPrompt = {
-        id: 'ask_' + Date.now(),
-        aiId: candidate.targetAiId,
-        aiName: candidate.targetAiName,
-        aiAvatar: char?.avatar,
-        actionType: candidate.actionType,
-        actionTitle: candidate.actionTitle,
-        sceneName,
-        description: `【${candidate.targetAiName}】请求在当前【${sceneName}】场景下执行【${candidate.actionTitle}】。`,
-        timestamp: Date.now(),
-        resolve: (decision) => {
-          this.activeAskPrompt = null;
-          this.notifyAskListeners(null);
-
-          if (decision === 'ALLOW_ALWAYS') {
-            permissionManager.updateAiPermission(candidate.targetAiId, candidate.actionType, 'ALLOW', 'USER');
-            resolve({ allowed: true, always: true });
-          } else if (decision === 'ALLOW_ONCE') {
-            resolve({ allowed: true, always: false });
-          } else {
-            resolve({ allowed: false });
-          }
-        },
-      };
-
-      this.activeAskPrompt = prompt;
-      this.notifyAskListeners(prompt);
+    return askPromptBridge.requestUserConfirmation({
+      aiId: candidate.targetAiId,
+      aiName: candidate.targetAiName,
+      actionType: candidate.actionType,
+      actionTitle: candidate.actionTitle,
+      sceneName,
+      description: `【${candidate.targetAiName}】请求在当前【${sceneName}】场景下执行【${candidate.actionTitle}】。`,
     });
   }
 

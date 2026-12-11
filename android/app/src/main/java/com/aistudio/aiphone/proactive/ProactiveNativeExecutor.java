@@ -473,11 +473,18 @@ public final class ProactiveNativeExecutor {
 
             JSONObject perAiConfigs = settings.optJSONObject("perAiConfigs");
             JSONObject aiPermissions = snapshot.optJSONObject("aiPermissions");
+            JSONObject aiContextCarePermissions = snapshot.optJSONObject("aiContextCarePermissions");
+            JSONObject aiBackgroundDecisionPermissions = snapshot.optJSONObject("aiBackgroundDecisionPermissions");
+            JSONObject aiBatteryPermissions = snapshot.optJSONObject("aiBatteryPermissions");
             JSONArray thinkingAiIds = snapshot.optJSONArray("thinkingAiIds");
             JSONArray offlineAiIds = snapshot.optJSONArray("offlineAiIds");
             JSONArray episodes = ProactiveBackgroundStore.loadNativeEpisodes(context);
             JSONArray lifeEvents = snapshot.optJSONArray("lifeEvents");
             JSONObject weatherSnapshot = snapshot.optJSONObject("weatherSnapshot");
+
+            String evalSource = ("android_service".equals(sourceReason) || "foreground_service".equals(sourceReason))
+                ? "android_service"
+                : "workmanager";
 
             String todayStr = formatTodayDate(now);
             int dailyCap = Math.max(1, settings.optInt("dailyCap", 3));
@@ -486,6 +493,7 @@ public final class ProactiveNativeExecutor {
             // Discover real concrete candidates across characters FIRST; record BLOCKED for blocked real candidates (0 API!), never for empty checks.
             JSONObject selectedChar = null;
             JSONObject selectedEvent = null;
+            JSONArray selectedContextTypes = null;
             int selectedWeight = 0;
             String lastBlockSummary = null;
 
@@ -499,8 +507,62 @@ public final class ProactiveNativeExecutor {
                     continue;
                 }
 
+                String bgPerm = aiBackgroundDecisionPermissions != null
+                    ? aiBackgroundDecisionPermissions.optString(aiId, "ASK")
+                    : "ASK";
+                boolean contextCareAllowed = aiContextCarePermissions == null
+                    || !"DENY".equalsIgnoreCase(aiContextCarePermissions.optString(aiId, "ALLOW"));
+                boolean batteryAllowed = aiBatteryPermissions == null
+                    || !"DENY".equalsIgnoreCase(aiBatteryPermissions.optString(aiId, "ALLOW"));
+
+                JSONArray ctxTypes = new JSONArray();
+                ctxTypes.put("chat_history");
+                JSONObject weatherCfg = settings.optJSONObject("weather");
+                if (weatherCfg != null && weatherCfg.optBoolean("enabled", false) && weatherSnapshot != null) {
+                    ctxTypes.put("weather");
+                }
+                if (batteryAllowed) ctxTypes.put("battery");
+                if (contextCareAllowed) {
+                    ctxTypes.put("long_term_memory");
+                    ctxTypes.put("life_events");
+                }
+
+                if ("DENY".equalsIgnoreCase(bgPerm)) {
+                    recordBgEvaluation(
+                        context,
+                        aiId,
+                        charName,
+                        new JSONArray(),
+                        "BLOCKED",
+                        false,
+                        "AI 独立权限【background_ai_decision (后台 AI 评估与状态关怀决策)】已设为禁止",
+                        "BLOCKED",
+                        evalSource,
+                        null,
+                        null,
+                        null,
+                        now
+                    );
+                    continue;
+                }
+
                 // Skip if character already has an active waiting_for_user episode with pending follow-ups
                 if (hasWaitingEpisodeWithPendingFollowUp(episodes, aiId)) {
+                    recordBgEvaluation(
+                        context,
+                        aiId,
+                        charName,
+                        ctxTypes,
+                        "WAIT",
+                        false,
+                        "当前存在未回复的主动会话及待发送追问步骤",
+                        "SKIPPED",
+                        evalSource,
+                        null,
+                        null,
+                        null,
+                        now
+                    );
                     continue;
                 }
 
@@ -520,10 +582,29 @@ public final class ProactiveNativeExecutor {
                     weatherSnapshot,
                     explicitEventId,
                     todayStr,
-                    now
+                    now,
+                    contextCareAllowed,
+                    batteryAllowed
                 );
 
                 if (candidate == null) {
+                    recordBgEvaluation(
+                        context,
+                        aiId,
+                        charName,
+                        ctxTypes,
+                        "SKIP",
+                        false,
+                        contextCareAllowed
+                            ? "无满足条件的真实触发事件"
+                            : "无待触发事件（context_care=DENY 已限制记忆与生活关怀触发）",
+                        "SKIPPED",
+                        evalSource,
+                        null,
+                        null,
+                        null,
+                        now
+                    );
                     continue;
                 }
 
@@ -588,6 +669,21 @@ public final class ProactiveNativeExecutor {
                         null,
                         now
                     );
+                    recordBgEvaluation(
+                        context,
+                        aiId,
+                        charName,
+                        ctxTypes,
+                        "BLOCKED",
+                        false,
+                        blockReason,
+                        "BLOCKED",
+                        evalSource,
+                        triggerType,
+                        eventId,
+                        null,
+                        now
+                    );
                     lastBlockSummary = blockReason;
                     continue;
                 }
@@ -596,6 +692,7 @@ public final class ProactiveNativeExecutor {
                     selectedWeight = weight;
                     selectedChar = ch;
                     selectedEvent = candidate;
+                    selectedContextTypes = ctxTypes;
                 }
             }
 
@@ -652,6 +749,8 @@ public final class ProactiveNativeExecutor {
                 upsertActivityLog(context, eventId, aiId, charName, triggerType, "ANDROID_BACKGROUND",
                     triggerReason, "主动发起聊天 (" + triggerType + ")", "API_FAILED", null,
                     "API配额超限(429)，已开启30分钟冷却", true, tokenUsed, requestId, null, null, System.currentTimeMillis());
+                recordBgEvaluation(context, aiId, charName, selectedContextTypes, "FAILED", false,
+                    "API配额超限(429)", "FAILED", evalSource, triggerType, eventId, requestId, System.currentTimeMillis());
                 ProactiveBackgroundStore.recordInspectionMeta(context, "API配额超限(429)，已开启30分钟冷却");
                 return;
             }
@@ -660,6 +759,8 @@ public final class ProactiveNativeExecutor {
                 upsertActivityLog(context, eventId, aiId, charName, triggerType, "ANDROID_BACKGROUND",
                     triggerReason, "主动发起聊天 (" + triggerType + ")", "API_FAILED", null,
                     "当前模型繁忙，HTTP " + apiResult.httpStatus, true, tokenUsed, requestId, null, null, System.currentTimeMillis());
+                recordBgEvaluation(context, aiId, charName, selectedContextTypes, "FAILED", false,
+                    "模型服务繁忙 HTTP " + apiResult.httpStatus, "FAILED", evalSource, triggerType, eventId, requestId, System.currentTimeMillis());
                 ProactiveBackgroundStore.recordInspectionMeta(context, "当前模型繁忙，请稍后重试 (已进入退避)");
                 return;
             }
@@ -669,6 +770,8 @@ public final class ProactiveNativeExecutor {
                 upsertActivityLog(context, eventId, aiId, charName, triggerType, "ANDROID_BACKGROUND",
                     triggerReason, "主动发起聊天 (" + triggerType + ")", "API_FAILED", null,
                     failMsg, true, tokenUsed, requestId, null, null, System.currentTimeMillis());
+                recordBgEvaluation(context, aiId, charName, selectedContextTypes, "FAILED", false,
+                    failMsg, "FAILED", evalSource, triggerType, eventId, requestId, System.currentTimeMillis());
                 ProactiveBackgroundStore.recordInspectionMeta(context, "网络暂不可用，事件已保留待下次巡检");
                 return;
             }
@@ -682,6 +785,8 @@ public final class ProactiveNativeExecutor {
                 upsertActivityLog(context, eventId, aiId, charName, triggerType, "ANDROID_BACKGROUND",
                     triggerReason, "主动发起聊天 (" + triggerType + ")", "API_FAILED", null,
                     "模型返回非合法JSON，已安全丢弃", true, tokenUsed, requestId, null, null, System.currentTimeMillis());
+                recordBgEvaluation(context, aiId, charName, selectedContextTypes, "FAILED", false,
+                    "模型返回非合法JSON", "FAILED", evalSource, triggerType, eventId, requestId, System.currentTimeMillis());
                 ProactiveBackgroundStore.recordInspectionMeta(context, "模型返回非合法JSON，已安全丢弃");
                 return;
             }
@@ -709,6 +814,8 @@ public final class ProactiveNativeExecutor {
                 upsertActivityLog(context, eventId, aiId, charName, triggerType, "ANDROID_BACKGROUND",
                     triggerReason, "主动发起聊天 (" + triggerType + ")", "DEFERRED", null,
                     deferReason, true, tokenUsed, requestId, null, null, System.currentTimeMillis());
+                recordBgEvaluation(context, aiId, charName, selectedContextTypes, "WAIT", false,
+                    deferReason, "SKIPPED", evalSource, triggerType, eventId, requestId, System.currentTimeMillis());
                 ProactiveBackgroundStore.recordInspectionMeta(context, deferReason);
                 return;
             }
@@ -721,6 +828,8 @@ public final class ProactiveNativeExecutor {
                 upsertActivityLog(context, eventId, aiId, charName, triggerType, "ANDROID_BACKGROUND",
                     triggerReason, "主动发起聊天 (" + triggerType + ")", "DEFERRED", null,
                     deferReason, true, tokenUsed, requestId, null, null, System.currentTimeMillis());
+                recordBgEvaluation(context, aiId, charName, selectedContextTypes, "WAIT", false,
+                    deferReason, "SKIPPED", evalSource, triggerType, eventId, requestId, System.currentTimeMillis());
                 ProactiveBackgroundStore.recordInspectionMeta(context, deferReason);
                 return;
             }
@@ -731,6 +840,8 @@ public final class ProactiveNativeExecutor {
                 upsertActivityLog(context, eventId, aiId, charName, triggerType, "ANDROID_BACKGROUND",
                     triggerReason, "主动发起聊天 (" + triggerType + ")", "DEFERRED", null,
                     "AI返回空消息数组，已跳过发送", true, tokenUsed, requestId, null, null, System.currentTimeMillis());
+                recordBgEvaluation(context, aiId, charName, selectedContextTypes, "WAIT", false,
+                    "AI返回空消息数组", "SKIPPED", evalSource, triggerType, eventId, requestId, System.currentTimeMillis());
                 ProactiveBackgroundStore.recordInspectionMeta(context, "AI返回空消息数组，已跳过发送");
                 return;
             }
@@ -764,6 +875,8 @@ public final class ProactiveNativeExecutor {
                     triggerReason, "主动发起聊天 (" + triggerType + ")", "GENERATED_BUT_BLOCKED",
                     postBlockReason, "API已生成，但用户状态在请求期间发生变化，因此停止发送：" + postBlockReason,
                     true, tokenUsed, requestId, null, null, postNow);
+                recordBgEvaluation(context, aiId, charName, selectedContextTypes, "BLOCKED", false,
+                    postBlockReason, "BLOCKED", evalSource, triggerType, eventId, requestId, postNow);
                 ProactiveBackgroundStore.recordInspectionMeta(context, "已生成但拦截: " + postBlockReason);
                 return;
             }
@@ -814,6 +927,8 @@ public final class ProactiveNativeExecutor {
                 upsertActivityLog(context, eventId, aiId, charName, triggerType, "ANDROID_BACKGROUND",
                     triggerReason, "主动发起聊天 (" + triggerType + ")", "SEND_FAILED", null,
                     "后台消息入队失败或消息内容无效", true, tokenUsed, requestId, null, episodeId, System.currentTimeMillis());
+                recordBgEvaluation(context, aiId, charName, selectedContextTypes, "FAILED", false,
+                    "后台消息入队失败或内容无效", "FAILED", evalSource, triggerType, eventId, requestId, System.currentTimeMillis());
                 return;
             }
 
@@ -822,6 +937,14 @@ public final class ProactiveNativeExecutor {
             upsertActivityLog(context, eventId, aiId, charName, triggerType, "ANDROID_BACKGROUND",
                 triggerReason, "后台主动发送消息 (" + deliveredCount + "条)", "SENT", null, null,
                 true, tokenUsed, requestId, sentMsgIds, episodeId, System.currentTimeMillis());
+            String evalDecision = ("life_event_followup".equals(triggerType)
+                || "important_event".equals(triggerType)
+                || "device_life_event".equals(triggerType)
+                || "weather_alert".equals(triggerType))
+                ? "TRIGGER_CARE"
+                : "TRIGGER_MESSAGE";
+            recordBgEvaluation(context, aiId, charName, selectedContextTypes, evalDecision, true,
+                null, "SUCCESS", evalSource, triggerType, eventId, requestId, System.currentTimeMillis());
 
             // Mark eventId handled and increment daily EPISODE count by 1 (not by bubble count!)
             ProactiveBackgroundStore.markEventIdHandled(context, eventId);
@@ -908,7 +1031,9 @@ public final class ProactiveNativeExecutor {
         JSONObject weatherSnapshot,
         String explicitEventId,
         String todayStr,
-        long now
+        long now,
+        boolean contextCareAllowed,
+        boolean batteryAllowed
     ) {
         try {
             // 1. Weather alert snapshot
@@ -928,9 +1053,10 @@ public final class ProactiveNativeExecutor {
                 }
             }
 
-            // 2. Pending life events due
+            // 2. Pending life events due (strictly gated by context_care)
             JSONObject lifeCfg = settings.optJSONObject("lifeState");
-            if ((lifeCfg == null || (lifeCfg.optBoolean("enabled", true) && lifeCfg.optBoolean("allowProactiveFollowup", true)))
+            if (contextCareAllowed
+                && (lifeCfg == null || (lifeCfg.optBoolean("enabled", true) && lifeCfg.optBoolean("allowProactiveFollowup", true)))
                 && lifeEvents != null) {
                 for (int i = 0; i < lifeEvents.length(); i++) {
                     JSONObject le = lifeEvents.optJSONObject(i);
@@ -959,9 +1085,9 @@ public final class ProactiveNativeExecutor {
                 }
             }
 
-            // 3. Important custom events due
+            // 3. Important custom events due (strictly gated by context_care)
             JSONObject impCfg = settings.optJSONObject("importantEvents");
-            if (impCfg != null && impCfg.optBoolean("enabled", true)) {
+            if (contextCareAllowed && impCfg != null && impCfg.optBoolean("enabled", true)) {
                 JSONArray customEvents = impCfg.optJSONArray("customEvents");
                 if (customEvents != null) {
                     for (int i = 0; i < customEvents.length(); i++) {
@@ -1009,9 +1135,9 @@ public final class ProactiveNativeExecutor {
                 }
             }
 
-            // 5. Real device low battery via Android BatteryManager
+            // 5. Real device low battery via Android BatteryManager (gated by battery_network)
             JSONObject devCfg = settings.optJSONObject("deviceEvents");
-            if (devCfg != null && devCfg.optBoolean("enabled", true) && devCfg.optBoolean("lowBattery", true)) {
+            if (batteryAllowed && devCfg != null && devCfg.optBoolean("enabled", true) && devCfg.optBoolean("lowBattery", true)) {
                 Intent batteryStatus = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
                 if (batteryStatus != null) {
                     int level = batteryStatus.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
@@ -1071,15 +1197,42 @@ public final class ProactiveNativeExecutor {
         long now
     ) {
         StringBuilder sb = new StringBuilder();
+        String aiId = character.optString("id", "");
         String charName = character.optString("name", "AI好友");
         String userName = snapshot.optString("userName", "用户");
         String timeStr = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(new Date(now));
+
+        JSONObject aiContextCarePermissions = snapshot.optJSONObject("aiContextCarePermissions");
+        boolean contextCareAllowed = aiContextCarePermissions == null
+            || !"DENY".equalsIgnoreCase(aiContextCarePermissions.optString(aiId, "ALLOW"));
 
         sb.append("你正在扮演微信好友【").append(charName).append("】。\n");
         sb.append("人设：").append(character.optString("persona", "")).append("\n");
         sb.append("性格口吻：").append(character.optString("personality", "自然亲切")).append("\n");
         String rel = character.optString("relationship", "");
         if (!rel.isEmpty()) sb.append("与用户关系：").append(rel).append("\n");
+        if (contextCareAllowed) {
+            JSONArray memories = character.optJSONArray("memories");
+            if (memories != null && memories.length() > 0) {
+                StringBuilder memSb = new StringBuilder();
+                for (int i = 0; i < memories.length(); i++) {
+                    String m = memories.optString(i, "").trim();
+                    if (!m.isEmpty()) {
+                        if (memSb.length() > 0) memSb.append("；");
+                        memSb.append(m);
+                    }
+                }
+                if (memSb.length() > 0) {
+                    sb.append("长期记忆：").append(memSb).append("\n");
+                }
+            }
+            String vaultSummary = character.optString("vaultSummary", "").trim();
+            if (!vaultSummary.isEmpty()) {
+                sb.append("专属记忆库摘要：").append(vaultSummary).append("\n");
+            }
+        } else {
+            sb.append("长期记忆：已按用户权限屏蔽（context_care=DENY）\n");
+        }
         sb.append("用户昵称：").append(userName).append("\n");
         sb.append("当前真实时间：").append(timeStr).append("\n");
         sb.append("本次真实触发事件：[").append(triggerEvent.optString("triggerType", "")).append("] ")
@@ -1185,6 +1338,43 @@ public final class ProactiveNativeExecutor {
             obj.put("createdAt", timestamp);
             obj.put("updatedAt", timestamp);
             ProactiveBackgroundStore.upsertPendingActivityLog(context, obj);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void recordBgEvaluation(
+        Context context,
+        String aiId,
+        String aiName,
+        JSONArray contextTypesUsed,
+        String decision,
+        boolean triggered,
+        String skipOrRejectReason,
+        String executionResult,
+        String source,
+        String triggerType,
+        String eventId,
+        String requestId,
+        long evaluatedAt
+    ) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("id", "bgeval_native_" + evaluatedAt + "_" + Math.abs((aiId + "_" + (eventId != null ? eventId : decision)).hashCode()));
+            obj.put("evaluatedAt", evaluatedAt);
+            obj.put("aiId", aiId);
+            obj.put("aiName", aiName != null && !aiName.isEmpty() ? aiName : aiId);
+            obj.put("contextTypesUsed", contextTypesUsed != null ? contextTypesUsed : new JSONArray());
+            obj.put("decision", decision != null ? decision : "SKIP");
+            obj.put("triggered", triggered);
+            if (skipOrRejectReason != null && !skipOrRejectReason.isEmpty()) {
+                obj.put("skipOrRejectReason", skipOrRejectReason);
+            }
+            obj.put("executionResult", executionResult != null ? executionResult : "SKIPPED");
+            obj.put("source", source != null ? source : "workmanager");
+            if (triggerType != null && !triggerType.isEmpty()) obj.put("triggerType", triggerType);
+            if (eventId != null && !eventId.isEmpty()) obj.put("eventId", eventId);
+            if (requestId != null && !requestId.isEmpty()) obj.put("requestId", requestId);
+            ProactiveBackgroundStore.enqueuePendingBgEvaluation(context, obj);
         } catch (Throwable ignored) {
         }
     }

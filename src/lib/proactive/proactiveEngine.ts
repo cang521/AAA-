@@ -41,6 +41,8 @@ import { getLifeEventsSync, updateLifeEvent } from '../lifeState/lifeStateStore'
 import { deviceContextManager } from '../agent/DeviceContextManager';
 import { permissionManager } from '../agent/PermissionManager';
 import { activityLogger } from '../agent/ActivityLogger';
+import { backgroundEvaluationStore, BackgroundEvaluationDecision } from '../agent/BackgroundEvaluationStore';
+import { getAiMemoryChunks } from '../aiMemoryVaultDb';
 import { attachMessageIdsToApiLog } from '../apiLogger';
 import { nativeNotificationService } from '../NativeNotificationService';
 import { aiReplyTaskManager } from '../aiReply/AiReplyTaskManager';
@@ -391,6 +393,31 @@ class ProactiveEngine {
 
       for (const char of characters) {
         const perAiConfig = settings.perAiConfigs[char.id];
+        const backgroundDecisionPerm = permissionManager.checkAiPermission(char.id, 'background_ai_decision');
+        const contextCarePerm = permissionManager.checkAiPermission(char.id, 'context_care');
+        const batteryPerm = permissionManager.checkAiPermission(char.id, 'battery_network');
+        const appAwarenessPerm = permissionManager.checkAiPermission(char.id, 'app_awareness');
+
+        const contextTypesUsed: string[] = ['chat_history'];
+        if (settings.weather.enabled && weatherData) contextTypesUsed.push('weather');
+        if (batteryPerm !== 'DENY' && batteryData.isSupported) contextTypesUsed.push('battery');
+        if (appAwarenessPerm !== 'DENY' && deviceContext) contextTypesUsed.push('app_usage');
+        if (contextCarePerm !== 'DENY') contextTypesUsed.push('long_term_memory', 'life_events');
+
+        if (backgroundDecisionPerm === 'DENY') {
+          backgroundEvaluationStore.recordEvaluation({
+            aiId: char.id,
+            aiName: char.name,
+            contextTypesUsed: [],
+            decision: 'BLOCKED',
+            triggered: false,
+            skipOrRejectReason: 'AI 独立权限【background_ai_decision (后台 AI 评估与状态关怀决策)】已设为禁止',
+            executionResult: 'BLOCKED',
+            source: 'foreground_tick',
+          });
+          continue;
+        }
+
         let charRuntime = getCharacterProactiveRuntime(char.id, runtimeState);
 
         if (!charRuntime.lastUserMsgAt || !charRuntime.lastConversationAt) {
@@ -454,9 +481,10 @@ class ProactiveEngine {
           }
         }
 
-        // 2. Menstrual Care Candidate
+        // 2. Menstrual Care Candidate (requires context_care !== DENY & menstrual_health !== DENY)
         const menstrualAiPermLevel = permissionManager.checkAiPermission(char.id, 'menstrual_health');
         const isMenstrualAuthorized =
+          contextCarePerm !== 'DENY' &&
           isMenstrualPermittedGlobal &&
           settings.menstrual.enabled &&
           menstrualAiPermLevel !== 'DENY' &&
@@ -469,6 +497,7 @@ class ProactiveEngine {
             ? menstrualData.records[menstrualData.records.length - 1].startDate
             : undefined);
         if (isMenstrualAuthorized && menstrualData && lastPeriodStart) {
+          contextTypesUsed.push('menstrual');
           const daysBefore = settings.menstrual.daysBefore ?? 2;
           const nextPeriodEst = this.calculateNextPeriodDays(menstrualData);
           if (nextPeriodEst !== null && nextPeriodEst <= daysBefore && nextPeriodEst >= 0) {
@@ -488,8 +517,8 @@ class ProactiveEngine {
           }
         }
 
-        // 3. Important Events & Dates Candidate
-        if (settings.importantEvents.enabled) {
+        // 3. Important Events & Dates Candidate (gated by context_care)
+        if (contextCarePerm !== 'DENY' && settings.importantEvents.enabled) {
           for (const customEvt of settings.importantEvents.customEvents || []) {
             const daysRemaining = this.calculateDaysToDate(customEvt.date, todayStr);
             if (daysRemaining !== null && daysRemaining <= customEvt.remindBeforeDays && daysRemaining >= 0) {
@@ -512,8 +541,8 @@ class ProactiveEngine {
           }
         }
 
-        // 4. Follow-up Topics Candidate
-        if (settings.followupTopics.enabled) {
+        // 4. Follow-up Topics Candidate (gated by context_care)
+        if (contextCarePerm !== 'DENY' && settings.followupTopics.enabled) {
           for (const item of settings.followupTopics.items || []) {
             if (item.status === 'pending' && !item.hasFollowedUp && item.targetDateStr <= todayStr) {
               const eventId = `followup_${item.id}`;
@@ -599,8 +628,8 @@ class ProactiveEngine {
           }
         }
 
-        // 7. Life & Device Events Candidate
-        if (settings.deviceEvents.enabled) {
+        // 7. Life & Device Events Candidate (gated by battery_network)
+        if (settings.deviceEvents.enabled && batteryPerm !== 'DENY') {
           if (
             settings.deviceEvents.lowBattery &&
             batteryData.level <= 15 &&
@@ -624,8 +653,13 @@ class ProactiveEngine {
           }
         }
 
-        // Screen Usage Duration Candidate
-        if (settings.appUsage?.enabled !== false && deviceContext && deviceContext.foregroundDurationMinutes >= 120) {
+        // Screen Usage Duration Candidate (gated by app_awareness)
+        if (
+          appAwarenessPerm !== 'DENY' &&
+          settings.appUsage?.enabled !== false &&
+          deviceContext &&
+          deviceContext.foregroundDurationMinutes >= 120
+        ) {
           const screenUsageEventId = `app_usage_screen_${todayStr}_${Math.floor(Date.now() / (4 * 3600000))}`;
           if (!charRuntime.handledEventIds.includes(screenUsageEventId)) {
             candidates.push({
@@ -643,8 +677,12 @@ class ProactiveEngine {
           }
         }
 
-        // 8. Life State Continuity Follow-up Candidate
-        if (settings.lifeState?.enabled !== false && settings.lifeState?.allowProactiveFollowup !== false) {
+        // 8. Life State Continuity Follow-up Candidate (strictly gated by context_care & isolated to char.id)
+        if (
+          contextCarePerm !== 'DENY' &&
+          settings.lifeState?.enabled !== false &&
+          settings.lifeState?.allowProactiveFollowup !== false
+        ) {
           const activeEvents = getLifeEventsSync({
             status: ['pending', 'ongoing', 'waiting'],
             characterId: char.id,
@@ -676,7 +714,22 @@ class ProactiveEngine {
           }
         }
 
-        if (candidates.length === 0) continue;
+        if (candidates.length === 0) {
+          backgroundEvaluationStore.recordEvaluation({
+            aiId: char.id,
+            aiName: char.name,
+            contextTypesUsed,
+            decision: 'SKIP',
+            triggered: false,
+            skipOrRejectReason:
+              contextCarePerm === 'DENY'
+                ? '无待触发事件（context_care=DENY 已限制长期记忆与生活关怀触发）'
+                : '无满足条件的真实触发事件',
+            executionResult: 'SKIPPED',
+            source: 'foreground_tick',
+          });
+          continue;
+        }
 
         candidates.sort((a, b) => {
           const weight = { high: 3, medium: 2, low: 1 };
@@ -687,6 +740,18 @@ class ProactiveEngine {
 
         // If episode requested WAIT until nextCheckAt, allow only high priority override
         if (isWaitingEpisode && selected.priority !== 'high') {
+          backgroundEvaluationStore.recordEvaluation({
+            aiId: char.id,
+            aiName: char.name,
+            contextTypesUsed,
+            decision: 'WAIT',
+            triggered: false,
+            skipOrRejectReason: '主动会话处于 WAIT 延迟窗口内，暂不打扰',
+            executionResult: 'SKIPPED',
+            source: 'foreground_tick',
+            triggerType: selected.triggerType,
+            eventId: selected.eventId,
+          });
           continue;
         }
 
@@ -722,6 +787,19 @@ class ProactiveEngine {
               blockCategory: gateCheck.blockCategory,
               priority: selected.priority,
             },
+          });
+
+          backgroundEvaluationStore.recordEvaluation({
+            aiId: char.id,
+            aiName: char.name,
+            contextTypesUsed,
+            decision: 'BLOCKED',
+            triggered: false,
+            skipOrRejectReason: gateCheck.reason || '被 ProactiveGate 拦截',
+            executionResult: 'BLOCKED',
+            source: 'foreground_tick',
+            triggerType: selected.triggerType,
+            eventId: selected.eventId,
           });
 
           if (existingActiveEpisode) {
@@ -984,6 +1062,19 @@ class ProactiveEngine {
               requestId: lastRequestId,
               episodeId: episode.episodeId,
             });
+            backgroundEvaluationStore.recordEvaluation({
+              aiId: char.id,
+              aiName: char.name,
+              contextTypesUsed,
+              decision: 'FAILED',
+              triggered: false,
+              skipOrRejectReason: lastApiErrorMessage || '主动消息 API 调用失败',
+              executionResult: 'FAILED',
+              source: 'foreground_tick',
+              triggerType: selected.triggerType,
+              eventId: selected.eventId,
+              requestId: lastRequestId,
+            });
           } else if (lastDecisionOutcome === 'deferred') {
             activityLogger.upsertByEventId({
               eventId: selected.eventId,
@@ -999,6 +1090,19 @@ class ProactiveEngine {
               tokenUsed: anyApiCallMade ? totalTokenUsed : 0,
               requestId: lastRequestId,
               episodeId: episode.episodeId,
+            });
+            backgroundEvaluationStore.recordEvaluation({
+              aiId: char.id,
+              aiName: char.name,
+              contextTypesUsed,
+              decision: 'WAIT',
+              triggered: false,
+              skipOrRejectReason: lastRejectReason || '本次主动联系已暂缓或取消',
+              executionResult: 'SKIPPED',
+              source: 'foreground_tick',
+              triggerType: selected.triggerType,
+              eventId: selected.eventId,
+              requestId: lastRequestId,
             });
           }
           continue;
@@ -1025,6 +1129,19 @@ class ProactiveEngine {
               tokenUsed: anyApiCallMade ? totalTokenUsed : 0,
               requestId: lastRequestId,
               episodeId: currentEp.episodeId,
+            });
+            backgroundEvaluationStore.recordEvaluation({
+              aiId: char.id,
+              aiName: char.name,
+              contextTypesUsed,
+              decision: 'BLOCKED',
+              triggered: false,
+              skipOrRejectReason: postGate.reason || '发送前状态复核拦截',
+              executionResult: 'BLOCKED',
+              source: 'foreground_tick',
+              triggerType: selected.triggerType,
+              eventId: selected.eventId,
+              requestId: lastRequestId,
             });
             continue;
           }
@@ -1082,6 +1199,30 @@ class ProactiveEngine {
               requestId: lastRequestId,
               messageIds: persistedIds,
               episodeId: currentEp.episodeId,
+            });
+
+            const evalDecision: BackgroundEvaluationDecision = [
+              'life_event_followup',
+              'menstrual_care',
+              'important_event',
+              'followup_topic',
+              'device_life_event',
+              'app_usage',
+              'weather_alert',
+            ].includes(selected.triggerType)
+              ? 'TRIGGER_CARE'
+              : 'TRIGGER_MESSAGE';
+            backgroundEvaluationStore.recordEvaluation({
+              aiId: char.id,
+              aiName: char.name,
+              contextTypesUsed,
+              decision: evalDecision,
+              triggered: true,
+              executionResult: 'SUCCESS',
+              source: 'foreground_tick',
+              triggerType: selected.triggerType,
+              eventId: selected.eventId,
+              requestId: lastRequestId,
             });
 
             const nowSent = Date.now();
@@ -1163,6 +1304,19 @@ class ProactiveEngine {
               tokenUsed: anyApiCallMade ? totalTokenUsed : 0,
               requestId: lastRequestId,
               episodeId: currentEp.episodeId,
+            });
+            backgroundEvaluationStore.recordEvaluation({
+              aiId: char.id,
+              aiName: char.name,
+              contextTypesUsed,
+              decision: 'FAILED',
+              triggered: false,
+              skipOrRejectReason: dispatchRes.reason || '发送主动消息失败',
+              executionResult: 'FAILED',
+              source: 'foreground_tick',
+              triggerType: selected.triggerType,
+              eventId: selected.eventId,
+              requestId: lastRequestId,
             });
           }
         }
@@ -1391,6 +1545,47 @@ class ProactiveEngine {
       const { structuredMessages } = await this.buildEpisodeStructuredContext(character.id, episode);
       const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
 
+      // Enforce per-AI context_care permission and strict per-AI memory isolation
+      const contextCarePerm = permissionManager.checkAiPermission(character.id, 'context_care');
+      const contextCareAllowed = contextCarePerm !== 'DENY';
+      const sanitizedCharacter = contextCareAllowed
+        ? character
+        : {
+            ...character,
+            memories: [],
+            memoryMetadata: undefined,
+          };
+
+      let vaultMemoriesSummary: string | undefined;
+      if (contextCareAllowed) {
+        try {
+          const chunks = await getAiMemoryChunks(character.id);
+          if (chunks.length > 0) {
+            vaultMemoriesSummary = chunks
+              .slice(-6)
+              .map((c) => `· ${c.fileName}: ${(c.text || '').replace(/\s+/g, ' ').slice(0, 90)}`)
+              .join('\n')
+              .slice(0, 600);
+          }
+        } catch {
+          vaultMemoriesSummary = undefined;
+        }
+      }
+
+      const gatedDeviceContext = await deviceContextManager.getContextForAi(character.id).catch(() => null);
+      const deviceContextForAiParts: string[] = [];
+      if (gatedDeviceContext?.battery) {
+        deviceContextForAiParts.push(
+          `手机电量 ${gatedDeviceContext.battery.level}% (${gatedDeviceContext.battery.isCharging ? '充电中' : '未充电'})`
+        );
+      }
+      if (gatedDeviceContext?.foregroundApp?.available) {
+        deviceContextForAiParts.push(
+          `当前前台应用 ${gatedDeviceContext.foregroundApp.appName} (连续 ${gatedDeviceContext.foregroundApp.continuousUsageMinutes || 0} 分钟)`
+        );
+      }
+      const deviceContextForAi = deviceContextForAiParts.join('；') || undefined;
+
       await ensureBackendReady(`proactive:${character?.id || 'ai'}`);
       apiInvoked = true;
       const res = await apiFetch('/api/gemini/proactive-generate', {
@@ -1400,7 +1595,7 @@ class ProactiveEngine {
           requestId,
           eventId: candidate.eventId,
           episodeId: episode?.episodeId,
-          character,
+          character: sanitizedCharacter,
           triggerType: candidate.triggerType,
           eventData: candidate.eventData,
           userProfile,
@@ -1409,6 +1604,9 @@ class ProactiveEngine {
           rejectedAttempts: episode?.rejectedAttempts || [],
           currentTime: nowStr,
           apiConfig,
+          contextCareAllowed,
+          vaultMemoriesSummary,
+          deviceContextForAi,
         }),
       });
 

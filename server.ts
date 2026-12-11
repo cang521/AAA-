@@ -4111,6 +4111,107 @@ ${memosSummary}
   }
 });
 
+// 0.3 AI App Time Limit Warning & Lock Reason Generator
+app.post('/api/gemini/app-lock-reason', async (req, res) => {
+  const {
+    character,
+    userProfile,
+    targetAppName,
+    targetPackageName,
+    thresholdMinutes,
+    continuousMinutes,
+    lockDurationMinutes,
+    stage,
+    apiConfig,
+  } = req.body || {};
+
+  if (!character || typeof character.name !== 'string' || !targetAppName) {
+    return res.status(400).json({
+      success: false,
+      error: '缺少有效的角色信息或目标应用名称',
+    });
+  }
+
+  const startTime = Date.now();
+  const lockCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
+  const selectedModel = lockCfg.model;
+  const normalizedStage = stage === 'warning' ? 'warning' : 'lock';
+  const safeAppName = String(targetAppName).slice(0, 80);
+  const safePkg = String(targetPackageName || '').slice(0, 120);
+  const safeThreshold = Math.max(1, Number(thresholdMinutes) || 30);
+  const safeContinuous = Math.max(1, Number(continuousMinutes) || safeThreshold);
+  const safeLockMinutes = Math.max(1, Number(lockDurationMinutes) || 15);
+
+  try {
+    const prompt = normalizedStage === 'warning'
+      ? `你正在扮演微信好友兼手机管理员【${character.name}】。
+人设性格与说话风格：
+${character.persona || '体贴认真、口吻自然的好友'}
+用户昵称：${userProfile?.name || '你'}
+
+【当前触发的限时管理状态】：
+- 用户正在连续使用外部应用：【${safeAppName}】(${safePkg || 'Android App'})
+- 已连续使用时长：${safeContinuous} 分钟（设定上限为 ${safeThreshold} 分钟）
+- 即将采取的措施：如果用户在宽限倒计时结束前仍未放下该应用，你将会暂时锁定【${safeAppName}】 ${safeLockMinutes} 分钟。
+
+【输出要求】：
+1. 用符合你人设的自然微信口吻发送一条「限时前提醒/温柔督促」消息（1~2句话，总字数 20~80 字）。
+2. 明确提到【${safeAppName}】以及已经连续用了 ${safeContinuous} 分钟，提醒对方再不休息就只能暂时锁起来。
+3. 严禁模板化说教、严禁输出 JSON 或多余标签，直接输出消息文本。`
+      : `你正在扮演用户的手机管理员兼角色【${character.name}】。
+人设性格与说话风格：
+${character.persona || '体贴认真、口吻自然的好友'}
+用户昵称：${userProfile?.name || '你'}
+
+【当前锁屏卡片状态】：
+- 被锁定的应用：【${safeAppName}】(${safePkg || 'Android App'})
+- 用户已连续使用：${safeContinuous} 分钟（超出设定的 ${safeThreshold} 分钟阈值，且在提醒宽限期后仍继续使用）
+- 本次锁定时长：${safeLockMinutes} 分钟
+
+【输出要求】：
+1. 生成显示在「应用限时锁定卡片」上的锁屏理由正文（1~2句话，20~90字）。
+2. 必须完全符合【${character.name}】的人设与关系语气（或宠溺管束、或冷静劝阻、或元气拉着休息），说明为什么现在要帮对方锁掉【${safeAppName}】 ${safeLockMinutes} 分钟。
+3. 严禁输出标题、按钮文字、JSON 或多余解释，只输出那段锁屏理由正文。`;
+
+    const detailedRes = await callAiServiceDetailed({
+      prompt,
+      model: lockCfg.model,
+      apiKey: lockCfg.apiKey,
+      baseUrl: lockCfg.baseUrl,
+      providerType: lockCfg.providerType,
+      apiProtocol: lockCfg.apiProtocol,
+      customHeaders: lockCfg.customHeaders,
+      thinkingConfig: lockCfg.thinkingConfig,
+      stream: Boolean(lockCfg.thinkingConfig?.useStreaming),
+      timeoutMs: lockCfg.timeoutMs,
+    });
+
+    const tagCleanup = extractThinkingAndContent(detailedRes.text);
+    const replyContent = sanitizeReplyText(tagCleanup.cleanText || detailedRes.text).trim();
+    const duration = Date.now() - startTime;
+
+    return res.json({
+      success: true,
+      stage: normalizedStage,
+      text: replyContent,
+      apiLog: buildApiLogObject({
+        appName: 'AI权限-应用限时管理',
+        provider: lockCfg.providerType,
+        modelName: detailedRes?.modelUsed || selectedModel,
+        interfaceType: 'AppTimeLimitCopy',
+        category: 'text_generation',
+        durationMs: duration,
+        usage: detailedRes?.usage,
+        isRealTokens: detailedRes?.isRealTokens,
+        protocol: lockCfg.apiProtocol,
+        purpose: `AI [${character.name}] 为 [${safeAppName}] 生成${normalizedStage === 'warning' ? '限时预警提醒' : '限时锁屏理由'} (耗时 ${duration}ms)`,
+      }),
+    });
+  } catch (error: any) {
+    return handleAiEndpointError(res, error, 'App time limit reason');
+  }
+});
+
 // =========================================================================
 // Dedicated Multimodal Vision / Image Recognition Endpoint
 // Strictly reads `recognition.image` configuration — NEVER uses imageGeneration config!
@@ -4740,6 +4841,7 @@ app.post('/api/gemini/chat', async (req, res) => {
     contextMetrics: clientContextMetrics,
     crossChannelTransitionContext,
     proactiveActivityContext,
+    aiPermissionContext,
     recalledMemoriesSummary,
     userProfile,
     systemTime,
@@ -4750,6 +4852,7 @@ app.post('/api/gemini/chat', async (req, res) => {
     associatedWorldBooks,
     associatedWorldBook,
     realDeviceContext,
+    deviceContextForAi,
     weatherInfo,
     devicesSummary,
     permissions,
@@ -4758,11 +4861,15 @@ app.post('/api/gemini/chat', async (req, res) => {
     includeMemoryExtraction,
     includeLifeStateExtraction,
     activeLifeEvents,
+    screenViewCapability,
+    screenViewObservation,
+    navigationCapability,
   } = req.body;
 
   const isUnifiedMode = structuredUnifiedReply === true;
   const allowMemoryInReply = includeMemoryExtraction !== false;
   const allowLifeStateInReply = includeLifeStateExtraction !== false;
+  const isScreenViewFollowup = Boolean(screenViewObservation && typeof screenViewObservation === 'object');
 
   const startTime = Date.now();
   const requestId =
@@ -4865,10 +4972,32 @@ ${isProactiveCare ? '4. 【本次为主动经期问候触发】：请主动向�
       contextPrompt += `\n[已获授权] 用户近期备忘录摘要：\n${compactMemos}\n`;
     }
 
-    // Inject Real Device context if granted
-    if (permissions?.realDevice?.batterySense && realDeviceContext?.batteryLevel !== undefined) {
-      contextPrompt += `\n[已获真实电量感知] 用户手机当前电量：${realDeviceContext.batteryLevel}%${realDeviceContext.isCharging ? ' (充电中)' : ''}`;
+    // Inject permission-gated Real Battery & Foreground App Usage Context (only when AI permission is ALLOW and real sensor data is available)
+    const gatedBattery = deviceContextForAi?.battery;
+    if (gatedBattery && typeof gatedBattery.level === 'number') {
+      const pluggedLabel =
+        gatedBattery.pluggedType && gatedBattery.pluggedType !== 'none' && gatedBattery.pluggedType !== 'unknown'
+          ? ` / ${gatedBattery.pluggedType.toUpperCase()}供电`
+          : '';
+      contextPrompt += `\n【🔋 [已获系统授权] 用户手机实时电量感知】:
+- 当前剩余电量：${gatedBattery.level}%
+- 充电状态：${gatedBattery.isCharging ? `正在充电${pluggedLabel}` : '未连接充电器'}
+- 省电模式：${gatedBattery.isPowerSaveMode ? '已开启省电模式' : '未开启'}
+【电量感知交互原则】：仅在自然贴合话题或电量明显偏低（如 <=20% 且未充电）时像真实朋友一样随口关怀（例如提醒充电、别玩到自动关机），不要机械报数或刻意每轮提及。\n`;
+    } else if (!deviceContextForAi && permissions?.realDevice?.batterySense && realDeviceContext?.batteryLevel !== undefined) {
+      contextPrompt += `\n[已获真实电量感知] 用户手机当前电量：${realDeviceContext.batteryLevel}%${realDeviceContext.isCharging ? ' (充电中)' : ''}\n`;
     }
+
+    const gatedFg = deviceContextForAi?.foregroundApp;
+    if (gatedFg && typeof gatedFg.appName === 'string' && gatedFg.appName.trim()) {
+      contextPrompt += `\n【📱 [已获系统授权] 用户当前前台应用与真实使用时长感知】:
+- 当前正在使用的应用：${gatedFg.appName} (${gatedFg.packageName})
+- 本次连续使用时长：约 ${gatedFg.continuousUsageMinutes ?? 0} 分钟${typeof gatedFg.continuousUsageSeconds === 'number' && gatedFg.continuousUsageSeconds < 120 ? `（${gatedFg.continuousUsageSeconds} 秒）` : ''}
+- 该应用今日累计使用：${gatedFg.todayTotalMinutes ?? 0} 分钟
+- 今日设备总亮屏参考时长：${gatedFg.todayScreenTimeMinutes ?? 0} 分钟
+【应用感知交互原则】：请结合你的人设自然看待用户正在做的事与连续停留时长（如连续使用较久可温柔关心用眼或休息），严禁像系统日志一样生硬复述字段名。\n`;
+    }
+
     if (permissions?.realDevice?.geolocation && realDeviceContext?.locationCity) {
       contextPrompt += `\n[已获真实定位感知] 用户当前城市/位置：${realDeviceContext.locationCity}`;
     }
@@ -4934,11 +5063,43 @@ ${devicesSummary}
       contextPrompt += `\n${proactiveActivityContext.trim()}\n`;
     }
 
+    if (aiPermissionContext && typeof aiPermissionContext === 'string' && aiPermissionContext.trim()) {
+      contextPrompt += `\n${aiPermissionContext.trim().slice(0, 2200)}\n`;
+    }
+
+    if (isScreenViewFollowup && screenViewObservation) {
+      contextPrompt += `\n【📱 刚刚完成的一次性屏幕画面识别结果（已自动销毁原始截图，仅保留此文字摘要）】:
+- 画面内容描述：${String(screenViewObservation.description || '').slice(0, 800)}
+${screenViewObservation.detectedText ? `- 画面可见文字：${String(screenViewObservation.detectedText).slice(0, 500)}\n` : ''}${screenViewObservation.scene ? `- 画面场景分类：${String(screenViewObservation.scene).slice(0, 80)}\n` : ''}请结合以上真实识别到的屏幕画面，以符合你人设的自然口吻回复用户；本次禁止再次触发 screen_view 动作。\n`;
+    } else if (screenViewCapability && typeof screenViewCapability === 'object') {
+      if (screenViewCapability.allowed) {
+        contextPrompt += `\n【👁️ 单次查看屏幕能力状态】：当前你已具备发起单次屏幕查看的资格（若为每次询问，系统会先弹出确认窗征求用户同意）。仅当用户**明确要求你看看当前手机屏幕画面**时，才在 JSON 的 "actions" 中输出 { "type": "screen_view", "prompt": "需要重点识别的画面内容说明", "reason": "用户请求查看屏幕" }，且在本次回复中先简短表示正在看一下（严禁在未拿到识别结果前提前编造屏幕内容）。\n`;
+      } else {
+        contextPrompt += `\n【👁️ 单次查看屏幕权限受限】：当前无法查看用户屏幕（原因：${screenViewCapability.blockedReason || '权限或场景规则不允许'}）。若用户请求你查看屏幕，请如实友好地说明原因，绝不能输出 screen_view 动作或编造画面内容。\n`;
+      }
+    }
+
+    if (navigationCapability && typeof navigationCapability === 'object') {
+      if (navigationCapability.allowed) {
+        contextPrompt += `\n【🧭 页面与手机应用真实跳转能力 (applet_navigation)】:
+仅当用户**明确要求你打开某个页面/应用、看电池设置或返回桌面**时，才在 JSON 的 "actions" 中附带对应动作（仅限合法动作，禁止自动点击/滑动第三方应用内部按钮）：
+- 打开小手机内部页面：{ "type": "navigate_app", "appId": "wechat|weather|memo|menstrual|worldbook|offline|theater|permissions|ai_activity_logs|apimonitor|settings|beautification|connectivity|gamecenter|testing", "reason": "触发原因" }
+- 打开手机中已安装的外部 App：{ "type": "open_external_app", "packageNameOrName": "应用名称或包名(如 哔哩哔哩/淘宝/网易云音乐)", "reason": "触发原因" }
+- 打开系统电池设置：{ "type": "open_battery_settings", "reason": "触发原因" }
+- 返回系统主屏幕：{ "type": "go_home_screen", "reason": "触发原因" }\n`;
+      } else {
+        contextPrompt += `\n【🧭 页面与应用跳转权限受限】：当前无法自动跳转页面或打开应用（原因：${navigationCapability.blockedReason || '权限未开启'}）。若用户请求你帮忙打开应用，请如实告知无法自动跳转，绝不输出任何跳转动作。\n`;
+      }
+    }
+
     if (isUnifiedMode) {
-      contextPrompt += `\n【🎨 真实图像生成工具调用能力 (generate_image)】:
-仅当用户**明确要求你画图、生成图片、制作图片、做头像、画场景、拍一张发过来、画一只/画一幅……**时，才在 JSON 的 "actions" 数组中返回：
+      contextPrompt += `\n【🎨 真实图像生成与系统能力动作调用 (actions)】:
+1. 图像生成 (generate_image)：仅当用户**明确要求你画图、生成图片、制作图片、做头像、画场景、拍一张发过来、画一只/画一幅……**时，才在 JSON 的 "actions" 数组中返回：
 { "type": "generate_image", "prompt": "详细英文/中文视觉提示词", "imageDescription": "简明中文画面描述", "aspectRatio": "1:1", "negativePrompt": "" }
-如果用户只是闲聊或讨论图片，严禁触发画图，"actions" 必须为 []。
+2. 单次查看屏幕 (screen_view)：仅当上方显示【当前你已具备发起单次屏幕查看的资格】且用户明确让你看当前手机屏幕时，才在 "actions" 中返回：
+{ "type": "screen_view", "prompt": "需要重点观察识别的画面说明", "reason": "触发原因" }
+3. 页面与真实 App 跳转：仅当上方显示【页面与手机应用真实跳转能力】且用户明确提出跳转/打开请求时，才输出 navigate_app / open_external_app / open_battery_settings / go_home_screen。
+如果只是普通闲聊，"actions" 必须为 []。
 
 【📱 微信真人打字与分句连发习惯】:
 在真实微信聊天中，真人通常把回复拆成 1~4 条简短自然的口语气泡（每条简明随性，不要书面化大段独白）。
@@ -5358,13 +5519,34 @@ ${devicesSummary}
     let innerThought = '';
     let reasoningSummary = '';
 
-    const extractedActions: Array<{
-      type: 'generate_image';
-      prompt: string;
-      imageDescription: string;
-      aspectRatio?: string;
-      negativePrompt?: string;
-    }> = [];
+    const extractedActions: Array<
+      | {
+          type: 'generate_image';
+          prompt: string;
+          imageDescription: string;
+          aspectRatio?: string;
+          negativePrompt?: string;
+        }
+      | {
+          type: 'screen_view';
+          prompt?: string;
+          reason?: string;
+        }
+      | {
+          type: 'navigate_app';
+          appId: string;
+          reason?: string;
+        }
+      | {
+          type: 'open_external_app';
+          packageNameOrName: string;
+          reason?: string;
+        }
+      | {
+          type: 'open_battery_settings' | 'go_home_screen';
+          reason?: string;
+        }
+    > = [];
 
     const extractInlineToolTags = (rawSegment: string): string => {
       let segment = rawSegment;
@@ -5434,6 +5616,38 @@ ${devicesSummary}
                 : act.prompt.trim().slice(0, 100),
             aspectRatio: typeof act.aspectRatio === 'string' ? act.aspectRatio.trim() : '1:1',
             negativePrompt: typeof act.negativePrompt === 'string' ? act.negativePrompt.trim() : '',
+          });
+        } else if (
+          !isScreenViewFollowup &&
+          act &&
+          (act.type === 'screen_view' || act.action === 'screen_view')
+        ) {
+          extractedActions.push({
+            type: 'screen_view',
+            prompt: typeof act.prompt === 'string' ? act.prompt.trim().slice(0, 200) : undefined,
+            reason: typeof act.reason === 'string' ? act.reason.trim().slice(0, 120) : undefined,
+          });
+        } else if (act && act.type === 'navigate_app' && typeof act.appId === 'string' && act.appId.trim()) {
+          extractedActions.push({
+            type: 'navigate_app',
+            appId: act.appId.trim(),
+            reason: typeof act.reason === 'string' ? act.reason.trim().slice(0, 120) : undefined,
+          });
+        } else if (
+          act &&
+          act.type === 'open_external_app' &&
+          typeof act.packageNameOrName === 'string' &&
+          act.packageNameOrName.trim()
+        ) {
+          extractedActions.push({
+            type: 'open_external_app',
+            packageNameOrName: act.packageNameOrName.trim().slice(0, 100),
+            reason: typeof act.reason === 'string' ? act.reason.trim().slice(0, 120) : undefined,
+          });
+        } else if (act && (act.type === 'open_battery_settings' || act.type === 'go_home_screen')) {
+          extractedActions.push({
+            type: act.type,
+            reason: typeof act.reason === 'string' ? act.reason.trim().slice(0, 120) : undefined,
           });
         }
       }
@@ -8211,6 +8425,9 @@ app.post('/api/gemini/proactive-generate', async (req, res) => {
       rejectedAttempts,
       currentTime,
       apiConfig,
+      contextCareAllowed = true,
+      vaultMemoriesSummary,
+      deviceContextForAi,
     } = req.body;
     const proactiveCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
     const selectedModel = proactiveCfg.model;
@@ -8303,17 +8520,29 @@ ${
       : '【当前主动会话状态】: 尚未建立连续会话（新发起）';
 
     const realTimeStr = currentTime || formatFullDateTime(Date.now());
+    const allowLongTermCare = contextCareAllowed !== false;
+    const memoriesBlock = allowLongTermCare
+      ? `长期记忆：${(character.memories || []).join('；') || '暂无'}${
+          typeof vaultMemoriesSummary === 'string' && vaultMemoriesSummary.trim()
+            ? `\n【该角色专属长期记忆库摘要】:\n${vaultMemoriesSummary.trim().slice(0, 900)}`
+            : ''
+        }`
+      : '长期记忆：已按用户权限配置屏蔽（禁止使用长期记忆或生活关怀细节）';
+    const deviceContextBlock =
+      typeof deviceContextForAi === 'string' && deviceContextForAi.trim()
+        ? `\n【经用户授权的设备实时上下文】:\n${deviceContextForAi.trim().slice(0, 500)}\n`
+        : '';
 
     const systemPrompt = `你现在正在扮演仿真微信中的 AI 角色：【${character.name}】(微信号: ${character.wxid || 'ai_user'})。
 角色身份与人设：${character.persona}
 性格特征与口吻：${character.personality || '自然亲切'}
-${character.relationship ? `与用户的关系：${character.relationship}\n` : ''}长期记忆：${(character.memories || []).join('；') || '暂无'}
+${character.relationship ? `与用户的关系：${character.relationship}\n` : ''}${memoriesBlock}
 
 对话人（你的微信好友）：
 - 姓名/昵称：${userDisplayName}
 
 【当前真实本地时间】：${realTimeStr}
-
+${deviceContextBlock}
 【本次触发事件与背景】：
 ${triggerDescription}
 

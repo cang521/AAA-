@@ -15,6 +15,12 @@ import { systemCapabilityManager } from './SystemCapabilityManager';
 import { activityLogger } from './ActivityLogger';
 import { nativeNotificationService } from '../NativeNotificationService';
 import { androidPermissionBridgeClient } from './AndroidPermissionBridgeClient';
+import { askPromptBridge } from './askPromptBridge';
+import { screenViewPipeline } from './ScreenViewPipeline';
+import { navigationExecutor, NavigationTarget } from './NavigationExecutor';
+import { appTimeLimitStore } from './AppTimeLimitStore';
+import { appLockManager } from './AppLockManager';
+import { loadCharacters } from '../storage';
 
 export interface ActionRequest {
   aiId: string;
@@ -157,23 +163,37 @@ class ActionExecutor {
       };
     }
 
-    // 4. If action requires user confirmation (ASK)
+    // 4. If action requires user confirmation (ASK), open interactive confirmation dialog
     if (permLevel === 'ASK') {
-      activityLogger.log({
+      const decision = await askPromptBridge.requestUserConfirmation({
         aiId,
         aiName,
-        eventType: 'ACTION_REQUEST',
-        requestedAction: actionName,
-        trigger,
-        permissionResult: 'ASK_PENDING',
-        executionResult: 'NOT_ATTEMPTED',
-        failureReason: '权限设置为【每次询问】，等待用户手动授权',
-        metadata: { actionId, payload },
+        actionType: actionId,
+        permissionId: actionId,
+        actionTitle: actionName,
+        sceneName: sceneRule.sceneName,
+        description:
+          payload?.askDescription ||
+          `【${aiName}】请求在当前【${sceneRule.sceneName}】场景下执行【${actionName}】。`,
       });
-      return {
-        success: false,
-        message: '该动作权限为每次询问，需要用户批准确认。',
-      };
+      if (!decision.allowed) {
+        activityLogger.log({
+          aiId,
+          aiName,
+          eventType: 'ACTION_REQUEST',
+          requestedAction: actionName,
+          trigger,
+          permissionResult: 'DENY',
+          executionResult: 'REJECTED',
+          failureReason: '权限为【每次询问】，用户在确认弹窗中选择拒绝',
+          metadata: { actionId, payload },
+        });
+        return {
+          success: false,
+          blockedByTier: 'AI_PERMISSION',
+          message: '用户拒绝了本次动作授权。',
+        };
+      }
     }
 
     // 5. Execution
@@ -198,10 +218,71 @@ class ActionExecutor {
         if (!result.success) throw new Error(result.message || '设备振动执行失败');
         executionMessage = result.message || '设备振动已执行';
       } else if (actionId === 'applet_navigation' && typeof window !== 'undefined') {
-        const appId = String(payload?.appId || '').trim();
-        if (!appId) throw new Error('缺少需要打开的小手机应用ID');
-        window.dispatchEvent(new CustomEvent('ai_navigate_app', { detail: { appId, aiId } }));
-        executionMessage = `已打开小手机应用：${appId}`;
+        const targetType = String(payload?.targetType || '').trim();
+        let target: NavigationTarget;
+        if (targetType === 'external_app') {
+          target = {
+            type: 'external_app',
+            packageNameOrName: String(payload?.packageNameOrName || payload?.appId || '').trim(),
+          };
+        } else if (targetType === 'battery_settings') {
+          target = { type: 'battery_settings' };
+        } else if (targetType === 'alarm_settings') {
+          target = { type: 'alarm_settings' };
+        } else if (targetType === 'home_screen') {
+          target = { type: 'home_screen' };
+        } else if (targetType === 'open_ai_chat') {
+          target = { type: 'open_ai_chat', targetAiId: String(payload?.targetAiId || aiId).trim() };
+        } else {
+          const appId = String(payload?.appId || '').trim();
+          if (!appId) throw new Error('缺少需要打开的小手机应用ID');
+          target = { type: 'internal_app', appId };
+        }
+        const navRes = await navigationExecutor.executeNavigation({
+          aiId,
+          aiName,
+          target,
+          trigger,
+          userRequested: Boolean(payload?.userRequested),
+          skipPermissionCheck: true,
+        });
+        if (!navRes.success) throw new Error(navRes.message);
+        executionMessage = navRes.message;
+      } else if (actionId === 'screen_view') {
+        const result = await screenViewPipeline.captureAndAnalyzeScreenOnce({
+          aiId,
+          aiName,
+          trigger,
+          customPrompt: payload?.prompt,
+          source: payload?.source || 'AI动作调度-屏幕查看',
+          skipPermissionCheck: true,
+        });
+        if (!result.success) {
+          throw new Error(result.error || '单次屏幕查看与识别失败');
+        }
+        executionMessage = `已完成单次屏幕查看：${(result.description || '').slice(0, 60)}`;
+      } else if (actionId === 'app_time_limit') {
+        const pkg = String(payload?.packageName || '').trim();
+        const rule =
+          appTimeLimitStore.getConfig().rules.find((r) => r.packageName === pkg) ||
+          appTimeLimitStore.getConfig().rules[0];
+        if (!rule) {
+          throw new Error('尚未配置需要限时锁定的目标应用规则');
+        }
+        const ai = loadCharacters().find((c) => c.id === aiId) || {
+          id: aiId,
+          name: aiName,
+          avatar: '',
+          wxid: aiId,
+          persona: '',
+        };
+        const lock = await appLockManager.activateLockNow(
+          rule,
+          ai as any,
+          Number(payload?.continuousMinutes) || rule.thresholdMinutes,
+          true
+        );
+        executionMessage = `已激活【${lock.targetAppName}】限时锁定（${rule.lockDurationMinutes} 分钟）`;
       } else {
         const notImplementedMessage = `动作【${actionName || actionId}】尚未接入真实执行器`;
         activityLogger.log({
