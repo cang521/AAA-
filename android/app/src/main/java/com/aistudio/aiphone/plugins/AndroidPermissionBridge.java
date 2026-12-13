@@ -2910,6 +2910,16 @@ public class AndroidPermissionBridge extends Plugin {
     public void activateNativeAppLock(PluginCall call) {
         try {
             Context context = getContext();
+            if (!AppLockStore.isEnforcementEnabled()) {
+                AppLockStore.clearAllActiveLocks(context);
+                AppLockOverlayController.getInstance(context).detach();
+                JSObject disabled = createResult(false, "全屏应用锁定与触摸遮罩已停用；使用时长监测和提醒仍可使用");
+                disabled.put("errorCode", "FULLSCREEN_LOCK_DISABLED");
+                disabled.put("canOverlay", false);
+                disabled.put("showing", false);
+                call.resolve(disabled);
+                return;
+            }
             JSONObject lockObj = new JSONObject();
             lockObj.put("lockId", call.getString("lockId", ""));
             lockObj.put("targetPackage", call.getString("targetPackage", ""));
@@ -2947,6 +2957,16 @@ public class AndroidPermissionBridge extends Plugin {
     public void showVisualTestAppLock(PluginCall call) {
         try {
             Context context = getContext();
+            if (!AppLockStore.isEnforcementEnabled()) {
+                AppLockStore.clearAllActiveLocks(context);
+                AppLockOverlayController.getInstance(context).detach();
+                JSObject disabled = createResult(false, "全屏应用锁定与触摸遮罩已停用，视觉锁屏测试不可用");
+                disabled.put("errorCode", "FULLSCREEN_LOCK_DISABLED");
+                disabled.put("canOverlay", false);
+                disabled.put("showing", false);
+                call.resolve(disabled);
+                return;
+            }
             AppLockOverlayController ctrl = AppLockOverlayController.getInstance(context);
             ctrl.attach(context);
             if (!ctrl.canDisplayOverlayNow()) {
