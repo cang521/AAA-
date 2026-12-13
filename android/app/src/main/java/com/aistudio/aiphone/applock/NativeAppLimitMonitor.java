@@ -1082,11 +1082,19 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
     }
 
     public String resolveCurrentForegroundPackage() {
-        String accPkg = AiAccessibilityService.isRunning()
-            ? AiAccessibilityService.getLatestForegroundPackage()
-            : "";
-        if (accPkg != null && !accPkg.isEmpty()) {
-            return accPkg;
+        if (!isScreenInteractiveAndUnlocked()) {
+            return "";
+        }
+        if (AiAccessibilityService.isRunning()) {
+            String livePkg = AiAccessibilityService.resolveCurrentVisibleAppPackage(appContext);
+            if (livePkg != null && !livePkg.isEmpty()) {
+                return livePkg;
+            }
+            String accPkg = AiAccessibilityService.getLatestForegroundPackage();
+            if (accPkg != null && !accPkg.isEmpty()) {
+                return accPkg;
+            }
+            return "";
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             try {

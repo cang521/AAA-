@@ -1,16 +1,22 @@
 package com.aistudio.aiphone.services;
 
 import android.accessibilityservice.AccessibilityService;
+import android.app.KeyguardManager;
 import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.ColorSpace;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.HardwareBuffer;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
@@ -18,6 +24,8 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.TextView;
@@ -117,7 +125,11 @@ public class AiAccessibilityService extends AccessibilityService {
     private static final Set<ForegroundChangeListener> listeners = new CopyOnWriteArraySet<>();
 
     private final Set<String> cachedImePackages = new HashSet<>();
+    private final Set<String> cachedLauncherPackages = new HashSet<>();
+    private volatile String cachedDefaultLauncherPackage = "";
     private long lastImeRefreshAt = 0L;
+    private long lastLauncherRefreshAt = 0L;
+    private volatile long lastWindowsProbeAt = 0L;
 
     private final Object overlayLock = new Object();
     private View activeNoticeOverlayView = null;
@@ -153,6 +165,84 @@ public class AiAccessibilityService extends AccessibilityService {
         if (listener != null) {
             listeners.remove(listener);
         }
+    }
+
+    public static String getDefaultLauncherPackage(Context context) {
+        AiAccessibilityService svc = activeInstance;
+        if (svc != null) {
+            svc.refreshLauncherPackagesIfNeeded(false);
+            if (svc.cachedDefaultLauncherPackage != null && !svc.cachedDefaultLauncherPackage.isEmpty()) {
+                return svc.cachedDefaultLauncherPackage;
+            }
+        }
+        if (context == null) return "";
+        try {
+            PackageManager pm = context.getPackageManager();
+            Intent homeIntent = new Intent(Intent.ACTION_MAIN);
+            homeIntent.addCategory(Intent.CATEGORY_HOME);
+            ResolveInfo ri = pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY);
+            if (ri != null && ri.activityInfo != null && ri.activityInfo.packageName != null) {
+                return ri.activityInfo.packageName;
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    public static boolean isLauncherPackage(Context context, String pkg) {
+        if (pkg == null || pkg.trim().isEmpty()) return false;
+        String target = pkg.trim();
+        AiAccessibilityService svc = activeInstance;
+        if (svc != null) {
+            svc.refreshLauncherPackagesIfNeeded(false);
+            if (svc.cachedLauncherPackages.contains(target)) {
+                return true;
+            }
+        }
+        if (context == null) return false;
+        try {
+            PackageManager pm = context.getPackageManager();
+            Intent homeIntent = new Intent(Intent.ACTION_MAIN);
+            homeIntent.addCategory(Intent.CATEGORY_HOME);
+            List<ResolveInfo> list = pm.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY);
+            if (list != null) {
+                for (ResolveInfo ri : list) {
+                    if (ri != null && ri.activityInfo != null && target.equals(ri.activityInfo.packageName)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    public static void markNavigatedToHome(Context context) {
+        String launcher = getDefaultLauncherPackage(context);
+        markNavigatedToPackage(launcher);
+    }
+
+    public static void markNavigatedToPackage(String pkg) {
+        String normalized = pkg != null ? pkg.trim() : "";
+        long nowWall = System.currentTimeMillis();
+        long nowElapsed = SystemClock.elapsedRealtime();
+        latestForegroundPackage = normalized;
+        latestForegroundChangedAt = nowWall;
+        latestForegroundChangedElapsedAt = nowElapsed;
+        lastRawEventAt = nowElapsed;
+    }
+
+    /**
+     * Resolves the real currently visible foreground package using live interactive Accessibility windows
+     * (skipping TYPE_ACCESSIBILITY_OVERLAY and TYPE_INPUT_METHOD), detecting opened SystemUI Shade/Recents,
+     * Launcher, Settings, or top application window. Returns "" when screen is off, keyguard locked, or service inactive.
+     */
+    public static String resolveCurrentVisibleAppPackage(Context context) {
+        AiAccessibilityService svc = activeInstance;
+        if (svc == null || !isServiceRunning) {
+            return "";
+        }
+        return svc.resolveCurrentVisibleAppPackageInternal();
     }
 
     /**
@@ -576,6 +666,7 @@ public class AiAccessibilityService extends AccessibilityService {
         activeInstance = this;
         cleanupEphemeralScreenCache(this);
         refreshImePackagesIfNeeded(true);
+        refreshLauncherPackagesIfNeeded(true);
         AppLockOverlayController.getInstance(this).attach(this);
         NativeAppLimitMonitor.getInstance(this).attach();
         Log.i(TAG, "AiAccessibilityService successfully connected");
@@ -591,17 +682,30 @@ public class AiAccessibilityService extends AccessibilityService {
         }
 
         CharSequence pkgSeq = event.getPackageName();
-        if (pkgSeq == null) return;
-        String pkg = pkgSeq.toString().trim();
+        String pkg = pkgSeq != null ? pkgSeq.toString().trim() : "";
+        CharSequence clsSeq = event.getClassName();
+        String clsName = clsSeq != null ? clsSeq.toString().trim() : "";
+
+        // TYPE_WINDOWS_CHANGED often arrives with null packageName when switching to Home/Recents/SystemUI
+        if (pkg.isEmpty() && eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            long nowProbe = SystemClock.elapsedRealtime();
+            if ((nowProbe - lastWindowsProbeAt) < 180L) {
+                return;
+            }
+            lastWindowsProbeAt = nowProbe;
+            pkg = resolveCurrentVisibleAppPackageInternal();
+        }
         if (pkg.isEmpty()) return;
 
-        // Ignore IME keyboards and non-app transient system UI overlays
-        if (isIgnoredTransientPackage(pkg)) {
+        // Ignore IME keyboards and strictly non-leaving transient popups (e.g., volume slider/toast),
+        // but NEVER ignore SystemUI Notification Shade / Recents / Launcher / PermissionController / Settings.
+        if (isIgnoredTransientPackage(pkg, clsName)) {
             return;
         }
 
-        // Prevent flicker loop: ignore self-package window events caused by our own Accessibility overlay
+        // Prevent flicker loop for our own non-Activity overlay views while NEVER ignoring MainActivity switches
         if (getPackageName().equals(pkg)
+            && !isActivityClassName(clsName)
             && AppLockOverlayController.getInstance(this).shouldIgnoreOwnPackageWindowEvent()) {
             return;
         }
@@ -629,15 +733,195 @@ public class AiAccessibilityService extends AccessibilityService {
         }
     }
 
-    private boolean isIgnoredTransientPackage(String pkg) {
-        if ("com.android.systemui".equals(pkg)
-            || "android".equals(pkg)
-            || "com.android.permissioncontroller".equals(pkg)
-            || "com.google.android.permissioncontroller".equals(pkg)) {
-            return true;
+    private String resolveCurrentVisibleAppPackageInternal() {
+        if (!isScreenInteractiveAndUnlockedInternal()) {
+            return "";
         }
         refreshImePackagesIfNeeded(false);
-        return cachedImePackages.contains(pkg);
+        refreshLauncherPackagesIfNeeded(false);
+
+        int screenHeight = getResources().getDisplayMetrics().heightPixels;
+        if (screenHeight <= 0) screenHeight = 1920;
+
+        String topAppPkg = "";
+        int topAppLayer = Integer.MIN_VALUE;
+        String topSystemPkg = "";
+        int topSystemLayer = Integer.MIN_VALUE;
+
+        try {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows != null) {
+                for (AccessibilityWindowInfo w : windows) {
+                    if (w == null) continue;
+                    int type = w.getType();
+                    if (type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+                        || type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+                        || type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER) {
+                        continue;
+                    }
+
+                    String wPkg = "";
+                    AccessibilityNodeInfo root = null;
+                    try {
+                        root = w.getRoot();
+                        if (root != null && root.getPackageName() != null) {
+                            wPkg = root.getPackageName().toString().trim();
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (root != null) {
+                            try {
+                                root.recycle();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+
+                    if (wPkg.isEmpty() || cachedImePackages.contains(wPkg)) {
+                        continue;
+                    }
+
+                    int layer = w.getLayer();
+                    if (type == AccessibilityWindowInfo.TYPE_SYSTEM) {
+                        Rect bounds = new Rect();
+                        w.getBoundsInScreen(bounds);
+                        String title = w.getTitle() != null ? w.getTitle().toString() : "";
+                        boolean largeCover = bounds.height() > Math.round(screenHeight * 0.35f);
+                        boolean interactiveSys = w.isFocused() || w.isActive() || largeCover;
+                        if (!interactiveSys) {
+                            continue;
+                        }
+                        if (!largeCover && isIgnoredSystemUiTitle(title)) {
+                            continue;
+                        }
+                        if (layer >= topSystemLayer) {
+                            topSystemLayer = layer;
+                            topSystemPkg = wPkg;
+                        }
+                    } else if (type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        if (layer >= topAppLayer) {
+                            topAppLayer = layer;
+                            topAppPkg = wPkg;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        if (!topSystemPkg.isEmpty() && topSystemLayer >= topAppLayer) {
+            return topSystemPkg;
+        }
+        if (!topAppPkg.isEmpty()) {
+            return topAppPkg;
+        }
+
+        AccessibilityNodeInfo activeRoot = null;
+        try {
+            activeRoot = getRootInActiveWindow();
+            if (activeRoot != null && activeRoot.getPackageName() != null) {
+                String rootPkg = activeRoot.getPackageName().toString().trim();
+                if (!rootPkg.isEmpty()
+                    && !cachedImePackages.contains(rootPkg)
+                    && !(getPackageName().equals(rootPkg)
+                        && AppLockOverlayController.getInstance(this).shouldIgnoreOwnPackageWindowEvent())) {
+                    return rootPkg;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (activeRoot != null) {
+                try {
+                    activeRoot.recycle();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        return latestForegroundPackage != null ? latestForegroundPackage : "";
+    }
+
+    private boolean isScreenInteractiveAndUnlockedInternal() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isInteractive()) {
+                return false;
+            }
+            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            if (km != null && km.isKeyguardLocked()) {
+                return false;
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private boolean isActivityClassName(String clsName) {
+        if (clsName == null || clsName.isEmpty()) return false;
+        String lower = clsName.toLowerCase();
+        return lower.contains("activity") || clsName.equals(getPackageName() + ".MainActivity");
+    }
+
+    private boolean isIgnoredSystemUiTitle(String title) {
+        if (title == null || title.isEmpty()) return false;
+        String lower = title.toLowerCase();
+        return lower.contains("volume")
+            || lower.contains("音量")
+            || lower.contains("brightness")
+            || lower.contains("亮度")
+            || lower.contains("toast");
+    }
+
+    private boolean isIgnoredTransientPackage(String pkg, String className) {
+        refreshImePackagesIfNeeded(false);
+        if (cachedImePackages.contains(pkg)) {
+            return true;
+        }
+        String lowerCls = className != null ? className.toLowerCase() : "";
+        if ("com.android.systemui".equals(pkg)) {
+            return lowerCls.contains("volumedialog")
+                || lowerCls.contains("volumepanel")
+                || lowerCls.contains("brightnessdialog")
+                || lowerCls.contains("toast")
+                || lowerCls.contains("clipboard");
+        }
+        if ("android".equals(pkg)) {
+            return lowerCls.contains("toast");
+        }
+        return false;
+    }
+
+    private void refreshLauncherPackagesIfNeeded(boolean force) {
+        long now = SystemClock.elapsedRealtime();
+        if (!force && (now - lastLauncherRefreshAt) < 60_000L) {
+            return;
+        }
+        lastLauncherRefreshAt = now;
+        try {
+            PackageManager pm = getPackageManager();
+            Intent homeIntent = new Intent(Intent.ACTION_MAIN);
+            homeIntent.addCategory(Intent.CATEGORY_HOME);
+            ResolveInfo def = pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY);
+            if (def != null && def.activityInfo != null && def.activityInfo.packageName != null) {
+                cachedDefaultLauncherPackage = def.activityInfo.packageName;
+            }
+            List<ResolveInfo> list = pm.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY);
+            synchronized (cachedLauncherPackages) {
+                cachedLauncherPackages.clear();
+                if (!cachedDefaultLauncherPackage.isEmpty()) {
+                    cachedLauncherPackages.add(cachedDefaultLauncherPackage);
+                }
+                if (list != null) {
+                    for (ResolveInfo ri : list) {
+                        if (ri != null && ri.activityInfo != null && ri.activityInfo.packageName != null) {
+                            cachedLauncherPackages.add(ri.activityInfo.packageName);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void refreshImePackagesIfNeeded(boolean force) {

@@ -2,6 +2,7 @@ package com.aistudio.aiphone.applock;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
+import android.app.KeyguardManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -21,6 +22,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
@@ -97,6 +99,10 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
     private boolean currentIsVisualTest = false;
     private boolean currentIsDark = false;
 
+    private static final long FOREGROUND_WATCHDOG_INTERVAL_MS = 350L;
+    private static final long NON_TARGET_BACKSTOP_MS = 900L;
+    private static final long VISUAL_TEST_MAX_LIFETIME_MS = 12_000L;
+
     // Explicit anti-flicker & state-machine flags
     private volatile boolean isLockOverlayShowing = false;
     private volatile String lockedTargetPackage = "";
@@ -104,10 +110,15 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
     private volatile boolean mainActivityActuallyForeground = false;
     private volatile long navigationAuthorizedUntilElapsedMs = 0L;
     private volatile long overlayInternalWindowEventUntilElapsedMs = 0L;
+    private volatile long lastConfirmedOnTargetElapsedMs = 0L;
+    private volatile long overlayShownElapsedMs = 0L;
     private volatile String overlayLifecycleState = "IDLE"; // IDLE | LOCKING | LOCKED | UNLOCKING
     private volatile String activeWindowTypeLabel = "NONE";
     private volatile boolean isLockIntroAnimating = false;
     private volatile boolean isUnlockAnimating = false;
+    private volatile boolean pendingUnlockRemovalAuthorized = false;
+    private String pendingUnlockRemovalLockId = "";
+    private String pendingUnlockRemovalPkg = "";
     private boolean isAttached = false;
 
     private final Runnable testAutoDismissRunnable = new Runnable() {
@@ -132,11 +143,77 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         }
     };
 
-    private final BroadcastReceiver screenOnReceiver = new BroadcastReceiver() {
+    private final BroadcastReceiver screenStateReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (intent != null && Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
+            if (intent == null || intent.getAction() == null) return;
+            String action = intent.getAction();
+            if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                mainHandler.post(() -> dismissOverlayImmediate(true));
+            } else if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
                 recheckNow();
+            }
+        }
+    };
+
+    private final Runnable foregroundWatchdogRunnable = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                if (!isLockOverlayShowing || overlayRootView == null) {
+                    return;
+                }
+                if (!isScreenInteractiveAndUnlocked()) {
+                    dismissOverlayImmediate(true);
+                    return;
+                }
+                long nowElapsed = SystemClock.elapsedRealtime();
+                if (currentIsVisualTest) {
+                    if ((nowElapsed - overlayShownElapsedMs) > VISUAL_TEST_MAX_LIFETIME_MS
+                        || !mainActivityActuallyForeground) {
+                        dismissOverlayImmediate(true);
+                        return;
+                    }
+                    String liveFg = resolveVerifiedForegroundPackage();
+                    if (!liveFg.isEmpty() && !appContext.getPackageName().equals(liveFg)) {
+                        dismissOverlayImmediate(true);
+                        return;
+                    }
+                    mainHandler.postDelayed(this, FOREGROUND_WATCHDOG_INTERVAL_MS);
+                    return;
+                }
+
+                if (!AiAccessibilityService.isRunning()
+                    || mainActivityActuallyForeground
+                    || nowElapsed < navigationAuthorizedUntilElapsedMs) {
+                    dismissOverlayImmediate(true);
+                    return;
+                }
+
+                if (!isUnlockAnimating) {
+                    JSONObject activeLock = AppLockStore.getActiveLockForPackage(
+                        appContext, currentLockedPackage, System.currentTimeMillis());
+                    if (activeLock == null) {
+                        dismissOverlayImmediate(true);
+                        return;
+                    }
+                }
+
+                String liveFg = resolveVerifiedForegroundPackage();
+                if (!currentLockedPackage.isEmpty() && currentLockedPackage.equals(liveFg)) {
+                    lastConfirmedOnTargetElapsedMs = nowElapsed;
+                } else if (!liveFg.isEmpty()) {
+                    dismissOverlayImmediate(true);
+                    return;
+                } else if ((nowElapsed - lastConfirmedOnTargetElapsedMs) >= NON_TARGET_BACKSTOP_MS) {
+                    dismissOverlayImmediate(true);
+                    return;
+                }
+
+                mainHandler.postDelayed(this, FOREGROUND_WATCHDOG_INTERVAL_MS);
+            } catch (Throwable t) {
+                Log.w(TAG, "foregroundWatchdog fail-open dismiss", t);
+                dismissOverlayImmediate(true);
             }
         }
     };
@@ -178,14 +255,17 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         if (!isAttached) {
             AiAccessibilityService.addForegroundChangeListener(this);
             try {
-                IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_ON);
+                IntentFilter filter = new IntentFilter();
+                filter.addAction(Intent.ACTION_SCREEN_OFF);
+                filter.addAction(Intent.ACTION_SCREEN_ON);
+                filter.addAction(Intent.ACTION_USER_PRESENT);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    appContext.registerReceiver(screenOnReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+                    appContext.registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
                 } else {
-                    appContext.registerReceiver(screenOnReceiver, filter);
+                    appContext.registerReceiver(screenStateReceiver, filter);
                 }
             } catch (Throwable t) {
-                Log.w(TAG, "registerReceiver SCREEN_ON failed: " + t.getMessage());
+                Log.w(TAG, "registerReceiver screenState failed: " + t.getMessage());
             }
             isAttached = true;
         }
@@ -196,7 +276,7 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         AiAccessibilityService.removeForegroundChangeListener(this);
         if (isAttached) {
             try {
-                appContext.unregisterReceiver(screenOnReceiver);
+                appContext.unregisterReceiver(screenStateReceiver);
             } catch (Throwable ignored) {}
             isAttached = false;
         }
@@ -206,7 +286,7 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
     public void onMainActivityResumed() {
         mainActivityActuallyForeground = true;
         mainHandler.post(() -> {
-            if (isLockOverlayShowing && !currentIsVisualTest && !isUnlockAnimating) {
+            if (isLockOverlayShowing && !currentIsVisualTest) {
                 dismissOverlayImmediate(true);
             }
         });
@@ -214,10 +294,20 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
 
     public void onMainActivityPaused() {
         mainActivityActuallyForeground = false;
+        if (currentIsVisualTest && isLockOverlayShowing) {
+            mainHandler.post(() -> {
+                if (currentIsVisualTest && !mainActivityActuallyForeground) {
+                    dismissOverlayImmediate(true);
+                }
+            });
+        }
     }
 
     public void onMainActivityDestroyed() {
         mainActivityActuallyForeground = false;
+        if (isLockOverlayShowing) {
+            mainHandler.post(() -> dismissOverlayImmediate(true));
+        }
     }
 
     public boolean isMainActivityActuallyForeground() {
@@ -229,7 +319,7 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
      * does NOT get treated as a switch to our own AI Phone app (preventing flicker loops).
      */
     public boolean shouldIgnoreOwnPackageWindowEvent() {
-        if (mainActivityActuallyForeground) {
+        if (mainActivityActuallyForeground || currentIsVisualTest || !AiAccessibilityService.isRunning()) {
             return false;
         }
         long nowElapsed = SystemClock.elapsedRealtime();
@@ -246,8 +336,11 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
 
     public void recheckNow() {
         mainHandler.post(() -> {
-            String latestPkg = NativeAppLimitMonitor.getInstance(appContext).resolveCurrentForegroundPackage();
-            evaluateForegroundPackage(latestPkg);
+            String livePkg = resolveVerifiedForegroundPackage();
+            if (livePkg.isEmpty()) {
+                livePkg = NativeAppLimitMonitor.getInstance(appContext).resolveCurrentForegroundPackage();
+            }
+            evaluateForegroundPackage(livePkg);
         });
     }
 
@@ -310,126 +403,213 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         });
     }
 
-    private void evaluateForegroundPackage(String pkg) {
-        if (isUnlockAnimating) {
-            return;
+    private boolean isScreenInteractiveAndUnlocked() {
+        try {
+            PowerManager pm = (PowerManager) appContext.getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isInteractive()) {
+                return false;
+            }
+            KeyguardManager km = (KeyguardManager) appContext.getSystemService(Context.KEYGUARD_SERVICE);
+            if (km != null && km.isKeyguardLocked()) {
+                return false;
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return true;
         }
-        if (currentIsVisualTest && isLockOverlayShowing) {
-            return;
-        }
+    }
+
+    private boolean isForbiddenOverlayContextPackage(String pkg) {
         if (pkg == null || pkg.trim().isEmpty()) {
-            dismissOverlayImmediate(true);
-            return;
+            return true;
         }
-        String trimmed = pkg.trim();
+        String p = pkg.trim();
+        if (appContext.getPackageName().equals(p)
+            || "com.android.systemui".equals(p)
+            || "android".equals(p)
+            || "com.android.settings".equals(p)
+            || "com.android.permissioncontroller".equals(p)
+            || "com.google.android.permissioncontroller".equals(p)) {
+            return true;
+        }
+        return AiAccessibilityService.isLauncherPackage(appContext, p);
+    }
 
-        if (appContext.getPackageName().equals(trimmed)) {
-            if (shouldIgnoreOwnPackageWindowEvent()) {
-                return;
-            }
-            if (mainActivityActuallyForeground || SystemClock.elapsedRealtime() < navigationAuthorizedUntilElapsedMs) {
+    private String resolveVerifiedForegroundPackage() {
+        if (!isScreenInteractiveAndUnlocked() || !AiAccessibilityService.isRunning()) {
+            return "";
+        }
+        String live = AiAccessibilityService.resolveCurrentVisibleAppPackage(appContext);
+        return live != null ? live.trim() : "";
+    }
+
+    private void evaluateForegroundPackage(String pkg) {
+        try {
+            if (!isScreenInteractiveAndUnlocked()) {
                 dismissOverlayImmediate(true);
-            }
-            return;
-        }
-
-        lastRealForegroundPackage = trimmed;
-
-        long now = System.currentTimeMillis();
-        JSONObject activeLock = AppLockStore.getActiveLockForPackage(appContext, trimmed, now);
-        if (activeLock == null) {
-            if (isLockOverlayShowing && SystemClock.elapsedRealtime() < overlayInternalWindowEventUntilElapsedMs) {
                 return;
             }
+            if (currentIsVisualTest && isLockOverlayShowing) {
+                String trimmedTest = pkg != null ? pkg.trim() : "";
+                if (!mainActivityActuallyForeground
+                    || (!trimmedTest.isEmpty() && !appContext.getPackageName().equals(trimmedTest))) {
+                    dismissOverlayImmediate(true);
+                }
+                return;
+            }
+            if (!AiAccessibilityService.isRunning()
+                || mainActivityActuallyForeground
+                || SystemClock.elapsedRealtime() < navigationAuthorizedUntilElapsedMs) {
+                dismissOverlayImmediate(true);
+                return;
+            }
+            if (pkg == null || pkg.trim().isEmpty()) {
+                dismissOverlayImmediate(true);
+                return;
+            }
+            String trimmed = pkg.trim();
+
+            if (appContext.getPackageName().equals(trimmed)) {
+                if (shouldIgnoreOwnPackageWindowEvent() && !lockedTargetPackage.isEmpty()) {
+                    String liveFg = resolveVerifiedForegroundPackage();
+                    if (lockedTargetPackage.equals(liveFg)) {
+                        lastConfirmedOnTargetElapsedMs = SystemClock.elapsedRealtime();
+                        return;
+                    }
+                }
+                dismissOverlayImmediate(true);
+                return;
+            }
+
+            if (isForbiddenOverlayContextPackage(trimmed)) {
+                dismissOverlayImmediate(true);
+                return;
+            }
+
+            lastRealForegroundPackage = trimmed;
+
+            long now = System.currentTimeMillis();
+            JSONObject activeLock = AppLockStore.getActiveLockForPackage(appContext, trimmed, now);
+            if (activeLock == null) {
+                dismissOverlayImmediate(true);
+                return;
+            }
+
+            String lockId = activeLock.optString("lockId", "");
+            if (overlayRootView != null && lockId.equals(currentLockId) && isViewAttachedSafely(overlayRootView)) {
+                currentLockEndTime = activeLock.optLong("lockEndTime", now);
+                lastConfirmedOnTargetElapsedMs = SystemClock.elapsedRealtime();
+                return;
+            }
+
+            if (isUnlockAnimating) {
+                return;
+            }
+
+            showOverlayForLock(activeLock, false);
+        } catch (Throwable t) {
+            Log.w(TAG, "evaluateForegroundPackage fail-open dismiss", t);
             dismissOverlayImmediate(true);
-            return;
         }
-
-        String lockId = activeLock.optString("lockId", "");
-        if (overlayRootView != null && lockId.equals(currentLockId) && isViewAttachedSafely(overlayRootView)) {
-            currentLockEndTime = activeLock.optLong("lockEndTime", now);
-            return;
-        }
-
-        showOverlayForLock(activeLock, false);
     }
 
     private void showOverlayForLock(JSONObject lockObj, boolean isVisualTest) {
         dismissOverlayImmediate(true);
 
-        WindowManager wm = resolveWindowManager();
-        int windowType = resolveOverlayWindowType();
-        if (wm == null || windowType == -1) {
-            Log.w(TAG, "Cannot display app lock overlay: missing AccessibilityService or DrawOverApps permission");
-            AppLockStore.appendMonitorLog(appContext, "LOCKED", lockObj.optString("targetPackage", ""),
-                lockObj.optString("targetAppName", ""), "OVERLAY_UNAVAILABLE",
-                "无障碍服务未开启且未授予悬浮窗权限，无法覆盖目标应用", "OVERLAY_PERMISSION_MISSING");
-            return;
-        }
-
-        String lockId = lockObj.optString("lockId", "");
-        String targetPkg = lockObj.optString("targetPackage", "");
-        String targetAppName = lockObj.optString("targetAppName", targetPkg);
-        String aiId = lockObj.optString("aiId", "default_ai");
-        String aiName = lockObj.optString("aiName", "AI 管理员");
-        String aiAvatar = lockObj.optString("aiAvatar", "");
-        if (aiAvatar.isEmpty()) {
-            aiAvatar = AppLockStore.getAiAvatar(appContext, aiId);
-        }
-        String reason = lockObj.optString("reason", "连续使用时间已超过设定上限，先休息一下吧。");
-        long endMs = lockObj.optLong("lockEndTime", System.currentTimeMillis() + 60_000L);
-        String visualTestMode = lockObj.optString("visualTestMode", "lock");
-        boolean startWithUnlock = isVisualTest && "unlock".equalsIgnoreCase(visualTestMode);
-        boolean introPlayed = startWithUnlock || (!isVisualTest && lockObj.optBoolean("introPlayed", false));
-        boolean emergencyEnabled = !isVisualTest && lockObj.optBoolean("emergencyExitEnabled", false);
-        String emergencyPin = lockObj.optString("emergencyPin", "");
-
-        currentLockId = lockId;
-        currentLockedPackage = targetPkg;
-        lockedTargetPackage = targetPkg;
-        currentAiId = aiId;
-        currentLockEndTime = endMs;
-        currentIsVisualTest = isVisualTest;
-        isUnlockAnimating = false;
-        isLockIntroAnimating = !introPlayed;
-        overlayLifecycleState = startWithUnlock ? "UNLOCKING" : (introPlayed ? "LOCKED" : "LOCKING");
-        activeWindowTypeLabel = (windowType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
-            ? "TYPE_ACCESSIBILITY_OVERLAY"
-            : "TYPE_APPLICATION_OVERLAY";
-
-        overlayInternalWindowEventUntilElapsedMs = SystemClock.elapsedRealtime() + 1_400L;
-
-        boolean isDark = (appContext.getResources().getConfiguration().uiMode
-            & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-        currentIsDark = isDark;
-
-        // 100% Opaque Full-Screen Neutral Gradient Root (absorbs all touch & back events)
-        FrameLayout root = new FrameLayout(appContext) {
-            @Override
-            public boolean dispatchKeyEvent(KeyEvent event) {
-                if (event != null && (event.getKeyCode() == KeyEvent.KEYCODE_BACK
-                    || event.getKeyCode() == KeyEvent.KEYCODE_APP_SWITCH)) {
-                    return true;
-                }
-                return super.dispatchKeyEvent(event);
+        try {
+            if (!isScreenInteractiveAndUnlocked()) {
+                return;
             }
-        };
-        GradientDrawable fullBg = new GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            isDark
-                ? new int[] { Color.parseColor("#0B1120"), Color.parseColor("#0F172A"), Color.parseColor("#111827") }
-                : new int[] { Color.parseColor("#F4F7FB"), Color.parseColor("#F9FBFD"), Color.parseColor("#FFFFFF") }
-        );
-        root.setBackground(fullBg);
-        root.setClickable(true);
-        root.setFocusable(true);
-        root.setFocusableInTouchMode(true);
-        root.setOnTouchListener((v, e) -> true);
-        root.setClipChildren(false);
-        root.setClipToPadding(false);
+            String targetPkg = lockObj.optString("targetPackage", "").trim();
+            if (!isVisualTest) {
+                if (!AiAccessibilityService.isRunning()
+                    || mainActivityActuallyForeground
+                    || SystemClock.elapsedRealtime() < navigationAuthorizedUntilElapsedMs
+                    || isForbiddenOverlayContextPackage(targetPkg)) {
+                    return;
+                }
+                String liveFg = resolveVerifiedForegroundPackage();
+                if (!liveFg.isEmpty() && !targetPkg.equals(liveFg)) {
+                    return;
+                }
+            }
 
-        int safeTopPad = getStatusBarHeight() + dp(18);
-        int safeBottomPad = getNavigationBarHeight() + dp(22);
+            WindowManager wm = resolveWindowManager();
+            int windowType = resolveOverlayWindowType();
+            if (wm == null || windowType == -1) {
+                Log.w(TAG, "Cannot display app lock overlay: missing AccessibilityService or DrawOverApps permission");
+                AppLockStore.appendMonitorLog(appContext, "LOCKED", targetPkg,
+                    lockObj.optString("targetAppName", ""), "OVERLAY_UNAVAILABLE",
+                    "无障碍服务未开启且未授予悬浮窗权限，无法覆盖目标应用", "OVERLAY_PERMISSION_MISSING");
+                return;
+            }
+
+            String lockId = lockObj.optString("lockId", "");
+            String targetAppName = lockObj.optString("targetAppName", targetPkg);
+            String aiId = lockObj.optString("aiId", "default_ai");
+            String aiName = lockObj.optString("aiName", "AI 管理员");
+            String aiAvatar = lockObj.optString("aiAvatar", "");
+            if (aiAvatar.isEmpty()) {
+                aiAvatar = AppLockStore.getAiAvatar(appContext, aiId);
+            }
+            String reason = lockObj.optString("reason", "连续使用时间已超过设定上限，先休息一下吧。");
+            long endMs = lockObj.optLong("lockEndTime", System.currentTimeMillis() + 60_000L);
+            String visualTestMode = lockObj.optString("visualTestMode", "lock");
+            boolean startWithUnlock = isVisualTest && "unlock".equalsIgnoreCase(visualTestMode);
+            boolean introPlayed = startWithUnlock || (!isVisualTest && lockObj.optBoolean("introPlayed", false));
+            boolean emergencyEnabled = !isVisualTest && lockObj.optBoolean("emergencyExitEnabled", false);
+            String emergencyPin = lockObj.optString("emergencyPin", "");
+
+            currentLockId = lockId;
+            currentLockedPackage = targetPkg;
+            lockedTargetPackage = targetPkg;
+            currentAiId = aiId;
+            currentLockEndTime = endMs;
+            currentIsVisualTest = isVisualTest;
+            isUnlockAnimating = false;
+            isLockIntroAnimating = !introPlayed;
+            pendingUnlockRemovalAuthorized = false;
+            pendingUnlockRemovalLockId = "";
+            pendingUnlockRemovalPkg = "";
+            overlayLifecycleState = startWithUnlock ? "UNLOCKING" : (introPlayed ? "LOCKED" : "LOCKING");
+            activeWindowTypeLabel = (windowType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+                ? "TYPE_ACCESSIBILITY_OVERLAY"
+                : "TYPE_APPLICATION_OVERLAY";
+
+            overlayInternalWindowEventUntilElapsedMs = SystemClock.elapsedRealtime() + 800L;
+
+            boolean isDark = (appContext.getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+            currentIsDark = isDark;
+
+            // 100% Opaque Full-Screen Neutral Gradient Root (never swallows child button touches or Recents keys)
+            FrameLayout root = new FrameLayout(appContext) {
+                @Override
+                public boolean dispatchKeyEvent(KeyEvent event) {
+                    if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                        if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                            goHomeFromOverlay();
+                        }
+                        return true;
+                    }
+                    return super.dispatchKeyEvent(event);
+                }
+            };
+            GradientDrawable fullBg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                isDark
+                    ? new int[] { Color.parseColor("#0B1120"), Color.parseColor("#0F172A"), Color.parseColor("#111827") }
+                    : new int[] { Color.parseColor("#F4F7FB"), Color.parseColor("#F9FBFD"), Color.parseColor("#FFFFFF") }
+            );
+            root.setBackground(fullBg);
+            root.setClickable(true);
+            root.setFocusable(true);
+            root.setFocusableInTouchMode(true);
+            root.setClipChildren(false);
+            root.setClipToPadding(false);
+
+            int safeTopPad = dp(20);
+            int safeBottomPad = dp(22);
 
         // =========================================================================
         // Layer 1: Real Full-Screen Lock Screen Content (settled UI, compact layout)
@@ -653,6 +833,8 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
 
         LockAnimationView vectorLock = new LockAnimationView(appContext);
         vectorLock.setDarkTheme(isDark);
+        vectorLock.setClickable(false);
+        vectorLock.setFocusable(false);
         vectorLock.setLayoutParams(new LinearLayout.LayoutParams(dp(220), dp(220)));
         animBox.addView(vectorLock);
 
@@ -684,16 +866,12 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             windowType,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            0,
             PixelFormat.TRANSLUCENT
         );
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-        }
+        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
         lp.gravity = Gravity.CENTER;
 
-        try {
             wm.addView(root, lp);
             activeWindowManager = wm;
             overlayRootView = root;
@@ -705,11 +883,15 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
             badgeTextView = badge;
             countdownView = countdown;
             isLockOverlayShowing = true;
+            overlayShownElapsedMs = SystemClock.elapsedRealtime();
+            lastConfirmedOnTargetElapsedMs = overlayShownElapsedMs;
 
             NativeAppLimitMonitor.getInstance(appContext).notifyOverlayStateChanged(true, false);
 
             mainHandler.removeCallbacks(countdownTicker);
             mainHandler.postDelayed(countdownTicker, 1000L);
+            mainHandler.removeCallbacks(foregroundWatchdogRunnable);
+            mainHandler.postDelayed(foregroundWatchdogRunnable, FOREGROUND_WATCHDOG_INTERVAL_MS);
 
             if (startWithUnlock) {
                 contentLayer.setAlpha(1f);
@@ -726,10 +908,14 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
                 root.animate().alpha(1f).setDuration(250L).start();
             }
         } catch (Throwable t) {
-            Log.e(TAG, "Failed to add full-screen app lock overlay", t);
-            resetReferences();
-            AppLockStore.appendMonitorLog(appContext, "LOCKED", targetPkg, targetAppName, "OVERLAY_ADD_FAILED",
-                t.getClass().getSimpleName() + ": " + t.getMessage(), "WM_ADD_VIEW_ERROR");
+            Log.e(TAG, "Failed to add full-screen app lock overlay, fail-open cleanup", t);
+            dismissOverlayImmediate(true);
+            AppLockStore.appendMonitorLog(appContext, "LOCKED",
+                lockObj.optString("targetPackage", ""),
+                lockObj.optString("targetAppName", ""),
+                "OVERLAY_ADD_FAILED",
+                t.getClass().getSimpleName() + ": " + t.getMessage(),
+                "WM_ADD_VIEW_ERROR");
         }
     }
 
@@ -801,6 +987,11 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         if (isUnlockAnimating || overlayRootView == null || centerLockAnimView == null) return;
         isUnlockAnimating = true;
         isLockIntroAnimating = false;
+        if (!currentIsVisualTest) {
+            pendingUnlockRemovalAuthorized = true;
+            pendingUnlockRemovalLockId = lockId != null ? lockId : "";
+            pendingUnlockRemovalPkg = pkg != null ? pkg : "";
+        }
         overlayLifecycleState = "UNLOCKING";
         mainHandler.removeCallbacks(countdownTicker);
         mainHandler.removeCallbacks(testAutoDismissRunnable);
@@ -858,15 +1049,20 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
             @Override
             public void onTimelineCompleted(boolean cancelled) {
                 isUnlockAnimating = false;
-                if (!currentIsVisualTest) {
+                if (!cancelled && !currentIsVisualTest) {
                     if (lockId != null && !lockId.isEmpty()) {
                         AppLockStore.removeActiveLockById(appContext, lockId);
                     } else if (pkg != null && !pkg.isEmpty()) {
                         AppLockStore.removeActiveLockByPackage(appContext, pkg);
                     }
+                    pendingUnlockRemovalAuthorized = false;
+                    pendingUnlockRemovalLockId = "";
+                    pendingUnlockRemovalPkg = "";
                 }
-                dismissOverlayImmediate(false);
-                NativeAppLimitMonitor.getInstance(appContext).notifyOverlayStateChanged(false, false);
+                if (!cancelled) {
+                    dismissOverlayImmediate(false);
+                    NativeAppLimitMonitor.getInstance(appContext).notifyOverlayStateChanged(false, false);
+                }
             }
         });
     }
@@ -918,6 +1114,7 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
     private void openAiChatFromOverlay(String aiId) {
         navigationAuthorizedUntilElapsedMs = SystemClock.elapsedRealtime() + 5_000L;
         dismissOverlayImmediate(true);
+        AiAccessibilityService.markNavigatedToPackage(appContext.getPackageName());
         try {
             Intent intent = new Intent(appContext, MainActivity.class);
             intent.setAction(AndroidPermissionBridge.ACTION_OPEN_AI_CHAT);
@@ -932,11 +1129,12 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
 
     private void goHomeFromOverlay() {
         boolean wasTest = currentIsVisualTest;
-        navigationAuthorizedUntilElapsedMs = SystemClock.elapsedRealtime() + 3_000L;
+        navigationAuthorizedUntilElapsedMs = SystemClock.elapsedRealtime() + 3_500L;
         dismissOverlayImmediate(true);
         if (wasTest) {
             return;
         }
+        AiAccessibilityService.markNavigatedToHome(appContext);
         try {
             if (!AiAccessibilityService.performHomeGlobalAction()) {
                 Intent homeIntent = new Intent(Intent.ACTION_MAIN);
@@ -947,6 +1145,7 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         } catch (Throwable t) {
             Log.e(TAG, "goHomeFromOverlay failed", t);
         }
+        mainHandler.postDelayed(this::recheckNow, 450L);
     }
 
     /**
@@ -1002,6 +1201,17 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
     private void dismissOverlayImmediate(boolean cancelAnim) {
         mainHandler.removeCallbacks(countdownTicker);
         mainHandler.removeCallbacks(testAutoDismissRunnable);
+        mainHandler.removeCallbacks(foregroundWatchdogRunnable);
+        if (pendingUnlockRemovalAuthorized) {
+            pendingUnlockRemovalAuthorized = false;
+            if (!pendingUnlockRemovalLockId.isEmpty()) {
+                AppLockStore.removeActiveLockById(appContext, pendingUnlockRemovalLockId);
+            } else if (!pendingUnlockRemovalPkg.isEmpty()) {
+                AppLockStore.removeActiveLockByPackage(appContext, pendingUnlockRemovalPkg);
+            }
+            pendingUnlockRemovalLockId = "";
+            pendingUnlockRemovalPkg = "";
+        }
         if (cancelAnim && centerLockAnimView != null) {
             centerLockAnimView.cancelAnimation();
         }
@@ -1021,6 +1231,9 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         isLockOverlayShowing = false;
         isLockIntroAnimating = false;
         isUnlockAnimating = false;
+        pendingUnlockRemovalAuthorized = false;
+        pendingUnlockRemovalLockId = "";
+        pendingUnlockRemovalPkg = "";
         overlayLifecycleState = "IDLE";
         activeWindowTypeLabel = "NONE";
         overlayRootView = null;
@@ -1036,6 +1249,8 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         currentLockedPackage = "";
         lockedTargetPackage = "";
         currentIsVisualTest = false;
+        lastConfirmedOnTargetElapsedMs = 0L;
+        overlayShownElapsedMs = 0L;
     }
 
     private boolean isViewAttachedSafely(View view) {
@@ -1136,16 +1351,6 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         }
         btn.setBackground(gd);
         return btn;
-    }
-
-    private int getStatusBarHeight() {
-        int resId = appContext.getResources().getIdentifier("status_bar_height", "dimen", "android");
-        return resId > 0 ? appContext.getResources().getDimensionPixelSize(resId) : dp(28);
-    }
-
-    private int getNavigationBarHeight() {
-        int resId = appContext.getResources().getIdentifier("navigation_bar_height", "dimen", "android");
-        return resId > 0 ? appContext.getResources().getDimensionPixelSize(resId) : dp(24);
     }
 
     private String formatMmSs(long ms) {
