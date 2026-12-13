@@ -200,6 +200,7 @@ public class MainActivity extends BridgeActivity {
         super.onResume();
         applyInsetsIconStyles();
         configureWebViewBackground();
+        com.aistudio.aiphone.guard.AiCapabilityGuard.reconcileIfExpired(this);
         AppLockOverlayController.getInstance(this).onMainActivityResumed();
         NativeAppLimitMonitor.getInstance(this).recheckNow();
     }

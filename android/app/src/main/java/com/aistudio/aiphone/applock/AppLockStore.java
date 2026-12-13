@@ -55,8 +55,65 @@ public final class AppLockStore {
 
     public static void saveConfigJson(Context context, String configJson) {
         if (context == null) return;
+        String effectiveJson = configJson != null ? configJson : "{}";
+        try {
+            JSONObject obj = new JSONObject(effectiveJson);
+            com.aistudio.aiphone.guard.AiCapabilityGuard.PauseStateSnapshot guardSnap =
+                com.aistudio.aiphone.guard.AiCapabilityGuard.getStateSnapshot(context);
+            if (guardSnap.paused) {
+                obj.put("dndToday", true);
+                obj.put("dndDate", guardSnap.pausedDateLocal);
+            } else {
+                String todayLocal = com.aistudio.aiphone.guard.AiCapabilityGuard.getLocalDateStr(System.currentTimeMillis());
+                String dndDate = obj.optString("dndDate", "");
+                long incomingTs = obj.optLong("masterPauseUpdatedAt", 0L);
+                long nativeTs = Math.max(guardSnap.lastAutoResumedAtMs, guardSnap.lastManualChangedAtMs);
+                if (obj.optBoolean("dndToday", false)
+                    && ((!dndDate.isEmpty() && !todayLocal.equals(dndDate))
+                    || (nativeTs > 0L && incomingTs <= nativeTs))) {
+                    obj.put("dndToday", false);
+                    obj.put("dndDate", "");
+                }
+            }
+            effectiveJson = obj.toString();
+        } catch (Exception ignored) {
+        }
         synchronized (LOCK) {
-            prefs(context).edit().putString(KEY_CONFIG_JSON, configJson != null ? configJson : "{}").commit();
+            prefs(context).edit().putString(KEY_CONFIG_JSON, effectiveJson).commit();
+        }
+    }
+
+    public static void setMasterDndState(Context context, boolean paused, String pausedDateLocal) {
+        if (context == null) return;
+        synchronized (LOCK) {
+            try {
+                JSONObject cfg = new JSONObject(prefs(context).getString(KEY_CONFIG_JSON, "{}"));
+                cfg.put("dndToday", paused);
+                cfg.put("dndDate", paused && pausedDateLocal != null ? pausedDateLocal : "");
+                cfg.put("masterPauseUpdatedAt", System.currentTimeMillis());
+                prefs(context).edit().putString(KEY_CONFIG_JSON, cfg.toString()).commit();
+            } catch (Exception e) {
+                Log.w(TAG, "setMasterDndState error: " + e.getMessage());
+            }
+        }
+    }
+
+    public static void clearActiveLocksOnMasterPause(Context context) {
+        if (context == null) return;
+        JSONArray existing;
+        synchronized (LOCK) {
+            existing = loadLocksArrayLocked(context);
+            prefs(context).edit().putString(KEY_ACTIVE_LOCKS_JSON, "[]").commit();
+        }
+        for (int i = 0; i < existing.length(); i++) {
+            JSONObject item = existing.optJSONObject(i);
+            if (item == null) continue;
+            String lockId = item.optString("lockId", "").trim();
+            if (!lockId.isEmpty()) {
+                try {
+                    com.aistudio.aiphone.alarm.ScheduledAlarmManager.cancelAlarm(context, "unlock_" + lockId);
+                } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -86,6 +143,9 @@ public final class AppLockStore {
     }
 
     public static boolean isDndToday(Context context) {
+        if (context != null && com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
+            return true;
+        }
         JSONObject cfg = getConfigObject(context);
         return cfg.optBoolean("dndToday", false);
     }

@@ -23,6 +23,7 @@ import {
   androidPermissionBridgeClient,
   NativeAlarmDiagnostics,
 } from '../../../lib/agent/AndroidPermissionBridgeClient';
+import { aiCapabilityGuard } from '../../../lib/agent/AiCapabilityGuard';
 import { WHITELISTED_INTERNAL_APPS } from '../../../lib/agent/NavigationExecutor';
 import { loadCharacters } from '../../../lib/storage';
 import { AiCharacter } from '../../../types';
@@ -48,6 +49,7 @@ export const ScheduledWakeupView: React.FC<ScheduledWakeupViewProps> = ({ onBack
   const [isCreating, setIsCreating] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
+  const [isAiPaused, setIsAiPaused] = useState<boolean>(() => aiCapabilityGuard.isPaused());
 
   // Form states
   const [selectedAiId, setSelectedAiId] = useState<string>(() => loadCharacters()[0]?.id || 'default_ai');
@@ -78,6 +80,7 @@ export const ScheduledWakeupView: React.FC<ScheduledWakeupViewProps> = ({ onBack
   useEffect(() => {
     setCharacters(loadCharacters());
     const unsub = scheduledWakeupStore.subscribe(setTasks);
+    const unsubGuard = aiCapabilityGuard.subscribe((snap) => setIsAiPaused(snap.paused));
     void refreshDiagnostics();
 
     const handleFocus = () => {
@@ -86,6 +89,7 @@ export const ScheduledWakeupView: React.FC<ScheduledWakeupViewProps> = ({ onBack
     window.addEventListener('focus', handleFocus);
     return () => {
       unsub();
+      unsubGuard();
       window.removeEventListener('focus', handleFocus);
     };
   }, []);
@@ -179,6 +183,14 @@ export const ScheduledWakeupView: React.FC<ScheduledWakeupViewProps> = ({ onBack
       </div>
 
       <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5">
+        {isAiPaused && (
+          <div className="p-3 rounded-2xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              已开启「今天别打扰我」：所有定时唤醒与原生闹钟触发已暂停，现有任务配置已保留；今日 24:00 或关闭开关后仅计算未来触发时刻（不补发过期提醒）。
+            </span>
+          </div>
+        )}
         {/* Exact Alarm Permission Banner */}
         <div className="p-3 rounded-2xl bg-[#F7FBFF] dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800 space-y-2 text-xs">
           <div className="flex items-center justify-between gap-2">
@@ -406,7 +418,7 @@ export const ScheduledWakeupView: React.FC<ScheduledWakeupViewProps> = ({ onBack
         <div className="space-y-2">
           <div className="px-1 flex items-center justify-between text-[11px] text-[#5B6B7C] dark:text-zinc-400 font-bold">
             <span>已安排的定时唤醒任务 ({tasks.length})</span>
-            <span>受「今天别管我」与 AI 独立权限约束</span>
+            <span>受「今天别打扰我」与 AI 独立权限约束</span>
           </div>
 
           {tasks.length === 0 ? (

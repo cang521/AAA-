@@ -38,6 +38,7 @@ import { getAllOfflineAiIds } from '../offline/offlineInteractionState';
 import { persistApiLog } from '../apiLogger';
 import { androidPermissionBridgeClient } from '../agent/AndroidPermissionBridgeClient';
 import { syncVisionConfigToNative } from '../apiConfigStore';
+import { aiCapabilityGuard, getLocalDateStr } from '../agent/AiCapabilityGuard';
 
 interface ProactiveBackgroundPluginInterface {
   ensureHourlyWorkerRegistered(options: { enabled: boolean }): Promise<{
@@ -137,6 +138,13 @@ export function scheduleDebouncedNativeSync(opts?: { pauseExplicitlyCleared?: bo
   }, 400);
 }
 
+export function cancelDebouncedNativeSync(): void {
+  if (syncTimer) {
+    clearTimeout(syncTimer);
+    syncTimer = null;
+  }
+}
+
 /**
  * Idempotently register or cancel the unique 1-hour Android WorkManager task.
  * NEVER triggers an immediate proactive evaluation on App startup.
@@ -146,7 +154,8 @@ export async function ensureHourlyAndroidWorkerRegistered(): Promise<{
   workName?: string;
 }> {
   const settings = loadProactiveSettings();
-  const shouldEnable = Boolean(settings.enabled && settings.androidBackgroundEnabled !== false);
+  const isPaused = aiCapabilityGuard.isPaused();
+  const shouldEnable = !isPaused && Boolean(settings.enabled && settings.androidBackgroundEnabled !== false);
 
   if (!isAndroidNativeRuntime()) {
     return { registered: false };
@@ -250,18 +259,21 @@ export async function syncProactiveStateToNative(opts?: {
       });
     }
 
-    const now = new Date();
-    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const pauseSnapshot = aiCapabilityGuard.getStateSnapshot();
+    const isPaused = pauseSnapshot.paused;
+    const todayStr = getLocalDateStr();
 
     let weatherSnapshot: any = null;
-    try {
-      const rawWeather = localStorage.getItem('phone_weather_cache_v1');
-      if (rawWeather) {
-        const parsedW = JSON.parse(rawWeather);
-        weatherSnapshot = parsedW?.data || parsedW || null;
+    if (!isPaused) {
+      try {
+        const rawWeather = localStorage.getItem('phone_weather_cache_v1');
+        if (rawWeather) {
+          const parsedW = JSON.parse(rawWeather);
+          weatherSnapshot = parsedW?.data || parsedW || null;
+        }
+      } catch {
+        weatherSnapshot = null;
       }
-    } catch {
-      weatherSnapshot = null;
     }
 
     const pauseState = loadProactivePauseState();
@@ -272,8 +284,9 @@ export async function syncProactiveStateToNative(opts?: {
       pauseReason: pauseState?.reason || settings.pauseReason || '',
       pauseState,
       pauseExplicitlyCleared: Boolean(opts?.pauseExplicitlyCleared),
-      doNotDisturbToday: permissionManager.isDoNotDisturbToday(),
-      doNotDisturbDate: todayStr,
+      doNotDisturbToday: isPaused,
+      doNotDisturbDate: pauseSnapshot.pausedDateLocal || todayStr,
+      aiPauseState: pauseSnapshot,
       quotaExhaustedUntil: runtimeState.quotaExhaustedUntil || 0,
       userName: userProfile?.name || '用户',
       aiPermissions,
@@ -316,6 +329,7 @@ export async function scheduleNativeFollowUpStep(params: {
   delayMinutes: number;
 }): Promise<boolean> {
   if (!isAndroidNativeRuntime()) return false;
+  if (aiCapabilityGuard.isPaused()) return false;
   try {
     await syncProactiveStateToNative();
     const res = await ProactiveBackground.scheduleFollowUpStep(params);
@@ -333,6 +347,7 @@ export async function scheduleNativeFollowUpAt(params: {
   targetTimestampMs: number;
 }): Promise<boolean> {
   if (!isAndroidNativeRuntime()) return false;
+  if (aiCapabilityGuard.isPaused()) return false;
   try {
     await syncProactiveStateToNative();
     const res = await ProactiveBackground.scheduleFollowUpAt(params);
@@ -404,14 +419,17 @@ export async function drainAndMergeNativeInbox(): Promise<{
       permissionManager.importNativeScreenViewLogs(nativeScreenViewLogs);
     }
 
-    // 1. Idempotently write background messages into ChatDB IndexedDB
-    for (const rawMsg of inboxMessages) {
-      if (!rawMsg || !rawMsg.id || !rawMsg.characterId || !rawMsg.text) continue;
-      const alreadyExists = await hasChatMessage(rawMsg.id).catch(() => false);
-      if (alreadyExists) {
-        markMessageIdExecuted(rawMsg.id);
-        continue;
-      }
+    const isPaused = aiCapabilityGuard.isPaused();
+
+    // 1. Idempotently write background messages into ChatDB IndexedDB (discard if master pause is active)
+    if (!isPaused) {
+      for (const rawMsg of inboxMessages) {
+        if (!rawMsg || !rawMsg.id || !rawMsg.characterId || !rawMsg.text) continue;
+        const alreadyExists = await hasChatMessage(rawMsg.id).catch(() => false);
+        if (alreadyExists) {
+          markMessageIdExecuted(rawMsg.id);
+          continue;
+        }
 
       const msg: ChatMessage = {
         id: String(rawMsg.id),
@@ -435,8 +453,9 @@ export async function drainAndMergeNativeInbox(): Promise<{
         markStepIdExecuted(msg.proactiveMeta.episodeId, msg.proactiveMeta.stepId);
       }
 
-      unreadDeltaByChar.set(msg.characterId, (unreadDeltaByChar.get(msg.characterId) || 0) + 1);
-      mergedCount++;
+        unreadDeltaByChar.set(msg.characterId, (unreadDeltaByChar.get(msg.characterId) || 0) + 1);
+        mergedCount++;
+      }
     }
 
     // 2. Update character unread counts for newly merged background messages atomically
@@ -610,6 +629,13 @@ export async function startBackgroundEvaluationService(): Promise<{
     return {
       running: false,
       message: 'Web 预览环境不支持 Android 前台保活服务，需安装 Android APK',
+    };
+  }
+  const guardRes = aiCapabilityGuard.canExecute('background_ai_decision');
+  if (!guardRes.allowed) {
+    return {
+      running: false,
+      message: guardRes.reason || '已开启「今天别打扰我」，后台评估服务已暂停',
     };
   }
   try {

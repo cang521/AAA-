@@ -1,5 +1,5 @@
 import { activityLogger } from '../agent/ActivityLogger';
-import { permissionManager } from '../agent/PermissionManager';
+import { aiCapabilityGuard } from '../agent/AiCapabilityGuard';
 import { AiActivityLog } from '../agent/types';
 import { getActiveProactivePauseState } from './proactiveStore';
 
@@ -89,7 +89,7 @@ export function buildAiSelfProactiveContext(aiId: string, nowMs: number = Date.n
   if (!aiId || aiId === 'system') return '';
 
   const recentLogs = activityLogger.getRecentProactiveLogsForAi(aiId, 10);
-  const dndToday = permissionManager.isDoNotDisturbToday();
+  const dndToday = aiCapabilityGuard.isPaused();
   const activePause = getActiveProactivePauseState(nowMs);
 
   if (recentLogs.length === 0 && !dndToday && !activePause) {
@@ -102,7 +102,7 @@ export function buildAiSelfProactiveContext(aiId: string, nowMs: number = Date.n
 
   // Safe global DND status line (strictly strips sourceAiId / sourceMessageId)
   if (dndToday) {
-    lines.push('- 全局免打扰状态：【今天别管我】已开启，今日内禁止一切主动消息打扰，直到用户手动解除。');
+    lines.push('- 全局免打扰状态：【今天别打扰我】已开启（AI 能力总暂停中）：今日内禁止调用任何系统能力、工具、感知上下文或主动消息，你只能用纯文字正常陪用户聊天；预计今日 24:00 自动恢复或由用户手动关闭。');
   } else if (activePause && activePause.pausedUntil > nowMs) {
     const remainingText = formatRemainingMinutes(activePause.pausedUntil - nowMs);
     const resumeTimeStr = new Date(activePause.pausedUntil).toLocaleTimeString([], {

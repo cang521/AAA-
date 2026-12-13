@@ -31,7 +31,9 @@ public class AppLimitAskReceiver extends BroadcastReceiver {
         }
 
         if (askId == null || askId.trim().isEmpty()) return;
-        String decision = ACTION_ALLOW.equals(action) ? "ALLOW" : "DENY";
+        String decision = (ACTION_ALLOW.equals(action) && !com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context))
+            ? "ALLOW"
+            : "DENY";
         NativeAppLimitMonitor.getInstance(context).completeBackgroundAsk(askId.trim(), decision);
     }
 }

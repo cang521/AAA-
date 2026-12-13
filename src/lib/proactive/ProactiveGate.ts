@@ -5,7 +5,7 @@
  * Enforces exact 12-step local inspection order BEFORE any AI API call:
  * 0. API 429 quota cooldown & 503 failure backoff (persisted)
  * 1. Master Toggle (settings.enabled)
- * 2. Global "今天别管我" (doNotDisturbToday)
+ * 2. Global "今天别打扰我" (AiCapabilityGuard)
  * 3. Temporary DND (pausedUntil)
  * 4. Fixed Quiet Hours (quietHours, with high-priority bypass option)
  * 5. Per-AI Authorization & proactive_chat permission + specific trigger toggle
@@ -38,6 +38,7 @@ import { aiReplyTaskManager } from '../aiReply/AiReplyTaskManager';
 import { hasChatMessage } from '../chatDb';
 import { isAiInOfflineMode } from '../offline/offlineInteractionState';
 import { getLifeEventsSync } from '../lifeState/lifeStateStore';
+import { aiCapabilityGuard } from '../agent/AiCapabilityGuard';
 
 export interface GateCheckParams {
   aiId: string;
@@ -202,9 +203,10 @@ class ProactiveGateService {
       return { allowed: false, reason, blockCategory: 'toggle' };
     }
 
-    // Step 2: Global "今天别管我" (DND Today)
-    if (permissionManager.isDoNotDisturbToday()) {
-      const reason = '【Gate 拦截】全局【今天别管我】免打扰已开启';
+    // Step 2: Global "今天别打扰我" (Unified AI Capability Guard)
+    const pauseCheck = aiCapabilityGuard.canExecute('proactive_chat');
+    if (!pauseCheck.allowed) {
+      const reason = `【Gate 拦截】${pauseCheck.reason || '已开启【今天别打扰我】，AI 主动能力总暂停'}`;
       this.lastGateRejectReason = reason;
       return { allowed: false, reason, blockCategory: 'dnd' };
     }
@@ -363,8 +365,8 @@ class ProactiveGateService {
     if (!settings.enabled) {
       return { allowed: false, reason: '主动消息总开关在请求期间被关闭', blockCategory: 'toggle' };
     }
-    if (permissionManager.isDoNotDisturbToday()) {
-      return { allowed: false, reason: '用户在请求期间开启了【今天别管我】', blockCategory: 'dnd' };
+    if (aiCapabilityGuard.isPaused()) {
+      return { allowed: false, reason: '用户在请求期间开启了【今天别打扰我】', blockCategory: 'dnd' };
     }
     const activePause = getActiveProactivePauseState(nowMs);
     if (activePause && activePause.pausedUntil > nowMs) {
@@ -488,9 +490,9 @@ class ProactiveGateService {
       return { allowed: false, reason: '临时免打扰 pausedUntil 生效中，拦截追问' };
     }
 
-    // 4. "今天别管我"
-    if (permissionManager.isDoNotDisturbToday()) {
-      return { allowed: false, reason: '今天别管我已开启，拦截追问' };
+    // 4. "今天别打扰我"
+    if (aiCapabilityGuard.isPaused()) {
+      return { allowed: false, reason: '今天别打扰我已开启，拦截追问' };
     }
 
     // 5. Fixed quiet hours
@@ -537,6 +539,11 @@ class ProactiveGateService {
    * Increments dailyProactiveCount by 1 EPISODE for new episodes (NOT per bubble and NOT for follow-up steps).
    */
   public async dispatchProactiveMessage(params: ProactiveDispatchParams): Promise<ProactiveDispatchResult> {
+    const masterGuard = aiCapabilityGuard.canExecute('proactive_chat');
+    if (!masterGuard.allowed) {
+      return { sent: false, reason: masterGuard.reason };
+    }
+
     if (!params.isFollowUpStep) {
       const gateResult = this.canSendProactiveMessage(params);
       if (!gateResult.allowed) {

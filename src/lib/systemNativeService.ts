@@ -1,5 +1,9 @@
 import { apiFetch } from './localBackend';
-import { androidPermissionBridgeClient } from './agent/AndroidPermissionBridgeClient';
+import {
+  androidPermissionBridgeClient,
+  BridgeCallerRole,
+} from './agent/AndroidPermissionBridgeClient';
+import { aiCapabilityGuard } from './agent/AiCapabilityGuard';
 
 /**
  * Native Android / Browser Device Capabilities
@@ -40,7 +44,7 @@ export interface BatteryInfo {
   pluggedType?: string;
   temperatureC?: number;
   isRealAndroid?: boolean;
-  source?: 'android_battery_manager' | 'web_battery_api' | 'unsupported';
+  source?: 'android_battery_manager' | 'web_battery_api' | 'unsupported' | 'paused_by_user';
   timestamp?: number;
   unavailableReason?: string;
 }
@@ -118,7 +122,22 @@ class SystemNativeService {
   /**
    * 二、获取真实 GPS / 手机卫星定位 (Native Geolocation)
    */
-  public async getRealLocation(forceRefresh = false): Promise<SystemLocationResult> {
+  public async getRealLocation(
+    forceRefresh = false,
+    options?: { caller?: BridgeCallerRole }
+  ): Promise<SystemLocationResult> {
+    const caller = options?.caller || 'user_ui';
+    if (caller === 'ai') {
+      const guard = aiCapabilityGuard.canExecute('定位与天气感知');
+      if (!guard.allowed) {
+        return {
+          success: false,
+          error: guard.reason || '已开启「今天别打扰我」，AI 定位与天气感知已暂停',
+          errorCode: 'permission_denied',
+          timestamp: Date.now(),
+        };
+      }
+    }
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       return {
         success: false,
@@ -249,9 +268,26 @@ class SystemNativeService {
    * - Android APK：直接通过 AndroidPermissionBridge 读取 BatteryManager / ACTION_BATTERY_CHANGED / PowerManager.isPowerSaveMode()
    * - Web 预览：尝试 navigator.getBattery()；若不支持，明确返回 isSupported=false 与真实原因，不伪造电量数据
    */
-  public async getBattery(): Promise<BatteryInfo> {
+  public async getBattery(options?: { caller?: BridgeCallerRole }): Promise<BatteryInfo> {
+    const caller = options?.caller || 'ai';
+    const isUserCaller = caller === 'user_ui' || caller === 'user_settings';
+    if (!isUserCaller) {
+      const guard = aiCapabilityGuard.canExecute('电池状态感知');
+      if (!guard.allowed) {
+        return {
+          level: 0,
+          isCharging: false,
+          isSupported: false,
+          isRealAndroid: androidPermissionBridgeClient.isNativeAndroid(),
+          source: 'unsupported',
+          timestamp: Date.now(),
+          unavailableReason: 'PAUSED_BY_USER',
+        };
+      }
+    }
+
     if (androidPermissionBridgeClient.isNativeAndroid()) {
-      const nativeBattery = await androidPermissionBridgeClient.getBatteryStatus();
+      const nativeBattery = await androidPermissionBridgeClient.getBatteryStatus({ caller });
       if (nativeBattery.available) {
         return {
           level: nativeBattery.level,
@@ -315,7 +351,14 @@ class SystemNativeService {
   /**
    * 五、触发手机振动 (Haptic Vibration)
    */
-  public vibrate(pattern: number | number[] = 50): boolean {
+  public vibrate(
+    pattern: number | number[] = 50,
+    options?: { caller?: BridgeCallerRole }
+  ): boolean {
+    const caller = options?.caller || 'ai';
+    if (caller !== 'user_ui' && caller !== 'user_settings' && aiCapabilityGuard.isPaused()) {
+      return false;
+    }
     if (typeof navigator !== 'undefined' && navigator.vibrate) {
       try {
         return navigator.vibrate(pattern);

@@ -315,7 +315,7 @@ export const AppLockOverlayModal: React.FC<AppLockOverlayModalProps> = ({
     hapticFiredRef.current = true;
     try {
       if (androidPermissionBridgeClient.isNativeAndroid()) {
-        void androidPermissionBridgeClient.vibrateDevice(28);
+        void androidPermissionBridgeClient.vibrateDevice(28, { caller: 'user_ui' });
       } else if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
         navigator.vibrate(28);
       }
@@ -761,7 +761,7 @@ export const AppLockOverlayModal: React.FC<AppLockOverlayModalProps> = ({
                 appLockManager.dismissInAppOverlayWithoutUnlock();
                 onGoHome();
                 if (androidPermissionBridgeClient.isNativeAndroid()) {
-                  void androidPermissionBridgeClient.goToAndroidHomeScreen();
+                  void androidPermissionBridgeClient.goToAndroidHomeScreen({ caller: 'user_ui' });
                 }
               }}
               className="py-3.5 px-4 rounded-2xl bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] dark:border-[#334155] dark:bg-[#1E293B] dark:hover:bg-zinc-700 text-[#334155] dark:text-zinc-200 text-[14px] font-bold flex items-center justify-center gap-2 cursor-pointer"

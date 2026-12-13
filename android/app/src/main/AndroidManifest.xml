@@ -138,6 +138,10 @@
             android:exported="false" />
 
         <receiver
+            android:name=".guard.AiPauseResetReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".screen.ScreenViewAskReceiver"
             android:exported="false" />
 

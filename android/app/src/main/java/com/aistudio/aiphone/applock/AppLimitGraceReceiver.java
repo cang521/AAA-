@@ -27,6 +27,9 @@ public class AppLimitGraceReceiver extends BroadcastReceiver {
     public void onReceive(Context context, Intent intent) {
         if (context == null || intent == null) return;
         if (!ACTION_GRACE_EXPIRED.equals(intent.getAction())) return;
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
+            return;
+        }
 
         String graceId = intent.getStringExtra(EXTRA_GRACE_ID);
         String pkg = intent.getStringExtra(EXTRA_TARGET_PACKAGE);

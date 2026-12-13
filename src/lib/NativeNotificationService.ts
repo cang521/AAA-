@@ -2,8 +2,10 @@ import { App } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import {
   androidPermissionBridgeClient,
+  BridgeCallerRole,
   NativeNotificationResult,
 } from './agent/AndroidPermissionBridgeClient';
+import { aiCapabilityGuard } from './agent/AiCapabilityGuard';
 import {
   detectAvatarSourceType,
   getOrBackfillCharacterNotificationAvatar,
@@ -17,6 +19,7 @@ export interface NotifyAiMessageOptions {
   timestamp?: number;
   forceForTest?: boolean;
   triggerSource?: string;
+  caller?: BridgeCallerRole;
 }
 
 const DEDUP_TTL_MS = 5 * 60 * 1000;
@@ -187,6 +190,15 @@ class NativeNotificationService {
         success: false,
         code: 'INVALID_ARGUMENT',
         message: '通知内容为空，已跳过',
+      };
+    }
+
+    const guardResult = aiCapabilityGuard.canExecute('AI 系统通知');
+    if (!guardResult.allowed) {
+      return {
+        success: false,
+        code: 'PAUSED_BY_USER',
+        message: guardResult.reason || '已开启「今天别打扰我」，AI 系统通知已暂停',
       };
     }
 

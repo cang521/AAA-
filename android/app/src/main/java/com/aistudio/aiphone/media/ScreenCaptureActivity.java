@@ -17,12 +17,34 @@ import androidx.core.content.ContextCompat;
 public class ScreenCaptureActivity extends Activity {
     private static final String TAG = "ScreenCaptureActivity";
     private static final int REQUEST_MEDIA_PROJECTION = 59102;
+    private static volatile java.lang.ref.WeakReference<ScreenCaptureActivity> activeRef = null;
     private boolean handledResult = false;
+
+    public static void finishActiveIfAny() {
+        java.lang.ref.WeakReference<ScreenCaptureActivity> ref = activeRef;
+        if (ref != null) {
+            ScreenCaptureActivity act = ref.get();
+            if (act != null && !act.isFinishing()) {
+                act.runOnUiThread(() -> {
+                    if (!act.isFinishing()) {
+                        act.handledResult = true;
+                        act.finishQuietly();
+                    }
+                });
+            }
+        }
+    }
 
     public static void startCapture(Context context, ScreenCaptureService.CaptureCallback callback) {
         if (context == null) {
             if (callback != null) {
                 callback.onFailure(false, "Context 不可用");
+            }
+            return;
+        }
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
+            if (callback != null) {
+                callback.onFailure(true, "已开启「今天别打扰我」，已暂停屏幕捕获");
             }
             return;
         }
@@ -35,7 +57,15 @@ public class ScreenCaptureActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        activeRef = new java.lang.ref.WeakReference<>(this);
         overridePendingTransition(0, 0);
+
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(this)) {
+            handledResult = true;
+            ScreenCaptureService.deliverCancelled("已开启「今天别打扰我」，已取消屏幕捕获");
+            finishQuietly();
+            return;
+        }
 
         try {
             MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
@@ -85,6 +115,10 @@ public class ScreenCaptureActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        java.lang.ref.WeakReference<ScreenCaptureActivity> ref = activeRef;
+        if (ref != null && ref.get() == this) {
+            activeRef = null;
+        }
         if (!handledResult && isFinishing()) {
             ScreenCaptureService.deliverCancelled("屏幕捕获授权窗口已关闭");
         }

@@ -48,12 +48,14 @@ public class ProactiveBackgroundPlugin extends Plugin {
         try {
             Context context = getContext().getApplicationContext();
             boolean enabled = call.getBoolean("enabled", true);
+            boolean masterPaused = com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context);
             WorkManager wm = WorkManager.getInstance(context);
 
-            if (!enabled) {
+            if (!enabled || masterPaused) {
                 wm.cancelUniqueWork(ProactivePeriodicWorker.UNIQUE_WORK_NAME);
                 JSObject ret = new JSObject();
                 ret.put("registered", false);
+                ret.put("paused", masterPaused);
                 ret.put("workName", ProactivePeriodicWorker.UNIQUE_WORK_NAME);
                 call.resolve(ret);
                 return;
@@ -117,6 +119,16 @@ public class ProactiveBackgroundPlugin extends Plugin {
                 call.reject("Missing episodeId, aiId, or stepId");
                 return;
             }
+            com.aistudio.aiphone.guard.AiCapabilityGuard.GuardResult guard =
+                com.aistudio.aiphone.guard.AiCapabilityGuard.canExecute(getContext(), "后台定时追问");
+            if (!guard.allowed) {
+                JSObject ret = new JSObject();
+                ret.put("scheduled", false);
+                ret.put("errorCode", guard.errorCode);
+                ret.put("message", guard.reason);
+                call.resolve(ret);
+                return;
+            }
 
             ProactiveNativeExecutor.scheduleFollowUpStepWork(
                 getContext().getApplicationContext(),
@@ -146,6 +158,16 @@ public class ProactiveBackgroundPlugin extends Plugin {
 
             if (aiId.isEmpty() || targetTs == null || targetTs <= 0) {
                 call.reject("Missing aiId or targetTimestampMs");
+                return;
+            }
+            com.aistudio.aiphone.guard.AiCapabilityGuard.GuardResult guard =
+                com.aistudio.aiphone.guard.AiCapabilityGuard.canExecute(getContext(), "后台定时提醒");
+            if (!guard.allowed) {
+                JSObject ret = new JSObject();
+                ret.put("scheduled", false);
+                ret.put("errorCode", guard.errorCode);
+                ret.put("message", guard.reason);
+                call.resolve(ret);
                 return;
             }
 
@@ -240,6 +262,17 @@ public class ProactiveBackgroundPlugin extends Plugin {
     public void startBackgroundService(PluginCall call) {
         try {
             Context context = getContext().getApplicationContext();
+            com.aistudio.aiphone.guard.AiCapabilityGuard.GuardResult guard =
+                com.aistudio.aiphone.guard.AiCapabilityGuard.canExecute(context, "后台守护服务");
+            if (!guard.allowed) {
+                AiBackgroundEvaluationService.stopService(context);
+                JSObject ret = new JSObject();
+                ret.put("running", false);
+                ret.put("errorCode", guard.errorCode);
+                ret.put("message", guard.reason);
+                call.resolve(ret);
+                return;
+            }
             AiBackgroundEvaluationService.startService(context);
             JSObject ret = new JSObject();
             ret.put("running", true);

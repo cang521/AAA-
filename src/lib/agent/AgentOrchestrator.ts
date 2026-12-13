@@ -18,6 +18,7 @@ import { proactiveGate } from '../proactive/ProactiveGate';
 import { loadCharacters } from '../storage';
 import { actionExecutor } from './ActionExecutor';
 import { askPromptBridge, AskConfirmationParams } from './askPromptBridge';
+import { aiCapabilityGuard } from './AiCapabilityGuard';
 
 type AskPromptListener = (prompt: AgentAskPrompt | null) => void;
 type NotificationListener = (notif: InPhoneNotification | null) => void;
@@ -39,6 +40,11 @@ class AgentOrchestrator {
     // Subscribe to EventManager
     eventManager.subscribe((event) => {
       this.handleIncomingEvent(event);
+    });
+    aiCapabilityGuard.registerLifecycleHooks({
+      onPauseImmediate: () => {
+        this.dismissNotification();
+      },
     });
   }
 
@@ -96,6 +102,36 @@ class AgentOrchestrator {
   ): Promise<AgentDecisionTrace> {
     const traceId = 'trace_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
     const stages: DecisionTraceStage[] = [];
+
+    const guard = aiCapabilityGuard.canExecute('agent_orchestrator');
+    if (!guard.allowed) {
+      const reason = guard.reason || '已开启【今天别打扰我】，所有 AI 后台感知与调度已暂停';
+      stages.push({
+        stageName: '全局总闸门 (AiCapabilityGuard)',
+        passed: false,
+        statusText: '总暂停拦截 (PAUSED_BY_USER)',
+        detail: reason,
+      });
+      const trace: AgentDecisionTrace = {
+        id: traceId,
+        timestamp: Date.now(),
+        candidate: {
+          id: 'cand_paused',
+          targetAiId: targetAiIdOverride || 'system',
+          targetAiName: '系统主控',
+          actionType: 'proactive_chat',
+          actionTitle: '总暂停拦截',
+          triggerReason: event.summary,
+          urgency: 'low',
+        },
+        stages,
+        finalOutcome: 'DENY',
+        executionResult: 'REJECTED',
+        failureReason: reason,
+      };
+      this.addTrace(trace);
+      return trace;
+    }
 
     // Stage 1: Local Rule Engine Evaluation
     const ruleResult = await localRuleEngine.evaluate(event, targetAiIdOverride);

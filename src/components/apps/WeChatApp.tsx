@@ -165,6 +165,7 @@ import {
   MultiBubbleConfig,
 } from '../../lib/wechatMultiBubble';
 import { nativeNotificationService } from '../../lib/NativeNotificationService';
+import { aiCapabilityGuard } from '../../lib/agent/AiCapabilityGuard';
 import { StableTextInput } from '../common/StableTextInput';
 import { StableTextarea } from '../common/StableTextarea';
 import { useStableTextEditing } from '../../hooks/useStableTextEditing';
@@ -1316,7 +1317,12 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
           triggerSource: 'wechat_direct',
         })
         .catch(() => {});
-      if (permissions?.realDevice?.vibration && typeof navigator !== 'undefined' && navigator.vibrate) {
+      if (
+        !aiCapabilityGuard.isPaused() &&
+        permissions?.realDevice?.vibration &&
+        typeof navigator !== 'undefined' &&
+        navigator.vibrate
+      ) {
         navigator.vibrate(options?.vibrationPattern || [50]);
       }
       if (activeChatIdRef.current !== character.id) {
@@ -1370,7 +1376,12 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
         })
         .catch(() => {});
 
-      if (permissions?.realDevice?.vibration && typeof navigator !== 'undefined' && navigator.vibrate) {
+      if (
+        !aiCapabilityGuard.isPaused() &&
+        permissions?.realDevice?.vibration &&
+        typeof navigator !== 'undefined' &&
+        navigator.vibrate
+      ) {
         navigator.vibrate([35]);
       }
     }
@@ -1388,7 +1399,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
 
   // Trigger Proactive Care Message based on Menstrual Health Status (Requirement 7)
   const handleTriggerProactiveCare = async () => {
-    if (!activeCharacter) return;
+    if (!activeCharacter || aiCapabilityGuard.isPaused()) return;
     const cycleStats = calculateCycleStats(menstrualData);
     const weatherInfo =
       permissions?.appAccess?.weatherData !== false

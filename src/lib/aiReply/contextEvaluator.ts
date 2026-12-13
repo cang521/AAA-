@@ -2,6 +2,7 @@ import { weatherService } from '../weatherService';
 import { computeCycleStats } from '../menstrual';
 import { loadFromStorage } from '../storage';
 import { MenstrualData } from '../../types';
+import { aiCapabilityGuard } from '../agent/AiCapabilityGuard';
 
 const LAST_WEATHER_CARE_PREFIX = 'weather_care_time_';
 const LAST_MENSTRUAL_CARE_PREFIX = 'menstrual_care_time_';
@@ -15,6 +16,9 @@ export async function evaluateWeatherContext(
   combinedUserText: string,
   permissions?: any
 ): Promise<any | null> {
+  if (aiCapabilityGuard.isPaused()) {
+    return null;
+  }
   if (permissions?.appAccess?.weatherData === false) {
     return null;
   }
@@ -68,6 +72,9 @@ export async function evaluateMenstrualContext(
   combinedUserText: string,
   permissions?: any
 ): Promise<any | null> {
+  if (aiCapabilityGuard.isPaused()) {
+    return null;
+  }
   if (permissions?.appAccess?.menstrualData === false) {
     return null;
   }

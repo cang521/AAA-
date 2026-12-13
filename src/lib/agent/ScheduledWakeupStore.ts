@@ -10,8 +10,9 @@
  * - Strict DND + `scheduled_alarm_wake` permission enforcement + ActivityLogger auditing
  */
 
-import { androidPermissionBridgeClient, NativeAlarmDiagnostics } from './AndroidPermissionBridgeClient';
+import { androidPermissionBridgeClient, BridgeCallerRole, NativeAlarmDiagnostics } from './AndroidPermissionBridgeClient';
 import { permissionManager } from './PermissionManager';
+import { aiCapabilityGuard } from './AiCapabilityGuard';
 import { activityLogger } from './ActivityLogger';
 import { nativeNotificationService } from '../NativeNotificationService';
 import { navigationExecutor } from './NavigationExecutor';
@@ -60,6 +61,14 @@ class ScheduledWakeupStore {
 
   private constructor() {
     this.tasks = this.readFromStorage();
+    aiCapabilityGuard.registerLifecycleHooks({
+      onPauseImmediate: () => {
+        void this.pauseAllActiveAlarms();
+      },
+      onUnpauseRecalculate: () => {
+        void this.recalculateAlarmsOnResume();
+      },
+    });
   }
 
   public static getInstance(): ScheduledWakeupStore {
@@ -67,6 +76,85 @@ class ScheduledWakeupStore {
       ScheduledWakeupStore.instance = new ScheduledWakeupStore();
     }
     return ScheduledWakeupStore.instance;
+  }
+
+  private async pauseAllActiveAlarms(): Promise<void> {
+    for (const task of this.tasks) {
+      if (task.enabled) {
+        await androidPermissionBridgeClient.cancelNativeAlarm(task.id).catch(() => undefined);
+      }
+    }
+  }
+
+  private async recalculateAlarmsOnResume(): Promise<void> {
+    if (aiCapabilityGuard.isPaused()) return;
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+    let changed = false;
+
+    for (let i = 0; i < this.tasks.length; i++) {
+      const task = this.tasks[i];
+      if (!task.enabled) continue;
+
+      if (task.triggerAtMs <= now) {
+        if (task.repeatDaily) {
+          let nextTrigger = task.triggerAtMs;
+          while (nextTrigger <= now + 1000) {
+            nextTrigger += dayMs;
+          }
+          const updated = {
+            ...task,
+            triggerAtMs: nextTrigger,
+            lastResult: '已恢复，按下一周期计划触发（不补发暂停期间提醒）',
+          };
+          this.tasks[i] = updated;
+          changed = true;
+          await androidPermissionBridgeClient.scheduleNativeAlarm(
+            {
+              id: updated.id,
+              aiId: updated.aiId,
+              aiName: updated.aiName,
+              title: updated.title,
+              message: updated.message,
+              triggerAtMs: updated.triggerAtMs,
+              repeatDaily: true,
+              actionType: updated.actionType,
+              payloadJson: JSON.stringify({ targetAppId: updated.targetAppId, lockId: updated.lockId }),
+              enabled: true,
+            },
+            { caller: 'user_ui' }
+          );
+        } else {
+          this.tasks[i] = {
+            ...task,
+            enabled: false,
+            lastResult: '暂停期间已过期（不补发）',
+          };
+          changed = true;
+        }
+      } else {
+        await androidPermissionBridgeClient.scheduleNativeAlarm(
+          {
+            id: task.id,
+            aiId: task.aiId,
+            aiName: task.aiName,
+            title: task.title,
+            message: task.message,
+            triggerAtMs: task.triggerAtMs,
+            repeatDaily: task.repeatDaily,
+            actionType: task.actionType,
+            payloadJson: JSON.stringify({ targetAppId: task.targetAppId, lockId: task.lockId }),
+            enabled: true,
+          },
+          { caller: 'user_ui' }
+        );
+      }
+    }
+
+    if (changed) {
+      this.persist();
+      this.notify();
+    }
   }
 
   private readFromStorage(): ScheduledWakeupTask[] {
@@ -147,7 +235,9 @@ class ScheduledWakeupStore {
     actionType: ScheduledWakeupActionType;
     targetAppId?: string;
     lockId?: string;
+    caller?: BridgeCallerRole;
   }): Promise<{ task: ScheduledWakeupTask; nativeMessage?: string }> {
+    const caller: BridgeCallerRole = input.caller || 'user_ui';
     const { triggerAtMs, normalizedTime } = this.computeNextTriggerMs(input.timeOfDay || '08:00', input.delayMinutes);
     const task: ScheduledWakeupTask = {
       id: `wakeup_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -165,24 +255,34 @@ class ScheduledWakeupStore {
       createdAt: Date.now(),
     };
 
-    const nativeRes = await androidPermissionBridgeClient.scheduleNativeAlarm({
-      id: task.id,
-      aiId: task.aiId,
-      aiName: task.aiName,
-      title: task.title,
-      message: task.message,
-      triggerAtMs: task.triggerAtMs,
-      repeatDaily: task.repeatDaily,
-      actionType: task.actionType,
-      payloadJson: JSON.stringify({
-        targetAppId: task.targetAppId,
-        lockId: task.lockId,
-      }),
-      enabled: true,
-    });
-
-    task.exactAlarmGranted = Boolean(nativeRes.exactAlarmGranted);
-    task.degraded = Boolean(nativeRes.degraded);
+    let nativeMessage: string | undefined;
+    if (aiCapabilityGuard.isPaused()) {
+      task.exactAlarmGranted = false;
+      task.degraded = true;
+      nativeMessage = '已开启「今天别打扰我」，任务已保存并在恢复后按计划生效（暂停期间不会触发）。';
+    } else {
+      const nativeRes = await androidPermissionBridgeClient.scheduleNativeAlarm(
+        {
+          id: task.id,
+          aiId: task.aiId,
+          aiName: task.aiName,
+          title: task.title,
+          message: task.message,
+          triggerAtMs: task.triggerAtMs,
+          repeatDaily: task.repeatDaily,
+          actionType: task.actionType,
+          payloadJson: JSON.stringify({
+            targetAppId: task.targetAppId,
+            lockId: task.lockId,
+          }),
+          enabled: true,
+        },
+        { caller }
+      );
+      task.exactAlarmGranted = Boolean(nativeRes.exactAlarmGranted);
+      task.degraded = Boolean(nativeRes.degraded);
+      nativeMessage = nativeRes.message;
+    }
 
     this.tasks.push(task);
     this.persist();
@@ -202,13 +302,14 @@ class ScheduledWakeupStore {
         actionType: task.actionType,
         exactAlarmGranted: task.exactAlarmGranted,
         degraded: task.degraded,
+        pausedSaved: aiCapabilityGuard.isPaused(),
       },
     });
 
-    return { task, nativeMessage: nativeRes.message };
+    return { task, nativeMessage };
   }
 
-  public async toggleTask(taskId: string, enabled: boolean): Promise<void> {
+  public async toggleTask(taskId: string, enabled: boolean, caller: BridgeCallerRole = 'user_ui'): Promise<void> {
     const idx = this.tasks.findIndex((t) => t.id === taskId);
     if (idx < 0) return;
     const current = { ...this.tasks[idx], enabled };
@@ -218,20 +319,28 @@ class ScheduledWakeupStore {
     }
 
     if (enabled) {
-      const res = await androidPermissionBridgeClient.scheduleNativeAlarm({
-        id: current.id,
-        aiId: current.aiId,
-        aiName: current.aiName,
-        title: current.title,
-        message: current.message,
-        triggerAtMs: current.triggerAtMs,
-        repeatDaily: current.repeatDaily,
-        actionType: current.actionType,
-        payloadJson: JSON.stringify({ targetAppId: current.targetAppId, lockId: current.lockId }),
-        enabled: true,
-      });
-      current.exactAlarmGranted = Boolean(res.exactAlarmGranted);
-      current.degraded = Boolean(res.degraded);
+      if (aiCapabilityGuard.isPaused()) {
+        current.exactAlarmGranted = false;
+        current.degraded = true;
+      } else {
+        const res = await androidPermissionBridgeClient.scheduleNativeAlarm(
+          {
+            id: current.id,
+            aiId: current.aiId,
+            aiName: current.aiName,
+            title: current.title,
+            message: current.message,
+            triggerAtMs: current.triggerAtMs,
+            repeatDaily: current.repeatDaily,
+            actionType: current.actionType,
+            payloadJson: JSON.stringify({ targetAppId: current.targetAppId, lockId: current.lockId }),
+            enabled: true,
+          },
+          { caller }
+        );
+        current.exactAlarmGranted = Boolean(res.exactAlarmGranted);
+        current.degraded = Boolean(res.degraded);
+      }
     } else {
       await androidPermissionBridgeClient.cancelNativeAlarm(current.id);
     }
@@ -294,6 +403,24 @@ class ScheduledWakeupStore {
         // Skip if native alarm handled it within last 60s
         if (task.lastFiredAt && Math.abs(task.lastFiredAt - now) < 60_000) continue;
 
+        // Skip if paused (do not execute or backfill; advance repeatDaily or expire one-time cleanly)
+        if (aiCapabilityGuard.isPaused() && task.actionType !== 'unlock_app_lock') {
+          const skipped = { ...task, lastResult: '已开启「今天别打扰我」，已跳过（不补发）' };
+          if (task.repeatDaily) {
+            let nextTrigger = task.triggerAtMs;
+            const dayMs = 24 * 60 * 60 * 1000;
+            while (nextTrigger <= now + 1000) {
+              nextTrigger += dayMs;
+            }
+            skipped.triggerAtMs = nextTrigger;
+          } else {
+            skipped.enabled = false;
+          }
+          this.tasks[i] = skipped;
+          changed = true;
+          continue;
+        }
+
         const outcome = await this.executeWakeupTask(task);
         const updated = { ...task, lastFiredAt: now, lastResult: outcome };
         if (task.repeatDaily) {
@@ -303,18 +430,23 @@ class ScheduledWakeupStore {
             nextTrigger += dayMs;
           }
           updated.triggerAtMs = nextTrigger;
-          await androidPermissionBridgeClient.scheduleNativeAlarm({
-            id: updated.id,
-            aiId: updated.aiId,
-            aiName: updated.aiName,
-            title: updated.title,
-            message: updated.message,
-            triggerAtMs: updated.triggerAtMs,
-            repeatDaily: true,
-            actionType: updated.actionType,
-            payloadJson: JSON.stringify({ targetAppId: updated.targetAppId, lockId: updated.lockId }),
-            enabled: true,
-          });
+          if (!aiCapabilityGuard.isPaused()) {
+            await androidPermissionBridgeClient.scheduleNativeAlarm(
+              {
+                id: updated.id,
+                aiId: updated.aiId,
+                aiName: updated.aiName,
+                title: updated.title,
+                message: updated.message,
+                triggerAtMs: updated.triggerAtMs,
+                repeatDaily: true,
+                actionType: updated.actionType,
+                payloadJson: JSON.stringify({ targetAppId: updated.targetAppId, lockId: updated.lockId }),
+                enabled: true,
+              },
+              { caller: 'user_ui' }
+            );
+          }
         } else {
           updated.enabled = false;
         }
@@ -342,11 +474,12 @@ class ScheduledWakeupStore {
     firedAt: number;
     blockedByDnd?: boolean;
   }): Promise<void> {
+    const blockedByPause = Boolean(ev.blockedByDnd) || aiCapabilityGuard.isPaused();
     const idx = this.tasks.findIndex((t) => t.id === ev.alarmId);
     if (idx >= 0) {
       const existing = { ...this.tasks[idx] };
       existing.lastFiredAt = ev.firedAt || Date.now();
-      existing.lastResult = ev.blockedByDnd ? '被免打扰拦截' : '原生闹钟已触发';
+      existing.lastResult = blockedByPause ? '已被「今天别打扰我」拦截' : '原生闹钟已触发';
       if (existing.repeatDaily) {
         const dayMs = 24 * 60 * 60 * 1000;
         let nextT = existing.triggerAtMs;
@@ -362,7 +495,7 @@ class ScheduledWakeupStore {
       this.notify();
     }
 
-    if (ev.blockedByDnd) {
+    if (blockedByPause) {
       activityLogger.log({
         aiId: ev.aiId,
         aiName: ev.aiName,
@@ -371,8 +504,8 @@ class ScheduledWakeupStore {
         trigger: 'Android AlarmManager 后台唤醒',
         permissionResult: 'DENY',
         executionResult: 'REJECTED',
-        failureReason: '设备处于免打扰 / 今天别管我静默状态',
-        metadata: { actionId: 'scheduled_alarm_wake', alarmId: ev.alarmId },
+        failureReason: '已开启「今天别打扰我」总暂停开关，已拦截（不补发）',
+        metadata: { actionId: 'scheduled_alarm_wake', alarmId: ev.alarmId, errorCode: 'PAUSED_BY_USER' },
       });
       return;
     }
@@ -427,9 +560,10 @@ class ScheduledWakeupStore {
       return '已执行到期自动解锁';
     }
 
-    // 2. DND Today Check
-    if (permissionManager.isDoNotDisturbToday()) {
-      const reason = '今天别管我静默模式开启，跳过定时唤醒';
+    // 2. Unified Pause Guard Check
+    const guard = aiCapabilityGuard.canExecute('scheduled_alarm_wake');
+    if (!guard.allowed) {
+      const reason = guard.reason || '今天别打扰我总暂停开关开启，跳过定时唤醒';
       activityLogger.log({
         aiId: task.aiId,
         aiName: task.aiName,
@@ -439,7 +573,7 @@ class ScheduledWakeupStore {
         permissionResult: 'DENY',
         executionResult: 'REJECTED',
         failureReason: reason,
-        metadata: { actionId: 'scheduled_alarm_wake', taskId: task.id },
+        metadata: { actionId: 'scheduled_alarm_wake', taskId: task.id, errorCode: 'PAUSED_BY_USER' },
       });
       return reason;
     }

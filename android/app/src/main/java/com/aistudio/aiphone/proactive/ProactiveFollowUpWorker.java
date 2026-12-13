@@ -32,6 +32,9 @@ public class ProactiveFollowUpWorker extends Worker {
     @Override
     public Result doWork() {
         try {
+            if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(getApplicationContext())) {
+                return Result.success();
+            }
             String mode = getInputData().getString(KEY_MODE);
             String episodeId = getInputData().getString(KEY_EPISODE_ID);
             String aiId = getInputData().getString(KEY_AI_ID);

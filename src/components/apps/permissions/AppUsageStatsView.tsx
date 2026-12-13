@@ -69,7 +69,7 @@ export const AppUsageStatsView: React.FC<AppUsageStatsViewProps> = ({ onBack }) 
     setIsNative(native);
 
     try {
-      const snapshot = await deviceContextManager.getDiagnosticsSnapshot(true);
+      const snapshot = await deviceContextManager.getDiagnosticsSnapshot(true, { caller: 'user_settings' });
       setDiagSnapshot(snapshot);
     } catch (e) {
       console.warn('[AppUsageStatsView] Error fetching device diagnostics:', e);
@@ -82,7 +82,7 @@ export const AppUsageStatsView: React.FC<AppUsageStatsViewProps> = ({ onBack }) 
         setHasUsagePermission(granted);
 
         if (granted) {
-          const res = await androidPermissionBridgeClient.getAppUsageList();
+          const res = await androidPermissionBridgeClient.getAppUsageList({ caller: 'user_settings' });
           if (res && res.apps) {
             setAppList(
               res.apps.map((app) => ({

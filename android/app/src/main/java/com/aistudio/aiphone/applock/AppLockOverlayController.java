@@ -185,7 +185,8 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
 
                 if (!AiAccessibilityService.isRunning()
                     || mainActivityActuallyForeground
-                    || nowElapsed < navigationAuthorizedUntilElapsedMs) {
+                    || nowElapsed < navigationAuthorizedUntilElapsedMs
+                    || (!currentIsVisualTest && com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(appContext))) {
                     dismissOverlayImmediate(true);
                     return;
                 }
@@ -416,6 +417,15 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         });
     }
 
+    public void forceDismissForMasterPause() {
+        Runnable task = () -> dismissOverlayImmediate(true);
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run();
+        } else {
+            mainHandler.post(task);
+        }
+    }
+
     private boolean isScreenInteractiveAndUnlocked() {
         try {
             PowerManager pm = (PowerManager) appContext.getSystemService(Context.POWER_SERVICE);
@@ -477,7 +487,8 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
             }
             if (!AiAccessibilityService.isRunning()
                 || mainActivityActuallyForeground
-                || SystemClock.elapsedRealtime() < navigationAuthorizedUntilElapsedMs) {
+                || SystemClock.elapsedRealtime() < navigationAuthorizedUntilElapsedMs
+                || com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(appContext)) {
                 dismissOverlayImmediate(true);
                 return;
             }
@@ -548,7 +559,8 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
                 if (!AiAccessibilityService.isRunning()
                     || mainActivityActuallyForeground
                     || SystemClock.elapsedRealtime() < navigationAuthorizedUntilElapsedMs
-                    || isForbiddenOverlayContextPackage(targetPkg)) {
+                    || isForbiddenOverlayContextPackage(targetPkg)
+                    || com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(appContext)) {
                     return;
                 }
                 String liveFg = resolveVerifiedForegroundPackage();

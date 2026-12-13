@@ -11,6 +11,7 @@ import { DeviceIntent, convertIntentToDeviceAction } from './aiDeviceIntent';
 import { interactiveBleAdapter } from './deviceAdapters/InteractiveBleAdapter';
 import { svakomBleAdapter } from './deviceAdapters/SvakomBleAdapter';
 import { deviceOutputController } from './deviceAdapters/DeviceOutputController';
+import { aiCapabilityGuard } from './agent/AiCapabilityGuard';
 
 const STORAGE_KEYS = {
   DEVICES: 'wechat_phone_devices_v4',
@@ -350,9 +351,61 @@ class DeviceService {
   private listeners: Set<DeviceEventListener> = new Set();
 
   private allowSimulation: boolean = false;
+  private aiControlledDeviceIds: Set<string> = new Set();
 
   constructor() {
     this.loadFromStorage();
+    aiCapabilityGuard.registerLifecycleHooks({
+      onPauseImmediate: () => {
+        void this.stopAiControlledDevicesOnPause();
+      },
+    });
+  }
+
+  private wasLastActionByAi(deviceId: string): boolean {
+    const latest = this.logs.find((l) => l.deviceId === deviceId && l.success);
+    return latest?.source === 'ai';
+  }
+
+  private async stopAiControlledDevicesOnPause(): Promise<void> {
+    let changed = false;
+    let stoppedInteractive = false;
+
+    this.devices.forEach((dev) => {
+      const ownedByAi = this.aiControlledDeviceIds.has(dev.id) || this.wasLastActionByAi(dev.id);
+      if (!ownedByAi) return;
+
+      if (dev.category === 'interactive' && (dev.state.isRunning || dev.state.power || dev.state.intensityLevel > 0)) {
+        dev.state.power = false;
+        dev.state.isRunning = false;
+        dev.state.intensityLevel = 0;
+        dev.state.intensityPercent = 0;
+        dev.state.isEmergencyStopped = true;
+        stoppedInteractive = true;
+        changed = true;
+      } else if (dev.category === 'smart_home') {
+        if (dev.state.isBoiling) {
+          dev.state.isBoiling = false;
+          dev.state.power = false;
+          changed = true;
+        }
+        if (dev.state.status === 'cleaning') {
+          dev.state.status = 'paused';
+          changed = true;
+        }
+      } else if (dev.category === 'audio' && dev.state.isPlaying) {
+        dev.state.isPlaying = false;
+        changed = true;
+      }
+    });
+
+    this.aiControlledDeviceIds.clear();
+    if (stoppedInteractive) {
+      deviceOutputController.stopAll();
+    }
+    if (changed) {
+      this.notify();
+    }
   }
 
   public isAllowSimulation(): boolean {
@@ -604,6 +657,22 @@ class DeviceService {
   // ==================== 2. 模拟设备扫描生成 (明确标记为模拟) ====================
   public async scanSimulationDevices(options?: { permissions?: AiPermissions; source?: 'user' | 'ai' }): Promise<SmartDevice[]> {
     const isAi = options?.source === 'ai';
+    if (isAi) {
+      const guard = aiCapabilityGuard.canExecute('device_control');
+      if (!guard.allowed) {
+        this.addLog({
+          deviceId: 'scan_sys',
+          deviceName: '设备扫描中枢',
+          actionId: 'scan',
+          actionName: '扫描外部设备',
+          source: 'ai',
+          success: false,
+          message: guard.reason || '已开启「今天别打扰我」，AI 设备扫描已暂停',
+          riskLevel: 'low',
+        });
+        return [];
+      }
+    }
     if (isAi && options?.permissions?.deviceAccess?.discoverDevices === false) {
       this.addLog({
         deviceId: 'scan_sys',
@@ -724,6 +793,20 @@ class DeviceService {
     if (!dev) return false;
 
     if (options?.source === 'ai') {
+      const guard = aiCapabilityGuard.canExecute('device_control');
+      if (!guard.allowed) {
+        this.addLog({
+          deviceId,
+          deviceName: dev.name,
+          actionId: 'connect',
+          actionName: '连接设备',
+          source: 'ai',
+          success: false,
+          message: guard.reason || '已开启「今天别打扰我」，AI 设备连接已暂停',
+          riskLevel: 'low',
+        });
+        return false;
+      }
       const allowed = options.permissions?.deviceAccess?.connectDevice !== false;
       if (!allowed) {
         this.addLog({
@@ -948,6 +1031,32 @@ class DeviceService {
     }
 
     // 1) 权限检查 (Permission Check)
+    if (source === 'ai' || source === 'automation') {
+      const guard = aiCapabilityGuard.canExecute('device_control');
+      if (!guard.allowed) {
+        const msg = guard.reason || '已开启「今天别打扰我」，AI 设备控制已暂停';
+        this.addLog({
+          deviceId,
+          deviceName: dev.name,
+          actionId,
+          actionName: actionId,
+          params,
+          source: 'ai',
+          aiCharacterName: options.aiCharacterName,
+          success: false,
+          message: msg,
+          riskLevel: 'low',
+        });
+        return {
+          success: false,
+          message: msg,
+          deviceId,
+          deviceName: dev.name,
+          actionId,
+        };
+      }
+    }
+
     if (source === 'ai') {
       const globalControlAllowed = options.permissions?.deviceAccess?.controlDevice !== false;
       if (!globalControlAllowed) {
@@ -1161,6 +1270,13 @@ class DeviceService {
 
     dev.state = newState;
     dev.lastActiveTime = Date.now();
+    if (source === 'ai') {
+      if (actionId === 'emergencyStop') {
+        this.aiControlledDeviceIds.delete(deviceId);
+      } else {
+        this.aiControlledDeviceIds.add(deviceId);
+      }
+    }
     this.notify();
 
     const successMsg = `[${dev.name}] ${actionDescription}`;
@@ -1306,6 +1422,9 @@ class DeviceService {
 
   // ==================== 9. 生成 AI 角色提示词上下文中的设备摘要 ====================
   public getDevicesSummaryForAi(permissions?: AiPermissions): string {
+    if (aiCapabilityGuard.isPaused()) {
+      return '(已开启「今天别打扰我」，AI 设备状态感知已暂停)';
+    }
     if (permissions && permissions.deviceAccess?.viewStatus === false) {
       return '(AI 设备状态查看权限已被用户关闭)';
     }

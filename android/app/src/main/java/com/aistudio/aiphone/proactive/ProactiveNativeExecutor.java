@@ -150,6 +150,10 @@ public final class ProactiveNativeExecutor {
         String stepId
     ) {
         if (context == null || episodeId == null || aiId == null || stepId == null) return;
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
+            ProactiveBackgroundStore.recordInspectionMeta(context, "已开启「今天别打扰我」，跳过定时追问");
+            return;
+        }
         if (!ProactiveBackgroundStore.tryAcquireExecutionLock(context)) {
             return;
         }
@@ -200,9 +204,9 @@ public final class ProactiveNativeExecutor {
                 return;
             }
 
-            // Check 4: "今天别管我"
+            // Check 4: "今天别打扰我"
             if (isDndTodayActive(snapshot, now)) {
-                String reason = "【Gate 拦截】全局【今天别管我】免打扰已开启，拦截追问";
+                String reason = "【Gate 拦截】全局【今天别打扰我】免打扰已开启，拦截追问";
                 upsertActivityLog(context, stepEventId, aiId, charName, triggerType, "SCHEDULED_FOLLOWUP",
                     stepTriggerReason, "执行定时追问 (" + stepId + ")", "BLOCKED", reason, reason,
                     false, 0, null, null, episodeId, now);
@@ -417,6 +421,10 @@ public final class ProactiveNativeExecutor {
         String explicitEventId
     ) {
         if (context == null) return;
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
+            ProactiveBackgroundStore.recordInspectionMeta(context, "本地拦截: 已开启「今天别打扰我」(0 API)");
+            return;
+        }
         if (!ProactiveBackgroundStore.tryAcquireExecutionLock(context)) {
             return;
         }
@@ -448,7 +456,11 @@ public final class ProactiveNativeExecutor {
 
             boolean quotaExhausted = ProactiveBackgroundStore.getQuotaExhaustedUntil(context) > now;
             boolean inBackoff = ProactiveBackgroundStore.getBackoffUntil(context) > now;
-            boolean dndToday = isDndTodayActive(snapshot, now);
+            boolean dndToday = com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context) || isDndTodayActive(snapshot, now);
+            if (dndToday) {
+                ProactiveBackgroundStore.recordInspectionMeta(context, "本地拦截: 「今天别打扰我」生效中 (0 API)");
+                return;
+            }
             JSONObject pauseStateObj = snapshot.optJSONObject("pauseState");
             long pausedUntil = Math.max(
                 snapshot.optLong("pausedUntil", 0L),
@@ -629,7 +641,7 @@ public final class ProactiveNativeExecutor {
                 } else if (inBackoff) {
                     blockReason = "【Gate 拦截】当前模型繁忙处于退避冷却期内 (503)";
                 } else if (dndToday) {
-                    blockReason = "【Gate 拦截】全局【今天别管我】免打扰已开启";
+                    blockReason = "【Gate 拦截】全局【今天别打扰我】免打扰已开启";
                 } else if (pausedUntil > now) {
                     String resumeTime = new SimpleDateFormat("HH:mm", Locale.CHINA).format(new Date(pausedUntil));
                     blockReason = "【Gate 拦截】临时免打扰生效中（" + pauseReason + "），暂停至 " + resumeTime;
@@ -928,8 +940,8 @@ public final class ProactiveNativeExecutor {
                 );
                 if (latestSettings != null && !latestSettings.optBoolean("enabled", true)) {
                     postBlockReason = "主动消息总开关在请求期间被关闭";
-                } else if (isDndTodayActive(latestSnap, postNow)) {
-                    postBlockReason = "用户在请求期间开启了【今天别管我】";
+                } else if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context) || isDndTodayActive(latestSnap, postNow)) {
+                    postBlockReason = "用户在请求期间开启了【今天别打扰我】";
                 } else if (latestPaused > postNow && pauseMins == 0) {
                     // Only block if user paused externally while request was in flight (not if AI itself set pause after this message)
                     postBlockReason = "用户在请求期间进入了临时免打扰";
@@ -2050,8 +2062,13 @@ public final class ProactiveNativeExecutor {
     }
 
     private static boolean isDndTodayActive(JSONObject snapshot, long now) {
-        if (!snapshot.optBoolean("doNotDisturbToday", false)) return false;
-        String dndDate = snapshot.optString("doNotDisturbDate", "");
+        if (snapshot == null) return false;
+        boolean dndFlag = snapshot.optBoolean("dndToday", false) || snapshot.optBoolean("doNotDisturbToday", false);
+        if (!dndFlag) return false;
+        String dndDate = snapshot.optString("dndDate", "");
+        if (dndDate.isEmpty()) {
+            dndDate = snapshot.optString("doNotDisturbDate", "");
+        }
         if (dndDate.isEmpty()) return true;
         return formatTodayDate(now).equals(dndDate);
     }
@@ -2249,6 +2266,9 @@ public final class ProactiveNativeExecutor {
                 + thresholdMinutes + " 分钟限制，我先帮你锁住 " + lockDurationMinutes
                 + " 分钟，放下手机休息一下或来和我聊聊吧。";
 
+        if (context != null && com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
+            return new AppLockCopyResult(false, fallbackText, "已开启「今天别打扰我」，已跳过 AI 生成");
+        }
         try {
             JSONObject apiConfig = configObj != null ? configObj.optJSONObject("apiConfig") : null;
             if (apiConfig == null || !hasConfiguredTextKey(apiConfig)) {
@@ -2383,7 +2403,8 @@ public final class ProactiveNativeExecutor {
             : ("applock_evt_" + timestamp);
 
         JSONArray msgIds = new JSONArray();
-        if (addChatMessage && messageText != null && !messageText.trim().isEmpty()) {
+        boolean masterPaused = com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context);
+        if (!masterPaused && addChatMessage && messageText != null && !messageText.trim().isEmpty()) {
             try {
                 String msgId = "msg_applock_" + timestamp + "_" + Math.abs(safeEventId.hashCode());
                 JSONObject inboxMsg = buildInboxMessage(

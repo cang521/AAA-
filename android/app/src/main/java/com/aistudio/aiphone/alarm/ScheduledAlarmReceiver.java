@@ -52,9 +52,16 @@ public class ScheduledAlarmReceiver extends BroadcastReceiver {
             String actionType = alarm.optString("actionType", "send_notification");
             String payloadJson = alarm.optString("payloadJson", "{}");
 
-            boolean blockedByDnd = false;
-            if (!"unlock_app_lock".equals(actionType)) {
+            boolean masterPaused = com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context);
+            boolean blockedByDnd = masterPaused;
+            if (!masterPaused && !"unlock_app_lock".equals(actionType)) {
                 blockedByDnd = isGloballyPausedOrDnd(context, now);
+            }
+
+            if (masterPaused) {
+                ScheduledAlarmManager.markAlarmFiredAndRescheduleIfNeeded(context, alarmId, now);
+                Log.i(TAG, "Blocked scheduled alarm id=" + alarmId + " due to master AiCapabilityGuard pause");
+                return;
             }
 
             if ("unlock_app_lock".equals(actionType)) {
@@ -110,6 +117,9 @@ public class ScheduledAlarmReceiver extends BroadcastReceiver {
     }
 
     private boolean isGloballyPausedOrDnd(Context context, long nowMs) {
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
+            return true;
+        }
         try {
             SharedPreferences sp = context.getApplicationContext().getSharedPreferences("aiphone_proactive_native_v1", Context.MODE_PRIVATE);
             long pausedUntil = sp.getLong("native_paused_until", 0L);
@@ -120,7 +130,11 @@ public class ScheduledAlarmReceiver extends BroadcastReceiver {
             if (snapshotRaw != null && !snapshotRaw.isEmpty()) {
                 JSONObject snapshot = new JSONObject(snapshotRaw);
                 if (snapshot.optBoolean("dndToday", false)) {
-                    return true;
+                    String todayLocal = com.aistudio.aiphone.guard.AiCapabilityGuard.getLocalDateStr(nowMs);
+                    String dndDate = snapshot.optString("dndDate", "");
+                    if (dndDate.isEmpty() || todayLocal.equals(dndDate)) {
+                        return true;
+                    }
                 }
             }
         } catch (Throwable ignored) {}

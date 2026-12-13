@@ -96,6 +96,7 @@ import { WeChatThemeId } from './components/apps/wechat/theme/types';
 import { applySystemBarAppearance, resolveSystemBarAppearance } from './lib/systemBarAppearance';
 import { persistApiLog } from './lib/apiLogger';
 import { permissionManager } from './lib/agent/PermissionManager';
+import { aiCapabilityGuard } from './lib/agent/AiCapabilityGuard';
 
 export type SecurityBootStatus = 'LOADING_SECURITY' | 'LOCKED' | 'UNLOCKED';
 
@@ -169,12 +170,17 @@ export function App() {
       if (document.visibilityState === 'hidden') {
         lockSecurityService.recordBackground();
       } else if (document.visibilityState === 'visible') {
+        void aiCapabilityGuard.reconcileWithNativeOnResume();
         if (lockSecurityService.checkResumeShouldLock()) {
           setSecurityStatus('LOCKED');
         }
       }
     };
+    const handleWindowFocus = () => {
+      void aiCapabilityGuard.reconcileWithNativeOnResume();
+    };
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleWindowFocus);
 
     // Capacitor App state change (native Android app background/foreground)
     if (Capacitor.isPluginAvailable('App')) {
@@ -182,6 +188,7 @@ export function App() {
         if (!state.isActive) {
           lockSecurityService.recordBackground();
         } else {
+          void aiCapabilityGuard.reconcileWithNativeOnResume();
           if (lockSecurityService.checkResumeShouldLock()) {
             setSecurityStatus('LOCKED');
           }
@@ -200,6 +207,7 @@ export function App() {
     return () => {
       isCancelled = true;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleWindowFocus);
       if (appStateHandle) {
         appStateHandle.remove().catch(() => {});
       }
@@ -424,6 +432,7 @@ export function App() {
     aiReplyTaskManager.init().catch((err) => console.warn('aiReplyTaskManager init warning:', err));
     groupReplyTaskManager.init();
     initCrossChannelRecovery();
+    void aiCapabilityGuard.reconcileWithNativeOnResume();
     void syncVisionConfigToNative();
     void permissionManager.syncScreenViewStateToNative();
     void androidPermissionBridgeClient

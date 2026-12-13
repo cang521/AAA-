@@ -207,6 +207,12 @@ public final class ScreenViewNativeCoordinator {
             return finishError(context, res, startedAt, "DENY", ScreenViewErrorCodes.SERVICE_UNAVAILABLE, null);
         }
 
+        com.aistudio.aiphone.guard.AiCapabilityGuard.GuardResult masterGuard =
+            com.aistudio.aiphone.guard.AiCapabilityGuard.canExecute(context, "AI 自主看屏");
+        if (!masterGuard.allowed) {
+            return finishError(context, res, startedAt, "DENY", masterGuard.errorCode, masterGuard.reason);
+        }
+
         // Hard runtime invariant: autonomous path is strictly bound to android_accessibility
         if (res.isAutonomous && !CAPTURE_SOURCE_ACCESSIBILITY.equals(res.captureSource)) {
             return finishError(context, res, startedAt, "DENY", ScreenViewErrorCodes.CAPTURE_SOURCE_FORBIDDEN, null);

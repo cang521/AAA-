@@ -4979,8 +4979,10 @@ app.post('/api/gemini/chat', async (req, res) => {
     screenViewToolResult,
     toolDepth,
     navigationCapability,
+    aiPermissionsPaused: rawAiPermissionsPaused,
   } = req.body;
 
+  const aiPermissionsPaused = rawAiPermissionsPaused === true;
   const isUnifiedMode = structuredUnifiedReply === true;
   const allowMemoryInReply = includeMemoryExtraction !== false;
   const allowLifeStateInReply = includeLifeStateExtraction !== false;
@@ -5028,10 +5030,10 @@ ${recalledMemoriesSummary ? `\n${recalledMemoriesSummary}\n` : ''}
     const now = new Date();
     const dynamicTimeStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
     const currentNativeTime = systemTime || `${dynamicTimeStr} (设备本地时区)`;
-    const currentNativeLoc = locationCity || realDeviceContext?.locationCity || weatherInfo?.city;
+    const currentNativeLoc = aiPermissionsPaused ? undefined : locationCity || realDeviceContext?.locationCity || weatherInfo?.city;
     contextPrompt += `\n【📱 Android 手机原生底层感知·真实时间与环境】:
 - 手机系统本地真实时间：${currentNativeTime}
-- 手机物理位置/城市：${currentNativeLoc ? currentNativeLoc : '当前未授权手机定位或未选择城市'}
+- 手机物理位置/城市：${aiPermissionsPaused ? '已开启「今天别打扰我」，定位与环境感知已暂停' : currentNativeLoc ? currentNativeLoc : '当前未授权手机定位或未选择城市'}
 `;
 
     // Inject WorldBook if character is associated and permission is enabled
@@ -5062,7 +5064,7 @@ ${recalledMemoriesSummary ? `\n${recalledMemoriesSummary}\n` : ''}
 
     // Inject Menstrual Data if permissions allow
     const isProactiveCare = req.body.isProactivePeriodGreeting === true;
-    if (permissions?.appAccess?.menstrualData && menstrualInfo) {
+    if (!aiPermissionsPaused && permissions?.appAccess?.menstrualData && menstrualInfo) {
       contextPrompt += `\n【🩸 [已获系统级授权] 用户女性生理周期与健康小组件实时感知】:
 - 当前生理阶段：${menstrualInfo.phaseTitle || (menstrualInfo.currentPeriodDay ? `经期第 ${menstrualInfo.currentPeriodDay} 天` : `距下次经期还有 ${menstrualInfo.daysUntilNextPeriod} 天`)}
 - 阶段生理特征与关怀重点：${menstrualInfo.phaseAdvice || '注意身体保暖与休息'}
@@ -5086,13 +5088,13 @@ ${isProactiveCare ? '4. 【本次为主动经期问候触发】：请主动向�
     }
 
     // Inject Memos if permissions allow (capped to keep input prompt compact)
-    if (permissions?.appAccess?.memosData && typeof memosSummary === 'string' && memosSummary.trim()) {
+    if (!aiPermissionsPaused && permissions?.appAccess?.memosData && typeof memosSummary === 'string' && memosSummary.trim()) {
       const compactMemos = memosSummary.trim().slice(0, 800);
       contextPrompt += `\n[已获授权] 用户近期备忘录摘要：\n${compactMemos}\n`;
     }
 
     // Inject permission-gated Real Battery & Foreground App Usage Context (only when AI permission is ALLOW and real sensor data is available)
-    const gatedBattery = deviceContextForAi?.battery;
+    const gatedBattery = aiPermissionsPaused ? undefined : deviceContextForAi?.battery;
     if (gatedBattery && typeof gatedBattery.level === 'number') {
       const pluggedLabel =
         gatedBattery.pluggedType && gatedBattery.pluggedType !== 'none' && gatedBattery.pluggedType !== 'unknown'
@@ -5103,11 +5105,11 @@ ${isProactiveCare ? '4. 【本次为主动经期问候触发】：请主动向�
 - 充电状态：${gatedBattery.isCharging ? `正在充电${pluggedLabel}` : '未连接充电器'}
 - 省电模式：${gatedBattery.isPowerSaveMode ? '已开启省电模式' : '未开启'}
 【电量感知交互原则】：仅在自然贴合话题或电量明显偏低（如 <=20% 且未充电）时像真实朋友一样随口关怀（例如提醒充电、别玩到自动关机），不要机械报数或刻意每轮提及。\n`;
-    } else if (!deviceContextForAi && permissions?.realDevice?.batterySense && realDeviceContext?.batteryLevel !== undefined) {
+    } else if (!aiPermissionsPaused && !deviceContextForAi && permissions?.realDevice?.batterySense && realDeviceContext?.batteryLevel !== undefined) {
       contextPrompt += `\n[已获真实电量感知] 用户手机当前电量：${realDeviceContext.batteryLevel}%${realDeviceContext.isCharging ? ' (充电中)' : ''}\n`;
     }
 
-    const gatedFg = deviceContextForAi?.foregroundApp;
+    const gatedFg = aiPermissionsPaused ? undefined : deviceContextForAi?.foregroundApp;
     if (gatedFg && typeof gatedFg.appName === 'string' && gatedFg.appName.trim()) {
       contextPrompt += `\n【📱 [已获系统授权] 用户当前前台应用与真实使用时长感知】:
 - 当前正在使用的应用：${gatedFg.appName} (${gatedFg.packageName})
@@ -5117,12 +5119,12 @@ ${isProactiveCare ? '4. 【本次为主动经期问候触发】：请主动向�
 【应用感知交互原则】：请结合你的人设自然看待用户正在做的事与连续停留时长（如连续使用较久可温柔关心用眼或休息），严禁像系统日志一样生硬复述字段名。\n`;
     }
 
-    if (permissions?.realDevice?.geolocation && realDeviceContext?.locationCity) {
+    if (!aiPermissionsPaused && permissions?.realDevice?.geolocation && realDeviceContext?.locationCity) {
       contextPrompt += `\n[已获真实定位感知] 用户当前城市/位置：${realDeviceContext.locationCity}`;
     }
 
     // Inject Weather Perception if permissions allow
-    if (permissions?.appAccess?.weatherData !== false && weatherInfo) {
+    if (!aiPermissionsPaused && permissions?.appAccess?.weatherData !== false && weatherInfo) {
       contextPrompt += `\n【🌤️ [已获系统授权] 用户所在地实时天气与气象感知】:
 - 当前城市：${weatherInfo.city || '本地'}
 - 当前天气：${weatherInfo.condition || '多云'}，气温 ${weatherInfo.temp !== undefined ? weatherInfo.temp + '°C' : '舒适'} (体感 ${weatherInfo.feelsLike !== undefined ? weatherInfo.feelsLike + '°C' : '适宜'})，今日范围 ${weatherInfo.tempMin ?? 22}°C ~ ${weatherInfo.tempMax ?? 30}°C
@@ -5139,7 +5141,7 @@ ${
 
     // Inject External Smart Devices & Unified Device Manager Gateway
     const devPerms = permissions?.deviceAccess;
-    if (devPerms?.viewStatus !== false && devicesSummary) {
+    if (!aiPermissionsPaused && devPerms?.viewStatus !== false && devicesSummary) {
       contextPrompt += `\n【🔌 [已获系统授权] 统一外部设备管理器 (Unified Device Manager) 状态与控制】:
 当前家庭与个人智能硬件设备列表及实时状态：
 ${devicesSummary}
@@ -5186,7 +5188,11 @@ ${devicesSummary}
       contextPrompt += `\n${aiPermissionContext.trim().slice(0, 2200)}\n`;
     }
 
-    if (isScreenViewFollowup) {
+    if (aiPermissionsPaused) {
+      contextPrompt += `\n【⏸️ 今天别打扰我 · AI 能力总暂停中】:
+用户已开启「今天别打扰我」总开关，今日内你已暂时停止所有系统能力与工具调用（包括看屏、跳转应用、生图、智能设备控制、状态监测与主动通知等），但用户主动来和你聊天时你仍可以正常用纯文字陪伴对话。
+- 本轮严禁请求或输出任何工具调用、看屏请求、页面或应用跳转、画图指令、智能设备操作或免打扰修改参数；若用户提及看屏、帮忙打开应用或控制设备，请温柔贴合人设告知当前已开启「今天别打扰我」暂无法操作。\n`;
+    } else if (isScreenViewFollowup) {
       const svRes: any =
         (screenViewToolResult && typeof screenViewToolResult === 'object'
           ? screenViewToolResult
@@ -5249,7 +5255,7 @@ ${JSON.stringify(svStructuredObs, null, 2)}
       }
     }
 
-    if (navigationCapability && typeof navigationCapability === 'object') {
+    if (!aiPermissionsPaused && navigationCapability && typeof navigationCapability === 'object') {
       if (navigationCapability.allowed) {
         contextPrompt += `\n【🧭 页面与手机应用真实跳转能力 (applet_navigation)】:
 仅当用户**明确要求你打开某个页面/应用、看电池设置或返回桌面**时，才在 JSON 的 "actions" 中附带对应动作（仅限合法动作，禁止自动点击/滑动第三方应用内部按钮）：
@@ -5263,7 +5269,10 @@ ${JSON.stringify(svStructuredObs, null, 2)}
     }
 
     if (isUnifiedMode) {
-      contextPrompt += `\n【🎨 真实图像生成与系统能力动作调用 (actions / toolCall)】:
+      contextPrompt += aiPermissionsPaused
+        ? `\n【💬 纯文字聊天模式（今天别打扰我生效中）】：
+本轮仅进行纯文字微信聊天，严禁输出任何工具或能力调用，"actions" 必须为 []，"toolCall" 必须为 null。`
+        : `\n【🎨 真实图像生成与系统能力动作调用 (actions / toolCall)】:
 1. 图像生成 (generate_image)：仅当用户**明确要求你画图、生成图片、制作图片、做头像、画场景、拍一张发过来、画一只/画一幅……**时，才在 JSON 的 "actions" 数组中返回：
 { "type": "generate_image", "prompt": "详细英文/中文视觉提示词", "imageDescription": "简明中文画面描述", "aspectRatio": "1:1", "negativePrompt": "" }
 2. 单次自主查看屏幕 (view_current_screen_once)：${
@@ -5272,7 +5281,9 @@ ${JSON.stringify(svStructuredObs, null, 2)}
           : '仅当上方显示【单次自主查看屏幕工具】可用且你自主判断现在想/需要看一眼用户屏幕时，才设置 "toolCall": { "name": "view_current_screen_once", "reason": "...", "intent": "...", "reactionStyle": "...", "prompt": "..." } 并令 "messages": []。'
       }
 3. 页面与真实 App 跳转：仅当上方显示【页面与手机应用真实跳转能力】且用户明确提出跳转/打开请求时，才输出 navigate_app / open_external_app / open_battery_settings / go_home_screen。
-如果只是普通闲聊，"actions" 必须为 [] 且 "toolCall" 为 null。
+如果只是普通闲聊，"actions" 必须为 [] 且 "toolCall" 为 null。`;
+
+      contextPrompt += `
 
 【📱 微信真人打字与分句连发习惯】:
 在真实微信聊天中，真人通常把回复拆成 1~4 条简短自然的口语气泡（每条简明随性，不要书面化大段独白）。
@@ -5995,7 +6006,16 @@ ${JSON.stringify(svStructuredObs, null, 2)}
       replyContent = finalBubbles.join('\n');
     }
 
-    const requiresToolExecution = Boolean(stage1ToolCall && !isScreenViewFollowup);
+    if (aiPermissionsPaused) {
+      stage1ToolCall = null;
+      extractedActions.length = 0;
+      extractedDeviceActions.length = 0;
+      pauseProactiveMinutes = 0;
+      pauseReason = '';
+      clearProactivePause = false;
+    }
+
+    const requiresToolExecution = Boolean(!aiPermissionsPaused && stage1ToolCall && !isScreenViewFollowup);
     if (requiresToolExecution) {
       // Do not emit premature Stage 1 bubbles while tool execution is pending
       finalBubbles = [];
@@ -6102,9 +6122,11 @@ app.post('/api/gemini/group-chat', async (req, res) => {
     systemTime,
     locationCity,
     weatherInfo,
+    aiPermissionsPaused: rawGroupAiPermissionsPaused,
     apiConfig,
   } = req.body || {};
 
+  const aiPermissionsPaused = rawGroupAiPermissionsPaused === true;
   const startTime = Date.now();
   const groupTextCfg = resolveTextGenerationConfig(apiConfig);
   const selectedModel = groupTextCfg.model;
@@ -6331,7 +6353,7 @@ ${lines.length > 0 ? lines.map((l: string) => `    ${l}`).join('\n') : '    (近
 - 群公告：${group?.notice || '无特定公告'}
 - 本群活跃度档位：【${preset.label}】(${preset.styleHint})
 - 本地真实系统时间：${nativeTime}
-- 城市/位置感知：${locationCity || weatherInfo?.city || '未指定'}
+- 城市/位置感知：${aiPermissionsPaused ? '已开启「今天别打扰我」，环境感知已暂停' : locationCity || weatherInfo?.city || '未指定'}
 - 真人用户：${userProfile?.name || '小清'} (wxid: ${userProfile?.wxid || 'xiaoqing'})
 
 群内可参与的AI成员：
@@ -6365,10 +6387,14 @@ ${activeRelaysText}
 5. AI 真实参与群接龙（join_relay）：
    - 当群内有进行中的接龙（未结束且未过期）且与当前话题相关或用户发起/招呼接龙时，符合人设且愿意参与的 AI 必须输出真实的 type="join_relay" 事件（使用准确的 relayMessageId、actorId 和非空接龙内容 content），前端会自动将该成员名和内容写入接龙卡片中。
    - 严禁只口头说“我接上了”却不输出 join_relay 事件；若接龙规则为每人限一次且该AI已在“已接龙过的AI”列表中，严禁重复输出 join_relay；不要强迫所有AI全员立刻填满，按性格/在线感选择性参与。
-6. 群聊转私聊（continue_in_private，严格低频高门槛）：
+${aiPermissionsPaused
+  ? `6. 群聊转私聊（continue_in_private）：
+   - 【今天别打扰我总暂停中】：用户已开启「今天别打扰我」，本轮严禁输出 type="continue_in_private" 事件，只允许输出纯文字对话回复！`
+  : `6. 群聊转私聊（continue_in_private，严格低频高门槛）：
    - 仅当某个 AI 在当前群聊中遇到了**明显私密、敏感、醋意/情绪波动、担心用户不舒服、或有明确只适合1对1私下交代的话**时，才可由该 AI 额外发出一个 type="continue_in_private" 事件（先在群里发完本轮公开回应或隐忍收住，再随后切到私聊）。
    - 普通寒暄、日常群聊、投票、接龙**严禁**滥用 continue_in_private！若状态备忘已提示该 AI 刚转去私聊且用户尚未回复，严禁重复刷屏追问。
-   - continue_in_private 格式：{ "eventId": "ev_priv_1", "type": "continue_in_private", "actorId": "AI的准确id", "reason": "私聊触发原因", "triggerSummary": "简短触发场景", "privateOpeningMessages": ["切私聊后发出的第1句自然短话", "可选的第2句"] }。
+   - continue_in_private 格式：{ "eventId": "ev_priv_1", "type": "continue_in_private", "actorId": "AI的准确id", "reason": "私聊触发原因", "triggerSummary": "简短触发场景", "privateOpeningMessages": ["切私聊后发出的第1句自然短话", "可选的第2句"] }。`
+}
 7. 角色人设与跨频道连续性：
    - 每个AI严格保持各自语气、口癖和长期记忆，绝不串戏、绝不说“作为AI/语言模型”。
    - 关系紧张或冷战的AI在群内互动应自然体现克制、别扭或轻度互怼。
@@ -6591,6 +6617,7 @@ ${triggerDirective}
           delayMs: Math.max(600, Math.min(1500, Number(ev.delayMs) || 850)),
         });
       } else if (evType === 'continue_in_private') {
+        if (aiPermissionsPaused) continue;
         const candidate = resolveCandidate(
           ev.actorId || ev.characterId || ev.senderId,
           ev.actorName || ev.senderName

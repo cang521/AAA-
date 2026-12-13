@@ -16,6 +16,7 @@ import { loadCharacters } from '../storage';
 import { updateCharacterByIdIfExists } from '../characterPersistence';
 import { NativeNotificationService } from '../NativeNotificationService';
 import { markCrossChannelTransitionStarted } from './crossChannelStore';
+import { aiCapabilityGuard } from '../agent/AiCapabilityGuard';
 
 const STORAGE_KEY_PENDING_CCP = 'phone_pending_cross_channel_v1';
 const STORAGE_KEY_EXECUTED_CCP = 'phone_executed_cross_channel_events_v1';
@@ -37,6 +38,20 @@ export interface PendingContinueInPrivateTask {
 const activeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let activePrivateChatIdProvider: (() => string | null) | null = null;
 let recoveryInitialized = false;
+
+export function cancelAllPendingCrossChannelTasks(): void {
+  activeTimers.forEach((handle) => {
+    clearTimeout(handle);
+  });
+  activeTimers.clear();
+  writePendingTasks([]);
+}
+
+aiCapabilityGuard.registerLifecycleHooks({
+  onPauseImmediate: () => {
+    cancelAllPendingCrossChannelTasks();
+  },
+});
 
 export function registerActivePrivateChatIdProvider(provider: () => string | null): () => void {
   activePrivateChatIdProvider = provider;
@@ -101,6 +116,12 @@ export async function executeContinueInPrivateTask(
 ): Promise<{ executed: boolean; skippedReason?: string }> {
   if (!task || !task.eventId || !task.characterId) {
     return { executed: false, skippedReason: 'invalid_task' };
+  }
+
+  if (aiCapabilityGuard.isPaused()) {
+    activeTimers.delete(task.eventId);
+    writePendingTasks(readPendingTasks().filter((t) => t.eventId !== task.eventId));
+    return { executed: false, skippedReason: 'paused_by_user' };
   }
 
   if (isContinueInPrivateExecuted(task.eventId)) {
@@ -226,6 +247,10 @@ export function scheduleContinueInPrivate(params: {
     return { scheduled: false, skippedReason: 'invalid_params' };
   }
 
+  if (aiCapabilityGuard.isPaused()) {
+    return { scheduled: false, skippedReason: 'paused_by_user' };
+  }
+
   if (isContinueInPrivateExecuted(eventId)) {
     return { scheduled: false, skippedReason: 'already_executed' };
   }
@@ -275,6 +300,11 @@ export function scheduleContinueInPrivate(params: {
 export function initCrossChannelRecovery(): void {
   if (recoveryInitialized) return;
   recoveryInitialized = true;
+
+  if (aiCapabilityGuard.isPaused()) {
+    cancelAllPendingCrossChannelTasks();
+    return;
+  }
 
   const pending = readPendingTasks();
   if (pending.length === 0) return;

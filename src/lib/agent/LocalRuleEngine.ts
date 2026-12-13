@@ -5,6 +5,7 @@ import {
   AgentActionType,
 } from './types';
 import { permissionManager } from './PermissionManager';
+import { aiCapabilityGuard } from './AiCapabilityGuard';
 import { deviceContextManager, DeviceContextState } from './DeviceContextManager';
 import { loadCharacters } from '../storage';
 import { loadProactiveSettings } from '../proactive/proactiveStore';
@@ -86,11 +87,12 @@ class LocalRuleEngine {
       };
     }
 
-    // 1. Check DND (Do Not Disturb) master switch
-    if (permissionManager.isDoNotDisturbToday()) {
+    // 1. Check Unified Master Pause ("今天别打扰我")
+    const guard = aiCapabilityGuard.canExecute('local_rule_engine');
+    if (!guard.allowed) {
       return {
         passed: false,
-        rejectReason: '全局【今天别管我】免打扰总开关处于开启状态，已阻断所有 AI 主动行为',
+        rejectReason: guard.reason || '全局【今天别打扰我】总开关处于开启状态，已阻断所有 AI 主动与系统行为',
       };
     }
 

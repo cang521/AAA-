@@ -17,6 +17,7 @@ import { apiFetch } from '../localBackend';
 import { getAllRelationshipEdges } from '../social/socialDb';
 import { loadApiConfig, loadCharacters, loadUserProfile } from '../storage';
 import { sanitizeReplyText } from '../thinkCleaner';
+import { aiCapabilityGuard } from '../agent/AiCapabilityGuard';
 import {
   calculateTypingDelay,
   splitMessageIntoSentenceBubbles,
@@ -678,6 +679,7 @@ export function normalizeGroupRoundPlan(params: {
       };
       events.push(relayEvent);
     } else if (rawType === 'continue_in_private') {
+      if (aiCapabilityGuard.isPaused()) continue;
       const actor = resolveMemberId(
         raw.actorId || raw.characterId || raw.senderId,
         raw.actorName || raw.senderName,
@@ -879,6 +881,7 @@ export async function orchestrateGroupRound(params: {
       persona: userProfile.persona,
       preferences: userProfile.preferences,
     },
+    aiPermissionsPaused: aiCapabilityGuard.isPaused(),
     apiConfig,
   };
 

@@ -6,8 +6,9 @@ import { isExplicitUserFreeIntent, parseUserBusyPauseIntent } from '../proactive
 import { getAiArchiveConfig, recallArchivedHistory } from '../chatArchiveDb';
 import { searchAiMemoryChunks } from '../aiMemoryVaultDb';
 import { systemNativeService } from '../systemNativeService';
-import { deviceContextManager } from '../agent/DeviceContextManager';
+import { deviceContextManager, AiGatedDeviceContext } from '../agent/DeviceContextManager';
 import { permissionManager } from '../agent/PermissionManager';
+import { aiCapabilityGuard } from '../agent/AiCapabilityGuard';
 import { screenViewPipeline } from '../agent/ScreenViewPipeline';
 import { navigationExecutor, NavigationTarget } from '../agent/NavigationExecutor';
 import { deviceService } from '../deviceService';
@@ -168,6 +169,8 @@ export async function executeAiReplyTask(
     conversationHistory
   );
 
+  const isAiPaused = aiCapabilityGuard.isPaused();
+
   // Parallel pre-tasks including weather, menstrual, and permission-gated device context evaluation
   const [historyResult, archiveResult, vaultRecall, weatherInfo, menstrualInfo, deviceContextForAi] = await Promise.all([
     shouldRecallChatHistory
@@ -192,9 +195,11 @@ export async function executeAiReplyTask(
           durationMs: 0,
         }))
       : Promise.resolve({ recalledText: '', matchedChunks: [], matchedFileNames: [], durationMs: 0 }),
-    evaluateWeatherContext(activeCharacter.id, task.combinedUserText, permissions),
-    evaluateMenstrualContext(activeCharacter.id, task.combinedUserText, permissions),
-    deviceContextManager.getContextForAi(activeCharacter.id).catch(() => ({ aiId: activeCharacter.id })),
+    isAiPaused ? Promise.resolve(null) : evaluateWeatherContext(activeCharacter.id, task.combinedUserText, permissions),
+    isAiPaused ? Promise.resolve(null) : evaluateMenstrualContext(activeCharacter.id, task.combinedUserText, permissions),
+    isAiPaused
+      ? Promise.resolve<AiGatedDeviceContext>({ aiId: activeCharacter.id })
+      : deviceContextManager.getContextForAi(activeCharacter.id).catch((): AiGatedDeviceContext => ({ aiId: activeCharacter.id })),
   ]);
 
   let combinedRecalledMemories = historyResult.recalledText || '';
@@ -217,7 +222,7 @@ export async function executeAiReplyTask(
   );
 
   const devicesSummary =
-    permissions?.deviceAccess?.viewStatus !== false
+    !isAiPaused && permissions?.deviceAccess?.viewStatus !== false
       ? deviceService.getSanitizedDevicesSummary(permissions)
       : undefined;
 
@@ -282,7 +287,9 @@ export async function executeAiReplyTask(
   if (effectiveUserMessage && !task.isReroll) {
     markCrossChannelUserReplied(activeCharacter.id, effectiveUserMessage);
   }
-  const crossChannelTransitionContext = buildGroupToPrivateTransitionPromptBlock(activeCharacter.id);
+  const crossChannelTransitionContext = isAiPaused
+    ? undefined
+    : buildGroupToPrivateTransitionPromptBlock(activeCharacter.id);
 
   const sentSnapshotMemories = Array.isArray(activeCharacter.memories)
     ? [...activeCharacter.memories]
@@ -293,7 +300,7 @@ export async function executeAiReplyTask(
     proactiveSettings.lifeState?.enabled !== false &&
     proactiveSettings.lifeState?.autoExtractFromChat !== false;
   const compactActiveLifeEvents = getCompactActiveLifeEventsForPrompt(activeCharacter.id, 5);
-  const memosAllowed = Boolean(permissions?.appAccess?.memosData);
+  const memosAllowed = !isAiPaused && Boolean(permissions?.appAccess?.memosData);
   const compactMemosSummary =
     memosAllowed && memos.length > 0
       ? memos
@@ -304,11 +311,49 @@ export async function executeAiReplyTask(
 
   const proactiveActivityContext = buildAiSelfProactiveContext(activeCharacter.id);
   const aiPermissionContext = permissionManager.buildAiPermissionPromptContext(activeCharacter.id);
-  const screenViewCheck = screenViewPipeline.getPermissionStatusForAi(activeCharacter.id, {
-    isAutonomous: true,
-  });
-  const navCapability = navigationExecutor.getPermissionSummaryForAi(activeCharacter.id);
+  const screenViewCheck = isAiPaused
+    ? {
+        allowed: false,
+        requiresAsk: false,
+        blockedReason: '用户已开启「今天别打扰我」，所有 AI 系统能力已暂停',
+        errorCode: 'PAUSED_BY_USER' as const,
+        cooldownRemainingSeconds: 0,
+      }
+    : screenViewPipeline.getPermissionStatusForAi(activeCharacter.id, {
+        isAutonomous: true,
+      });
+  const navCapability = isAiPaused
+    ? {
+        allowed: false,
+        level: 'DENY' as const,
+        blockedReason: '用户已开启「今天别打扰我」，页面与应用跳转已暂停',
+      }
+    : navigationExecutor.getPermissionSummaryForAi(activeCharacter.id);
   const currentSystemTime = systemNativeService.getRealSystemTime().summaryString;
+  const effectivePermissionsForRequest = isAiPaused && permissions
+    ? {
+        ...permissions,
+        appAccess: {
+          ...permissions.appAccess,
+          weatherData: false,
+          menstrualData: false,
+          memosData: false,
+        },
+        realDevice: {
+          ...permissions.realDevice,
+          batterySense: false,
+          geolocation: false,
+          vibration: false,
+        },
+        deviceAccess: {
+          ...permissions.deviceAccess,
+          viewStatus: false,
+          discoverDevices: false,
+          connectDevice: false,
+          controlDevice: false,
+        },
+      }
+    : permissions;
 
   const baseChatPayload = {
     character: activeCharacter,
@@ -326,12 +371,12 @@ export async function executeAiReplyTask(
     recalledMemoriesSummary: combinedRecalledMemories || undefined,
     userProfile,
     systemTime: currentSystemTime,
-    locationCity: weatherInfo?.city,
-    menstrualInfo,
-    weatherInfo,
-    deviceContextForAi,
+    locationCity: isAiPaused ? undefined : weatherInfo?.city,
+    menstrualInfo: isAiPaused ? null : menstrualInfo,
+    weatherInfo: isAiPaused ? null : weatherInfo,
+    deviceContextForAi: isAiPaused ? undefined : deviceContextForAi,
     realDeviceContext:
-      deviceContextForAi && 'battery' in deviceContextForAi && deviceContextForAi.battery
+      !isAiPaused && deviceContextForAi && 'battery' in deviceContextForAi && deviceContextForAi.battery
         ? {
             batteryLevel: deviceContextForAi.battery.level,
             isCharging: deviceContextForAi.battery.isCharging,
@@ -339,11 +384,12 @@ export async function executeAiReplyTask(
             locationCity: weatherInfo?.city,
           }
         : undefined,
-    devicesSummary,
-    memosSummary: compactMemosSummary,
+    devicesSummary: isAiPaused ? undefined : devicesSummary,
+    memosSummary: isAiPaused ? undefined : compactMemosSummary,
     activeLifeEvents: compactActiveLifeEvents,
     worldBookContext: worldBookEval ? worldBookEval.promptText : undefined,
-    permissions,
+    permissions: effectivePermissionsForRequest,
+    aiPermissionsPaused: isAiPaused,
     apiConfig,
     structuredUnifiedReply: true,
     includeMemoryExtraction,
@@ -364,8 +410,8 @@ export async function executeAiReplyTask(
         blockedReason: screenViewCheck.blockedReason,
         errorCode: screenViewCheck.errorCode,
         cooldownRemainingSeconds: screenViewCheck.cooldownRemainingSeconds,
-        globalAutonomousEnabled: permissionManager.getScreenViewPolicy().globalAutonomousEnabled,
-        allowAutonomousTool: true,
+        globalAutonomousEnabled: isAiPaused ? false : permissionManager.getScreenViewPolicy().globalAutonomousEnabled,
+        allowAutonomousTool: !isAiPaused,
       },
     }),
   });
@@ -386,19 +432,22 @@ export async function executeAiReplyTask(
     throw err;
   }
 
+  const isPausedAfterReply = isAiPaused || aiCapabilityGuard.isPaused();
+
   // Two-stage autonomous tool interception (max depth = 1, Stage 1 bubbles are NEVER saved)
   const stage1ToolCall =
+    !isPausedAfterReply &&
     data?.requiresToolExecution &&
     data?.toolCall &&
     (data.toolCall.name === 'view_current_screen_once' || data.toolCall.name === 'screen_view')
       ? data.toolCall
-      : Array.isArray(data?.actions)
+      : !isPausedAfterReply && Array.isArray(data?.actions)
       ? data.actions.find(
           (act: any) => act && (act.type === 'view_current_screen_once' || act.type === 'screen_view')
         )
       : null;
 
-  if (stage1ToolCall && !task.isReroll) {
+  if (stage1ToolCall && !task.isReroll && !isPausedAfterReply) {
     const screenRes = await screenViewPipeline.captureAndAnalyzeScreenOnce({
       aiId: activeCharacter.id,
       aiName: activeCharacter.name,
@@ -486,8 +535,10 @@ export async function executeAiReplyTask(
     data = stage2Data;
   }
 
+  const isPausedBeforeActions = isAiPaused || aiCapabilityGuard.isPaused();
+
   // Device actions
-  if (data.deviceActions && Array.isArray(data.deviceActions) && data.deviceActions.length > 0) {
+  if (!isPausedBeforeActions && data.deviceActions && Array.isArray(data.deviceActions) && data.deviceActions.length > 0) {
     for (const devAct of data.deviceActions) {
       if (devAct.deviceId && devAct.actionId) {
         deviceService
@@ -525,7 +576,7 @@ export async function executeAiReplyTask(
     imageDescription?: string;
     aspectRatio?: string;
     negativePrompt?: string;
-  }> = Array.isArray(data.actions)
+  }> = !isPausedBeforeActions && Array.isArray(data.actions)
     ? data.actions.filter(
         (act: any) => act && act.type === 'generate_image' && typeof act.prompt === 'string' && act.prompt.trim().length > 0
       )
@@ -711,7 +762,7 @@ export async function executeAiReplyTask(
   }
 
   // Handle explicit navigation actions returned in this turn
-  if (!task.isReroll && Array.isArray(data.actions)) {
+  if (!isPausedBeforeActions && !task.isReroll && Array.isArray(data.actions)) {
     const navActions = data.actions.filter(
       (act: any) =>
         act &&
@@ -783,7 +834,7 @@ export async function executeAiReplyTask(
   }
 
   // Apply temporary DND returned inside the single main chat response or parsed deterministically (0 extra API calls)
-  if (!task.isReroll && effectiveUserMessage) {
+  if (!isPausedBeforeActions && !task.isReroll && effectiveUserMessage) {
     try {
       const pauseNowMs = Date.now();
       const sourceMsgId = task.currentTurnMessageIds?.[0];

@@ -34,6 +34,7 @@ import { proactiveGate } from '../../lib/proactive/ProactiveGate';
 import { proactiveScheduler } from '../../lib/proactive/ProactiveScheduler';
 import { NativeWorkerStatus } from '../../lib/proactive/proactiveNativeBridge';
 import { permissionManager } from '../../lib/agent/PermissionManager';
+import { aiCapabilityGuard } from '../../lib/agent/AiCapabilityGuard';
 import { loadCharacters, loadUserProfile, loadApiConfig } from '../../lib/storage';
 import { LifeStatePanel } from './LifeStatePanel';
 import { StableTextInput } from '../common/StableTextInput';
@@ -54,7 +55,7 @@ export const ProactiveSettingsPanel: React.FC<ProactiveSettingsPanelProps> = ({ 
   const [settings, setSettings] = useState<ProactiveSettings>(() => loadProactiveSettings());
   const [characters, setCharacters] = useState(() => loadCharacters());
   const [activeTab, setActiveTab] = useState<'triggers' | 'life_state' | 'characters' | 'anti_harassment' | 'test'>('triggers');
-  const [dndToday, setDndToday] = useState<boolean>(() => permissionManager.isDoNotDisturbToday());
+  const [dndToday, setDndToday] = useState<boolean>(() => aiCapabilityGuard.isPaused());
   const [workerStatus, setWorkerStatus] = useState<NativeWorkerStatus | null>(() =>
     proactiveScheduler.getLastWorkerStatus()
   );
@@ -86,6 +87,7 @@ export const ProactiveSettingsPanel: React.FC<ProactiveSettingsPanelProps> = ({ 
 
   useEffect(() => {
     void proactiveScheduler.refreshWorkerStatus().then((st) => setWorkerStatus(st));
+    return aiCapabilityGuard.subscribe((snap) => setDndToday(snap.paused));
   }, []);
 
   const handleToggleDndToday = () => {
@@ -1115,20 +1117,22 @@ export const ProactiveSettingsPanel: React.FC<ProactiveSettingsPanelProps> = ({ 
               </label>
             </div>
 
-            {/* Today DND ("今天别管我") */}
-            <div className="p-3.5 rounded-2xl bg-zinc-850 border border-zinc-800 flex items-center justify-between">
+            {/* Today DND ("今天别打扰我") */}
+            <div className="p-3.5 rounded-2xl bg-zinc-850 border border-zinc-800 flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-xl bg-rose-500/20 text-rose-400 flex items-center justify-center">
+                <div className="w-8 h-8 rounded-xl bg-rose-500/20 text-rose-400 flex items-center justify-center shrink-0">
                   <Shield className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="text-xs font-bold text-zinc-100">今天别管我（当日全局免打扰）</h3>
-                  <p className="text-[10px] text-zinc-400">开启后今日停止所有 AI 主动消息与未回复追问，次日自动恢复</p>
+                  <h3 className="text-xs font-bold text-zinc-100">今天别打扰我（AI 能力总暂停开关）</h3>
+                  <p className="text-[10px] text-zinc-400">
+                    开启后暂停所有 AI 系统能力、主动消息、后台任务与外部控制（普通聊天仅文字）；不修改权限设置，次日 00:00 自动恢复
+                  </p>
                 </div>
               </div>
               <button
                 onClick={handleToggleDndToday}
-                className={`w-8 h-4.5 rounded-full relative transition-colors ${
+                className={`w-8 h-4.5 rounded-full relative transition-colors shrink-0 ${
                   dndToday ? 'bg-rose-500' : 'bg-zinc-700'
                 }`}
               >

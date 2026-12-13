@@ -19,6 +19,7 @@
  */
 
 import { permissionManager } from './PermissionManager';
+import { aiCapabilityGuard } from './AiCapabilityGuard';
 import { systemCapabilityManager } from './SystemCapabilityManager';
 import { activityLogger } from './ActivityLogger';
 import {
@@ -139,7 +140,8 @@ function getFriendlyErrorMessage(errorCode?: string, fallback?: string): string 
     case 'UNSUPPORTED_ANDROID_VERSION':
       return '当前 Android 版本低于 11 (API 30)，不支持无障碍静默单帧截图。';
     case 'DND_ACTIVE':
-      return '当前已开启【今天别管我】静默模式，禁止查看屏幕。';
+    case 'PAUSED_BY_USER':
+      return '当前已开启【今天别打扰我】总暂停开关，禁止 AI 查看屏幕。';
     case 'AUTONOMOUS_DISABLED':
       return '全局【允许 AI 自主查看当前屏幕】总开关已关闭。';
     case 'COOLDOWN_ACTIVE':
@@ -179,14 +181,14 @@ class ScreenViewPipeline {
     const policy = permissionManager.getScreenViewPolicy();
     const isAutonomous = opts?.isAutonomous !== false && !opts?.isManualDiagnosticTest;
 
-    if (permissionManager.isDoNotDisturbToday()) {
+    if (!opts?.isManualDiagnosticTest && aiCapabilityGuard.isPaused()) {
       return {
         allowed: false,
         requiresAsk: false,
         permLevel: 'DENY',
         blockedByTier: 'DND_TODAY',
-        errorCode: 'DND_ACTIVE',
-        blockedReason: '当前已开启【今天别管我】静默模式，禁止查看屏幕。',
+        errorCode: 'PAUSED_BY_USER',
+        blockedReason: '当前已开启【今天别打扰我】总暂停开关，禁止查看屏幕。',
         sceneName: sceneRule.sceneName,
       };
     }
@@ -391,6 +393,35 @@ class ScreenViewPipeline {
         source,
       });
     };
+
+    if (!isManualDiagnosticTest) {
+      const guard = aiCapabilityGuard.canExecute('screen_view');
+      if (!guard.allowed) {
+        const msg = guard.reason || '当前已开启【今天别打扰我】总暂停开关，禁止 AI 查看屏幕。';
+        recordFailure({
+          errorCode: 'PAUSED_BY_USER',
+          errorMessage: msg,
+          permResult: 'DENY',
+          execResult: 'REJECTED',
+          extraMeta: { blockedByTier: 'DND_TODAY' },
+        });
+        return {
+          success: false,
+          blockedByTier: 'DND_TODAY',
+          errorCode: 'PAUSED_BY_USER',
+          captureSource: CAPTURE_SOURCE_ACCESSIBILITY,
+          captureMethod: CAPTURE_METHOD_ACCESSIBILITY,
+          triggerType,
+          callSite,
+          buildVersion: trace.buildVersion,
+          commitSha: trace.commitSha,
+          failureReason: msg,
+          noticeShown: false,
+          initiatedByAi: effectiveAutonomous,
+          error: msg,
+        };
+      }
+    }
 
     if (!skipPermissionCheck) {
       const check = this.getPermissionStatusForAi(aiId, {
@@ -653,6 +684,7 @@ class ScreenViewPipeline {
       const capture = await androidPermissionBridgeClient.captureScreenWithAccessibility({
         aiId,
         retractNotice: true,
+        caller: isManualDiagnosticTest ? 'user_diagnostic' : 'ai',
       });
 
       const resolvedBuild = capture.buildVersion || diag?.buildVersion || trace.buildVersion;
@@ -865,6 +897,7 @@ class ScreenViewPipeline {
       const capture = await androidPermissionBridgeClient.captureScreenOnce({
         manualUserConfirmation: true,
         triggerSource: 'manual_diagnostic_button',
+        caller: 'user_diagnostic',
       });
 
       if (!capture.success || !capture.dataUrl) {

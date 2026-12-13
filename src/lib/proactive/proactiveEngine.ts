@@ -40,6 +40,7 @@ import {
 import { getLifeEventsSync, updateLifeEvent } from '../lifeState/lifeStateStore';
 import { deviceContextManager } from '../agent/DeviceContextManager';
 import { permissionManager } from '../agent/PermissionManager';
+import { aiCapabilityGuard, getLocalDateStr } from '../agent/AiCapabilityGuard';
 import { activityLogger } from '../agent/ActivityLogger';
 import { backgroundEvaluationStore, BackgroundEvaluationDecision } from '../agent/BackgroundEvaluationStore';
 import { getAiMemoryChunks } from '../aiMemoryVaultDb';
@@ -356,18 +357,19 @@ class ProactiveEngine {
    * Main Evaluation Loop: Checks triggers and executes Plan -> Review -> Execute -> Reflect
    */
   public async checkAndTriggerProactiveMessages(): Promise<{ triggeredCount: number }> {
+    if (aiCapabilityGuard.isPaused()) return { triggeredCount: 0 };
     if (this.isChecking) return { triggeredCount: 0 };
     this.isChecking = true;
 
     try {
       const settings = loadProactiveSettings();
-      if (!settings.enabled) {
+      if (!settings.enabled || aiCapabilityGuard.isPaused()) {
         return { triggeredCount: 0 };
       }
 
       const runtimeState = loadProactiveRuntimeState();
       const now = new Date();
-      const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const todayStr = getLocalDateStr(now.getTime());
       const currentTimeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
       const isQuietHours = this.isInQuietHours(currentTimeStr, settings.quietHours);
 
@@ -378,10 +380,10 @@ class ProactiveEngine {
         ? await weatherService.getWeather(false).catch(() => null)
         : null;
       const batteryData = settings.deviceEvents.enabled
-        ? await systemNativeService.getBattery().catch(() => ({ level: 100, isCharging: false, isSupported: false }))
+        ? await systemNativeService.getBattery({ caller: 'ai' }).catch(() => ({ level: 100, isCharging: false, isSupported: false }))
         : { level: 100, isCharging: false, isSupported: false };
       const deviceContext = settings.appUsage?.enabled !== false
-        ? await deviceContextManager.getContext().catch(() => null)
+        ? await deviceContextManager.getContext({ caller: 'ai' }).catch(() => null)
         : null;
       const perms = loadPermissions();
       const isMenstrualPermittedGlobal = Boolean(perms?.appAccess?.menstrualData);
@@ -1370,6 +1372,10 @@ class ProactiveEngine {
     stepId: string,
     nowMs: number = Date.now()
   ): Promise<{ sent: boolean; reason?: string; messageIds?: string[]; nextStepScheduled?: string }> {
+    const guardCheck = aiCapabilityGuard.canExecute('proactive_chat');
+    if (!guardCheck.allowed) {
+      return { sent: false, reason: guardCheck.reason || '已开启「今天别打扰我」，定时追问已暂停' };
+    }
     const ep = getProactiveEpisodeById(episodeId);
     if (!ep) {
       return { sent: false, reason: '未找到对应主动会话' };
@@ -1539,6 +1545,14 @@ class ProactiveEngine {
     apiCallMade?: boolean;
   }> {
     const requestId = `proactive_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    if (aiCapabilityGuard.isPaused()) {
+      return {
+        text: '',
+        errorMessage: '已开启「今天别打扰我」，已阻止主动消息生成',
+        requestId,
+        apiCallMade: false,
+      };
+    }
     let apiInvoked = false;
     try {
       const episode = episodeOverride ?? getActiveProactiveEpisode(character.id);
@@ -1746,7 +1760,7 @@ class ProactiveEngine {
    * Helper to trigger system / Android notification
    */
   public showSystemNotification(title: string, body: string, charId: string): void {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || aiCapabilityGuard.isPaused()) return;
     const characters = loadCharacters();
     const char = characters.find((c) => c.id === charId);
     const ts = Date.now();

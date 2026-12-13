@@ -28,6 +28,9 @@ public class ProactivePeriodicWorker extends Worker {
     @Override
     public Result doWork() {
         try {
+            if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(getApplicationContext())) {
+                return Result.success();
+            }
             ProactiveNativeExecutor.runBackgroundInspection(
                 getApplicationContext(),
                 "hourly_periodic",

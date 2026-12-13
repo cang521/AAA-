@@ -107,6 +107,7 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
     private String pendingGraceId = "";
     private String pendingGracePackage = "";
     private long pendingGraceEndsAt = 0L;
+    private int pendingGraceRequestCode = 0;
     private Runnable pendingGraceRunnable = null;
 
     private long lastWarningAt = 0L;
@@ -244,6 +245,11 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
             return;
         }
 
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(appContext)) {
+            pauseAndClearActiveSession("已开启「今天别打扰我」，暂停应用限时监测");
+            return;
+        }
+
         // Check active lock first
         JSONObject activeLock = AppLockStore.getActiveLockForPackage(appContext, pkg, System.currentTimeMillis());
         if (activeLock != null) {
@@ -263,7 +269,7 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
         boolean dnd = AppLockStore.isDndToday(appContext);
 
         if (!monitoringEnabled || !limitEnabled || dnd) {
-            resetContinuousSession(dnd ? "今天别管我已开启，暂停限时监测" : "应用监测或限时锁定总开关已关闭");
+            resetContinuousSession(dnd ? "今天别打扰我已开启，暂停限时监测" : "应用监测或限时锁定总开关已关闭");
             return;
         }
 
@@ -328,6 +334,11 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
             elapsedMs = Math.max(0L, SystemClock.elapsedRealtime() - continuousStartElapsedMs);
         }
 
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(appContext)) {
+            pauseAndClearActiveSession("已开启「今天别打扰我」，暂停应用限时监测");
+            return;
+        }
+
         if (!AppLockStore.isMonitoringEnabled(appContext)
             || !AppLockStore.isAppLimitEnabled(appContext)
             || AppLockStore.isDndToday(appContext)
@@ -371,8 +382,14 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
             if (!AppLockStore.isAppLimitEnabled(appContext)) {
                 return buildSimResult(false, "APP_LIMIT_DISABLED", "「AI 限时锁定」开关已关闭，请先开启后再模拟。");
             }
+            com.aistudio.aiphone.guard.AiCapabilityGuard.GuardResult guard =
+                com.aistudio.aiphone.guard.AiCapabilityGuard.canExecute(appContext, "AI 限时提醒与锁定");
+            if (!guard.allowed) {
+                return buildSimResult(false, guard.errorCode, guard.reason);
+            }
             if (AppLockStore.isDndToday(appContext)) {
-                return buildSimResult(false, "DND_TODAY", "「今天别管我」免打扰已开启，已拦截限时提醒与锁定。");
+                return buildSimResult(false, com.aistudio.aiphone.guard.AiCapabilityGuard.ERROR_CODE_PAUSED,
+                    "「今天别打扰我」已开启，已拦截限时提醒与锁定。");
             }
             Set<String> monitored = AppLockStore.getMonitoredPackagesSet(appContext);
             if (monitored.isEmpty()) {
@@ -445,6 +462,10 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
         boolean isSimulation
     ) {
         try {
+            if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(appContext)) {
+                pauseAndClearActiveSession("已开启「今天别打扰我」，终止限时流程");
+                return;
+            }
             JSONObject cfg = AppLockStore.getConfigObject(appContext);
             int graceSeconds = Math.max(10, cfg.optInt("graceSeconds", 45));
             int lockDurationMinutes = Math.max(1, cfg.optInt("lockDurationMinutes", 15));
@@ -604,6 +625,8 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
             pendingGraceId = graceId;
             pendingGracePackage = pkg;
             pendingGraceEndsAt = endsAtWall;
+            pendingGraceRequestCode = Math.abs(graceId.hashCode());
+            if (pendingGraceRequestCode == 0) pendingGraceRequestCode = 66101;
             pendingGraceRunnable = () -> onGracePeriodExpired(
                 graceId, pkg, appName, aiId, aiName, continuousMinutes, thresholdMinutes, lockDurationMinutes
             );
@@ -632,7 +655,7 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     piFlags |= PendingIntent.FLAG_IMMUTABLE;
                 }
-                PendingIntent pi = PendingIntent.getBroadcast(appContext, Math.abs(graceId.hashCode()), intent, piFlags);
+                PendingIntent pi = PendingIntent.getBroadcast(appContext, pendingGraceRequestCode, intent, piFlags);
                 long triggerAtWall = System.currentTimeMillis() + graceMs;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !am.canScheduleExactAlarms()) {
@@ -659,6 +682,10 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
         int thresholdMinutes,
         int lockDurationMinutes
     ) {
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(appContext)) {
+            pauseAndClearActiveSession("已开启「今天别打扰我」，取消宽限期锁定");
+            return;
+        }
         synchronized (stateLock) {
             if (!graceId.equals(pendingGraceId)) {
                 return;
@@ -668,7 +695,8 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
 
         workerExecutor.execute(() -> {
             try {
-                if (AppLockStore.isDndToday(appContext)
+                if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(appContext)
+                    || AppLockStore.isDndToday(appContext)
                     || !AppLockStore.isMonitoringEnabled(appContext)
                     || !AppLockStore.isAppLimitEnabled(appContext)
                     || !AppLockStore.isPackageMonitored(appContext, pkg)) {
@@ -1026,6 +1054,30 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
         }
     }
 
+    public void pauseAndClearActiveSession(String reason) {
+        for (Map.Entry<String, AskWaiter> entry : activeAskWaiters.entrySet()) {
+            AskWaiter waiter = entry.getValue();
+            if (waiter != null) {
+                waiter.decision = "DENY";
+                waiter.latch.countDown();
+                cancelNotificationSafely(waiter.notificationId);
+            }
+        }
+        activeAskWaiters.clear();
+        packageCooldownUntil.clear();
+
+        synchronized (stateLock) {
+            stopTickerLocked();
+            cancelPendingGraceLocked();
+            currentMonitoredPackage = "";
+            currentMonitoredAppName = "";
+            continuousStartElapsedMs = 0L;
+            continuousStartWallMs = 0L;
+            setStateLocked(MonitorState.IDLE, reason != null && !reason.isEmpty() ? reason : "已开启「今天别打扰我」");
+            persistRuntimeLocked();
+        }
+    }
+
     private void restoreIdleOrMonitoringLocked(String currentFgPkg) {
         synchronized (stateLock) {
             if (!currentFgPkg.isEmpty() && currentFgPkg.equals(currentMonitoredPackage)
@@ -1069,6 +1121,25 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
         if (pendingGraceRunnable != null) {
             mainHandler.removeCallbacks(pendingGraceRunnable);
             pendingGraceRunnable = null;
+        }
+        if (pendingGraceRequestCode != 0) {
+            try {
+                AlarmManager am = (AlarmManager) appContext.getSystemService(Context.ALARM_SERVICE);
+                if (am != null) {
+                    Intent intent = new Intent(appContext, AppLimitGraceReceiver.class);
+                    intent.setAction(AppLimitGraceReceiver.ACTION_GRACE_EXPIRED);
+                    int piFlags = PendingIntent.FLAG_NO_CREATE;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        piFlags |= PendingIntent.FLAG_IMMUTABLE;
+                    }
+                    PendingIntent pi = PendingIntent.getBroadcast(appContext, pendingGraceRequestCode, intent, piFlags);
+                    if (pi != null) {
+                        am.cancel(pi);
+                        pi.cancel();
+                    }
+                }
+            } catch (Throwable ignored) {}
+            pendingGraceRequestCode = 0;
         }
         pendingGraceId = "";
         pendingGracePackage = "";

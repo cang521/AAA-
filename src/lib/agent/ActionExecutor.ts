@@ -11,6 +11,7 @@
  */
 
 import { permissionManager, AI_PERMISSION_ITEMS } from './PermissionManager';
+import { aiCapabilityGuard } from './AiCapabilityGuard';
 import { systemCapabilityManager } from './SystemCapabilityManager';
 import { activityLogger } from './ActivityLogger';
 import { nativeNotificationService } from '../NativeNotificationService';
@@ -56,8 +57,9 @@ class ActionExecutor {
   public async executeAction(request: ActionRequest): Promise<ActionResult> {
     const { aiId, aiName, actionId, actionName, trigger, payload } = request;
 
-    // 0. Check Master Mute ("今天别管我")
-    if (permissionManager.isDoNotDisturbToday()) {
+    // 0. Check Unified Master Pause ("今天别打扰我")
+    const guard = aiCapabilityGuard.canExecute(actionId);
+    if (!guard.allowed) {
       activityLogger.log({
         aiId,
         aiName,
@@ -66,13 +68,14 @@ class ActionExecutor {
         trigger,
         permissionResult: 'DENY',
         executionResult: 'REJECTED',
-        failureReason: '当前已开启【今天别管我】总静默模式，拦截所有主动行为',
-        metadata: { actionId, payload },
+        failureReason: guard.reason || '当前已开启【今天别打扰我】总暂停开关，拦截所有 AI 系统与主动能力',
+        metadata: { actionId, payload, errorCode: 'PAUSED_BY_USER' },
       });
       return {
         success: false,
         blockedByTier: 'DND_TODAY',
-        message: '今天别管我模式已开启，已静默拦截。',
+        errorCode: 'PAUSED_BY_USER',
+        message: guard.reason || '今天别打扰我模式已开启，已静默拦截。',
       };
     }
 

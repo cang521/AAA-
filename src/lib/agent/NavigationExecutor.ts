@@ -13,6 +13,7 @@
  */
 
 import { permissionManager } from './PermissionManager';
+import { aiCapabilityGuard } from './AiCapabilityGuard';
 import { activityLogger } from './ActivityLogger';
 import { androidPermissionBridgeClient } from './AndroidPermissionBridgeClient';
 import { askPromptBridge } from './askPromptBridge';
@@ -81,11 +82,11 @@ class NavigationExecutor {
     level: 'DENY' | 'ASK' | 'ALLOW';
     blockedReason?: string;
   } {
-    if (permissionManager.isDoNotDisturbToday()) {
+    if (aiCapabilityGuard.isPaused()) {
       return {
         allowed: false,
         level: 'DENY',
-        blockedReason: '当前已开启【今天别管我】静默模式，暂停页面跳转。',
+        blockedReason: '当前已开启【今天别打扰我】总暂停开关，暂停所有页面与外部应用跳转。',
       };
     }
     const aiConfig = permissionManager.getAiConfig(aiId);
@@ -121,22 +122,24 @@ class NavigationExecutor {
     const { aiId, aiName, target, trigger, userRequested, skipPermissionCheck } = request;
     const actionLabel = this.describeTarget(target);
 
+    const guard = aiCapabilityGuard.canExecute('applet_navigation');
+    if (!guard.allowed) {
+      const msg = guard.reason || '当前已开启【今天别打扰我】总暂停开关，已拦截页面/应用跳转动作。';
+      activityLogger.log({
+        aiId,
+        aiName,
+        eventType: 'ACTION_REQUEST',
+        requestedAction: actionLabel,
+        trigger,
+        permissionResult: 'DENY',
+        executionResult: 'REJECTED',
+        failureReason: msg,
+        metadata: { actionId: 'applet_navigation', target, errorCode: 'PAUSED_BY_USER' },
+      });
+      return { success: false, blockedByTier: 'DND_TODAY', message: msg };
+    }
+
     if (!skipPermissionCheck) {
-      if (permissionManager.isDoNotDisturbToday()) {
-        const msg = '当前已开启【今天别管我】静默模式，已拦截页面跳转动作。';
-        activityLogger.log({
-          aiId,
-          aiName,
-          eventType: 'ACTION_REQUEST',
-          requestedAction: actionLabel,
-          trigger,
-          permissionResult: 'DENY',
-          executionResult: 'REJECTED',
-          failureReason: msg,
-          metadata: { actionId: 'applet_navigation', target },
-        });
-        return { success: false, blockedByTier: 'DND_TODAY', message: msg };
-      }
 
       const aiConfig = permissionManager.getAiConfig(aiId);
       const level = aiConfig?.permissions?.applet_navigation || 'DENY';

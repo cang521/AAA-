@@ -75,6 +75,7 @@ import com.aistudio.aiphone.alarm.ScheduledAlarmManager;
 import com.aistudio.aiphone.applock.AppLockOverlayController;
 import com.aistudio.aiphone.applock.AppLockStore;
 import com.aistudio.aiphone.applock.NativeAppLimitMonitor;
+import com.aistudio.aiphone.guard.AiCapabilityGuard;
 import com.aistudio.aiphone.media.ScreenCaptureActivity;
 import com.aistudio.aiphone.media.ScreenCaptureService;
 import com.aistudio.aiphone.screen.ScreenSensitivityDetector;
@@ -207,8 +208,50 @@ public class AndroidPermissionBridge extends Plugin {
     }
 
     @PluginMethod
+    public void setAiPermissionsPaused(PluginCall call) {
+        try {
+            boolean paused = Boolean.TRUE.equals(call.getBoolean("paused", false));
+            String reason = call.getString("reason", "用户开启今天别打扰我");
+            AiCapabilityGuard.PauseStateSnapshot snap = AiCapabilityGuard.setPaused(getContext(), paused, reason);
+            JSObject ret = new JSObject(snap.toJson().toString());
+            ret.put("success", true);
+            call.resolve(ret);
+        } catch (Throwable t) {
+            call.resolve(createResult(false, "设置全局暂停开关失败: " + t.getClass().getSimpleName()));
+        }
+    }
+
+    @PluginMethod
+    public void getAiPermissionsPausedState(PluginCall call) {
+        try {
+            AiCapabilityGuard.PauseStateSnapshot snap = AiCapabilityGuard.getStateSnapshot(getContext());
+            JSObject ret = new JSObject(snap.toJson().toString());
+            ret.put("success", true);
+            call.resolve(ret);
+        } catch (Throwable t) {
+            JSObject fail = createResult(false, "读取全局暂停状态失败");
+            fail.put("paused", false);
+            call.resolve(fail);
+        }
+    }
+
+    @PluginMethod
+    public void acknowledgeAiPauseSync(PluginCall call) {
+        AiCapabilityGuard.clearPendingUnpauseSyncFlag(getContext());
+        call.resolve(createResult(true, "已确认同步恢复状态"));
+    }
+
+    @PluginMethod
     public void vibrateDevice(PluginCall call) {
         try {
+            String caller = call.getString("caller", "ai");
+            if (!"user_ui".equals(caller)) {
+                AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(getContext(), "设备震动反馈");
+                if (!guard.allowed) {
+                    call.resolve(buildPausedDenial(guard));
+                    return;
+                }
+            }
             long durationMs = Math.max(20L, Math.min(2000L, call.getInt("durationMs", 120)));
             Vibrator vibrator = (Vibrator) getContext().getSystemService(Context.VIBRATOR_SERVICE);
             if (vibrator == null || !vibrator.hasVibrator()) {
@@ -503,6 +546,12 @@ public class AndroidPermissionBridge extends Plugin {
             return;
         }
 
+        AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(context, "AI 系统通知");
+        if (!guard.allowed) {
+            call.resolve(createNotifResult(false, guard.errorCode, guard.reason, notificationId));
+            return;
+        }
+
         if (!isPostNotificationsGranted(context)) {
             Log.w(NOTIF_TAG, "POST_NOTIFICATIONS permission denied on Android 13+");
             call.resolve(createNotifResult(false, "NOTIFICATION_PERMISSION_DENIED", "缺少 Android 13+ POST_NOTIFICATIONS 通知权限", notificationId));
@@ -742,6 +791,9 @@ public class AndroidPermissionBridge extends Plugin {
         String messageId
     ) {
         if (context == null || aiId == null || aiId.trim().isEmpty() || body == null || body.trim().isEmpty()) {
+            return false;
+        }
+        if (AiCapabilityGuard.isPaused(context)) {
             return false;
         }
         try {
@@ -1167,11 +1219,27 @@ public class AndroidPermissionBridge extends Plugin {
     @PluginMethod
     public void getBatteryStatus(PluginCall call) {
         Context context = getContext().getApplicationContext();
+        String caller = call.getString("caller", "ai");
         JSObject ret = new JSObject();
         long now = System.currentTimeMillis();
         ret.put("isRealAndroid", true);
         ret.put("source", "android_battery_manager");
         ret.put("timestamp", now);
+
+        if (!"user_ui".equals(caller) && !"user_settings".equals(caller)) {
+            AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(context, "电池状态感知");
+            if (!guard.allowed) {
+                ret.put("available", false);
+                ret.put("level", 0);
+                ret.put("isCharging", false);
+                ret.put("pluggedType", "unknown");
+                ret.put("errorCode", guard.errorCode);
+                ret.put("unavailableReason", guard.errorCode);
+                ret.put("message", guard.reason);
+                call.resolve(ret);
+                return;
+            }
+        }
 
         try {
             IntentFilter filter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
@@ -1258,10 +1326,23 @@ public class AndroidPermissionBridge extends Plugin {
     @PluginMethod
     public void getForegroundAppStatus(PluginCall call) {
         Context context = getContext().getApplicationContext();
+        String caller = call.getString("caller", "ai");
         JSObject ret = new JSObject();
         long now = System.currentTimeMillis();
         ret.put("isRealAndroid", true);
         ret.put("timestamp", now);
+
+        if (!"user_ui".equals(caller) && !"user_settings".equals(caller)) {
+            AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(context, "前台应用感知");
+            if (!guard.allowed) {
+                ret.put("available", false);
+                ret.put("errorCode", guard.errorCode);
+                ret.put("unavailableReason", guard.errorCode);
+                ret.put("message", guard.reason);
+                call.resolve(ret);
+                return;
+            }
+        }
 
         boolean usageGranted = checkUsageStatsGranted(context);
         boolean accessibilityRunning = AiAccessibilityService.isRunning();
@@ -1523,7 +1604,24 @@ public class AndroidPermissionBridge extends Plugin {
     @PluginMethod
     public void getScreenUsageMinutes(PluginCall call) {
         Context context = getContext();
+        String caller = call.getString("caller", "ai");
         JSObject ret = new JSObject();
+
+        if (!"user_ui".equals(caller) && !"user_settings".equals(caller)) {
+            AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(context, "屏幕使用时长感知");
+            if (!guard.allowed) {
+                ret.put("hasPermission", checkUsageStatsGranted(context));
+                ret.put("blocked", true);
+                ret.put("errorCode", guard.errorCode);
+                ret.put("message", guard.reason);
+                ret.put("totalScreenTimeMinutes", 0);
+                ret.put("appUsageTimeMinutes", 0);
+                ret.put("continuousUsageMinutes", 0);
+                ret.put("minutes", 0);
+                call.resolve(ret);
+                return;
+            }
+        }
 
         boolean usageGranted = checkUsageStatsGranted(context);
         ret.put("hasPermission", usageGranted);
@@ -1623,7 +1721,21 @@ public class AndroidPermissionBridge extends Plugin {
     @PluginMethod
     public void getAppUsageList(PluginCall call) {
         Context context = getContext();
+        String caller = call.getString("caller", "ai");
         JSObject ret = new JSObject();
+
+        if (!"user_ui".equals(caller) && !"user_settings".equals(caller)) {
+            AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(context, "应用使用统计感知");
+            if (!guard.allowed) {
+                ret.put("hasPermission", checkUsageStatsGranted(context));
+                ret.put("blocked", true);
+                ret.put("errorCode", guard.errorCode);
+                ret.put("message", guard.reason);
+                ret.put("apps", new com.getcapacitor.JSArray());
+                call.resolve(ret);
+                return;
+            }
+        }
 
         boolean usageGranted = checkUsageStatsGranted(context);
         ret.put("hasPermission", usageGranted);
@@ -2341,7 +2453,18 @@ public class AndroidPermissionBridge extends Plugin {
     public void captureScreenWithAccessibility(final PluginCall call) {
         final Context appCtx = getContext().getApplicationContext();
         final String aiId = call.getString("aiId", "");
+        final String caller = call.getString("caller", "ai");
         final boolean retractNotice = Boolean.TRUE.equals(call.getBoolean("retractNotice", true));
+        if (!"user_diagnostic".equals(caller)) {
+            AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(appCtx, "屏幕截图查看");
+            if (!guard.allowed) {
+                JSObject err = buildPausedDenial(guard);
+                err.put("source", "android_accessibility");
+                err.put("captureMethod", "AccessibilityService.takeScreenshot()");
+                call.resolve(err);
+                return;
+            }
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             JSObject err = createResult(false, ScreenViewErrorCodes.describe(ScreenViewErrorCodes.UNSUPPORTED_ANDROID_VERSION));
             err.put("errorCode", ScreenViewErrorCodes.UNSUPPORTED_ANDROID_VERSION);
@@ -2428,6 +2551,18 @@ public class AndroidPermissionBridge extends Plugin {
     @PluginMethod
     public void showScreenViewNotice(final PluginCall call) {
         Context ctx = getContext().getApplicationContext();
+        AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(ctx, "看屏提醒通知");
+        if (!guard.allowed) {
+            JSObject ret = new JSObject();
+            ret.put("shown", false);
+            ret.put("noticeChannel", "NONE");
+            ret.put("noticeChannelId", ScreenViewNoticeManager.NOTICE_CHANNEL_ID);
+            ret.put("noticeText", "");
+            ret.put("errorCode", guard.errorCode);
+            ret.put("message", guard.reason);
+            call.resolve(ret);
+            return;
+        }
         String aiId = call.getString("aiId", "default_ai");
         String aiName = call.getString("aiName", "AI好友");
         String avatarDataUrl = call.getString("avatarDataUrl", "");
@@ -2461,6 +2596,15 @@ public class AndroidPermissionBridge extends Plugin {
         final String aiName = call.getString("aiName", "AI好友");
         final String reason = call.getString("reason", "想看一眼当前屏幕内容");
         final String askId = "ask_web_" + System.currentTimeMillis() + "_" + Math.abs(aiId.hashCode());
+
+        AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(ctx, "后台看屏授权询问");
+        if (!guard.allowed) {
+            JSObject err = buildPausedDenial(guard);
+            err.put("allowed", false);
+            err.put("decision", "DENY");
+            call.resolve(err);
+            return;
+        }
 
         if (!ScreenViewNoticeManager.areOsNotificationsAvailable(ctx)) {
             JSObject err = createResult(false, ScreenViewErrorCodes.describe(ScreenViewErrorCodes.NOTICE_PERMISSION_DENIED));
@@ -2642,6 +2786,14 @@ public class AndroidPermissionBridge extends Plugin {
 
     @PluginMethod
     public void captureScreenOnce(final PluginCall call) {
+        AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(getContext(), "单次屏幕捕获");
+        if (!guard.allowed && !"user_diagnostic".equals(call.getString("caller", ""))) {
+            JSObject paused = buildPausedDenial(guard);
+            paused.put("cancelled", true);
+            paused.put("source", "android_paused_by_user");
+            call.resolve(paused);
+            return;
+        }
         boolean manualUserConfirmation = Boolean.TRUE.equals(call.getBoolean("manualUserConfirmation", false));
         String triggerSource = call.getString("triggerSource", "");
         if (!manualUserConfirmation || !"manual_diagnostic_button".equals(triggerSource)) {
@@ -2701,6 +2853,16 @@ public class AndroidPermissionBridge extends Plugin {
 
     @PluginMethod
     public void openInstalledApp(PluginCall call) {
+        String caller = call.getString("caller", "ai");
+        if (!"user_ui".equals(caller)) {
+            AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(getContext(), "跳转外部应用");
+            if (!guard.allowed) {
+                JSObject paused = buildPausedDenial(guard);
+                paused.put("found", false);
+                call.resolve(paused);
+                return;
+            }
+        }
         String query = call.getString("packageNameOrName", "");
         if (query == null || query.trim().isEmpty()) {
             query = call.getString("packageName", "");
@@ -2793,6 +2955,14 @@ public class AndroidPermissionBridge extends Plugin {
 
     @PluginMethod
     public void goToAndroidHomeScreen(PluginCall call) {
+        String caller = call.getString("caller", "ai");
+        if (!"user_ui".equals(caller)) {
+            AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(getContext(), "返回系统主屏幕");
+            if (!guard.allowed) {
+                call.resolve(buildPausedDenial(guard));
+                return;
+            }
+        }
         try {
             if (AiAccessibilityService.performHomeGlobalAction()) {
                 JSObject ok = createResult(true, "已通过无障碍 GLOBAL_ACTION_HOME 返回系统主屏幕");
@@ -2816,6 +2986,17 @@ public class AndroidPermissionBridge extends Plugin {
     @PluginMethod
     public void scheduleNativeAlarm(PluginCall call) {
         try {
+            String caller = call.getString("caller", "ai");
+            if (!"user_ui".equals(caller)) {
+                AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(getContext(), "定时唤醒任务");
+                if (!guard.allowed) {
+                    JSObject paused = buildPausedDenial(guard);
+                    paused.put("exactAlarmGranted", false);
+                    paused.put("degraded", false);
+                    call.resolve(paused);
+                    return;
+                }
+            }
             JSONObject alarmObj = new JSONObject();
             alarmObj.put("id", call.getString("id", ""));
             alarmObj.put("aiId", call.getString("aiId", ""));
@@ -2893,16 +3074,22 @@ public class AndroidPermissionBridge extends Plugin {
         AppLockStore.syncActiveLocksJson(context, activeLocksJson);
 
         AppLockOverlayController ctrl = AppLockOverlayController.getInstance(context);
-        ctrl.attach(context);
-        ctrl.recheckNow();
-
         NativeAppLimitMonitor monitor = NativeAppLimitMonitor.getInstance(context);
-        monitor.attach();
-        monitor.notifyConfigSynced();
+        if (AiCapabilityGuard.isPaused(context)) {
+            AppLockStore.clearActiveLocksOnMasterPause(context);
+            ctrl.forceDismissForMasterPause();
+            monitor.pauseAndClearActiveSession("已开启「今天别打扰我」，暂停应用限时监测");
+        } else {
+            ctrl.attach(context);
+            ctrl.recheckNow();
+            monitor.attach();
+            monitor.notifyConfigSynced();
+        }
 
         JSObject ret = createResult(true, "已同步应用限时锁定状态到原生存储");
         ret.put("activeCount", AppLockStore.getActiveLocks(context).length());
         ret.put("canOverlay", ctrl.canDisplayOverlayNow());
+        ret.put("paused", AiCapabilityGuard.isPaused(context));
         call.resolve(ret);
     }
 
@@ -2910,14 +3097,12 @@ public class AndroidPermissionBridge extends Plugin {
     public void activateNativeAppLock(PluginCall call) {
         try {
             Context context = getContext();
-            if (!AppLockStore.isEnforcementEnabled()) {
-                AppLockStore.clearAllActiveLocks(context);
-                AppLockOverlayController.getInstance(context).detach();
-                JSObject disabled = createResult(false, "全屏应用锁定与触摸遮罩已停用；使用时长监测和提醒仍可使用");
-                disabled.put("errorCode", "FULLSCREEN_LOCK_DISABLED");
-                disabled.put("canOverlay", false);
-                disabled.put("showing", false);
-                call.resolve(disabled);
+            AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(context, "应用限时锁定");
+            if (!guard.allowed) {
+                JSObject fail = buildPausedDenial(guard);
+                fail.put("canOverlay", false);
+                fail.put("showing", false);
+                call.resolve(fail);
                 return;
             }
             JSONObject lockObj = new JSONObject();
@@ -2957,16 +3142,6 @@ public class AndroidPermissionBridge extends Plugin {
     public void showVisualTestAppLock(PluginCall call) {
         try {
             Context context = getContext();
-            if (!AppLockStore.isEnforcementEnabled()) {
-                AppLockStore.clearAllActiveLocks(context);
-                AppLockOverlayController.getInstance(context).detach();
-                JSObject disabled = createResult(false, "全屏应用锁定与触摸遮罩已停用，视觉锁屏测试不可用");
-                disabled.put("errorCode", "FULLSCREEN_LOCK_DISABLED");
-                disabled.put("canOverlay", false);
-                disabled.put("showing", false);
-                call.resolve(disabled);
-                return;
-            }
             AppLockOverlayController ctrl = AppLockOverlayController.getInstance(context);
             ctrl.attach(context);
             if (!ctrl.canDisplayOverlayNow()) {
@@ -3014,6 +3189,11 @@ public class AndroidPermissionBridge extends Plugin {
     public void simulateNativeAppLimitThreshold(PluginCall call) {
         try {
             Context context = getContext();
+            AiCapabilityGuard.GuardResult guard = AiCapabilityGuard.canExecute(context, "应用限时提醒与锁定");
+            if (!guard.allowed) {
+                call.resolve(buildPausedDenial(guard));
+                return;
+            }
             String preferredPackage = call.getString("preferredPackage", "");
             String preferredAppName = call.getString("preferredAppName", "");
             NativeAppLimitMonitor monitor = NativeAppLimitMonitor.getInstance(context);
@@ -3109,6 +3289,16 @@ public class AndroidPermissionBridge extends Plugin {
         JSObject res = new JSObject();
         res.put("success", success);
         res.put("message", message);
+        return res;
+    }
+
+    private JSObject buildPausedDenial(AiCapabilityGuard.GuardResult guard) {
+        JSObject res = createResult(false, guard.reason);
+        res.put("blocked", true);
+        res.put("pausedByUser", true);
+        res.put("errorCode", guard.errorCode);
+        res.put("pausedDateLocal", guard.pausedDateLocal);
+        res.put("autoResumeAtMs", guard.autoResumeAtMs);
         return res;
     }
 }

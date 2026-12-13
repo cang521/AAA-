@@ -10,6 +10,7 @@
 
 import { androidPermissionBridgeClient } from './AndroidPermissionBridgeClient';
 import { permissionManager } from './PermissionManager';
+import { aiCapabilityGuard } from './AiCapabilityGuard';
 import { getApiConfigForEngine } from '../apiConfigStore';
 import { loadCharacters, loadUserProfile } from '../storage';
 import { AiCharacter, AppUsageMonitoringConfig } from '../../types';
@@ -186,6 +187,20 @@ class AppTimeLimitStore {
     this.state = this.readFromStorage();
     this.pruneExpiredLocks(false);
     this.bindDependencySyncListeners();
+    aiCapabilityGuard.registerLifecycleHooks({
+      onPauseImmediate: () => {
+        const hadRealLocks = this.state.activeLocks.some((l) => !l.isVisualTest);
+        if (hadRealLocks) {
+          this.state.activeLocks = this.state.activeLocks.filter((l) => Boolean(l.isVisualTest));
+          this.persist();
+          this.notify();
+        }
+        void this.syncToNative();
+      },
+      onUnpauseRecalculate: () => {
+        void this.syncToNative();
+      },
+    });
   }
 
   public static getInstance(): AppTimeLimitStore {
@@ -365,6 +380,9 @@ class AppTimeLimitStore {
   }
 
   public async upsertActiveLock(lock: ActiveAppLock): Promise<void> {
+    if (aiCapabilityGuard.isPaused() && !lock.isVisualTest) {
+      return;
+    }
     this.pruneExpiredLocks(false);
     this.state.activeLocks = [
       ...this.state.activeLocks.filter(
@@ -472,7 +490,7 @@ class AppTimeLimitStore {
       const characters = loadCharacters();
       const userProfile = loadUserProfile();
       const apiCfg = getApiConfigForEngine();
-      const dndToday = permissionManager.isDoNotDisturbToday();
+      const dndToday = aiCapabilityGuard.isPaused();
 
       const aiManagers = characters.map((ch) => {
         const aiCfg = permissionManager.getAiConfig(ch.id);

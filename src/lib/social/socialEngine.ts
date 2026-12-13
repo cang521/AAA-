@@ -14,6 +14,7 @@ import {
 } from '../../types';
 import { apiFetch } from '../localBackend';
 import { nativeNotificationService } from '../NativeNotificationService';
+import { aiCapabilityGuard, getLocalDateStr } from '../agent/AiCapabilityGuard';
 import {
   canInteractMoments,
   canSendFriendRequest,
@@ -54,7 +55,7 @@ function uid(prefix: string): string {
 }
 
 function getTodayDateKey(now = Date.now()): string {
-  return new Date(now).toISOString().slice(0, 10);
+  return getLocalDateStr(now);
 }
 
 async function getDailyQuotaCount(now = Date.now()): Promise<number> {
@@ -251,6 +252,7 @@ export async function executeFriendRequestFlow(params: {
   apiConfig?: ApiConfig;
   onAddApiLog?: (log: ApiLog) => void;
 }): Promise<{ accepted: boolean; skipped?: boolean; reason?: string }> {
+  if (aiCapabilityGuard.isPaused()) return { accepted: false, skipped: true, reason: '已开启「今天别打扰我」' };
   const settings = loadAiSocialSettings();
   const { sender, receiver, userProfile, reasonHint, apiConfig, onAddApiLog } = params;
   const pairId = makePairId(sender.id, receiver.id);
@@ -470,6 +472,7 @@ export async function executePrivateChatBurst(params: {
   apiConfig?: ApiConfig;
   onAddApiLog?: (log: ApiLog) => void;
 }): Promise<{ ok: boolean; messageCount: number; reason?: string }> {
+  if (aiCapabilityGuard.isPaused()) return { ok: false, messageCount: 0, reason: '已开启「今天别打扰我」' };
   const settings = loadAiSocialSettings();
   const { actorA, actorB, userProfile, topicHint, apiConfig, onAddApiLog } = params;
   const pairId = makePairId(actorA.id, actorB.id);
@@ -630,6 +633,9 @@ export async function executeConfessionFlow(params: {
   apiConfig?: ApiConfig;
   onAddApiLog?: (log: ApiLog) => void;
 }): Promise<{ accepted: boolean; executed: boolean; reason: string; enforcedByLock: boolean }> {
+  if (aiCapabilityGuard.isPaused()) {
+    return { accepted: false, executed: false, reason: '已开启「今天别打扰我」', enforcedByLock: false };
+  }
   const settings = loadAiSocialSettings();
   const { sender, receiver, userProfile, apiConfig, onAddApiLog } = params;
   const senderState = await getEffectiveRomanticState(sender);
@@ -1015,6 +1021,7 @@ export async function executeAiMomentReact(params: {
   apiConfig?: ApiConfig;
   onAddApiLog?: (log: ApiLog) => void;
 }): Promise<boolean> {
+  if (aiCapabilityGuard.isPaused()) return false;
   const settings = loadAiSocialSettings();
   const { post, owner, viewer, userProfile, apiConfig, onAddApiLog } = params;
   const edge = await getRelationshipEdge(viewer.id, owner.id);
@@ -1097,6 +1104,7 @@ export async function onGroupInteractionSocialTick(params: {
   onAddApiLog?: (log: ApiLog) => void;
   onGroupRandomMessage?: (groupId: string, aiMember: AiCharacter, text: string) => void;
 }): Promise<void> {
+  if (aiCapabilityGuard.isPaused()) return;
   const settings = loadAiSocialSettings();
   if (settings.paused || globalTickInFlight) return;
   if (await hasTriggerBeenProcessed(params.triggerId)) return;
@@ -1251,6 +1259,7 @@ export async function onMomentPublishedSocialTick(params: {
   apiConfig?: ApiConfig;
   onAddApiLog?: (log: ApiLog) => void;
 }): Promise<void> {
+  if (aiCapabilityGuard.isPaused()) return;
   const settings = loadAiSocialSettings();
   if (settings.paused || !settings.allowMomentsInteraction) return;
   const triggerKey = `moment_${params.postId}`;

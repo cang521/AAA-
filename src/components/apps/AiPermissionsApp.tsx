@@ -55,6 +55,7 @@ import {
   ScreenViewPolicy,
   ScreenViewAccessLog,
 } from '../../lib/agent/PermissionManager';
+import { aiCapabilityGuard } from '../../lib/agent/AiCapabilityGuard';
 import { loadCharacters } from '../../lib/storage';
 import { loadApiSettings } from '../../lib/apiConfigStore';
 import { AiCharacter } from '../../types';
@@ -97,8 +98,8 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
   // Tabs: 1. 系统权限, 2. AI权限, 3. 场景规则
   const [activeTab, setActiveTab] = useState<'system' | 'ai' | 'scene'>('system');
 
-  // Master switch "今天别管我"
-  const [dndToday, setDndToday] = useState(permissionManager.isDoNotDisturbToday());
+  // Master switch "今天别打扰我"
+  const [dndToday, setDndToday] = useState(aiCapabilityGuard.isPaused());
 
   // System Capability state
   const [sysStatuses, setSysStatuses] = useState(systemCapabilityManager.getAllStatuses());
@@ -156,9 +157,13 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
     const unsubPerm = permissionManager.subscribe(() => {
       setAiConfigs(permissionManager.getAllAiConfigs());
       setSceneRules(permissionManager.getAllSceneRules());
-      setDndToday(permissionManager.isDoNotDisturbToday());
+      setDndToday(aiCapabilityGuard.isPaused());
       setScreenViewPolicy(permissionManager.getScreenViewPolicy());
       setScreenViewLogs(permissionManager.getScreenViewAccessLogs());
+    });
+
+    const unsubGuard = aiCapabilityGuard.subscribe((snap) => {
+      setDndToday(snap.paused);
     });
 
     const refreshScreenDiagAndLogs = () => {
@@ -174,16 +179,17 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
     // Auto-check real permissions on mount
     systemCapabilityManager.recheckAll();
     androidPermissionBridgeClient.getNotificationDiagnostics().then(setNotifDiag).catch(() => {});
-    deviceContextManager.getDiagnosticsSnapshot(true).then(setDeviceDiag).catch(() => {});
+    deviceContextManager.getDiagnosticsSnapshot(true, { caller: 'user_ui' }).then(setDeviceDiag).catch(() => {});
     getBackgroundEvaluationServiceStatus().then(setBgServiceStatus).catch(() => {});
     getNativeWorkerStatus().then(setBgWorkerStatus).catch(() => {});
     refreshScreenDiagAndLogs();
 
     // Recheck immediately when user returns to app from Android Settings
     const handleFocusReturn = () => {
+      void aiCapabilityGuard.reconcileWithNativeOnResume();
       systemCapabilityManager.recheckAll();
       androidPermissionBridgeClient.getNotificationDiagnostics().then(setNotifDiag).catch(() => {});
-      deviceContextManager.getDiagnosticsSnapshot(true).then(setDeviceDiag).catch(() => {});
+      deviceContextManager.getDiagnosticsSnapshot(true, { caller: 'user_ui' }).then(setDeviceDiag).catch(() => {});
       getBackgroundEvaluationServiceStatus().then(setBgServiceStatus).catch(() => {});
       getNativeWorkerStatus().then(setBgWorkerStatus).catch(() => {});
       refreshScreenDiagAndLogs();
@@ -194,6 +200,7 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
       window.removeEventListener('focus', handleFocusReturn);
       unsubSys();
       unsubPerm();
+      unsubGuard();
     };
   }, []);
 
@@ -206,13 +213,17 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
     const next = !dndToday;
     permissionManager.setDoNotDisturbToday(next);
     setDndToday(next);
-    triggerToast(next ? '已开启【今天别管我】静默模式' : '已关闭【今天别管我】，恢复原有权限');
+    triggerToast(
+      next
+        ? '已开启【今天别打扰我】：所有 AI 系统与主动能力已暂停，普通聊天仅回复纯文字'
+        : '已关闭【今天别打扰我】，已恢复原有权限设置'
+    );
   };
 
   const handleRefreshDeviceDiag = async () => {
     setIsRefreshingDeviceDiag(true);
     try {
-      const snap = await deviceContextManager.getDiagnosticsSnapshot(true);
+      const snap = await deviceContextManager.getDiagnosticsSnapshot(true, { caller: 'user_ui' });
       setDeviceDiag(snap);
     } finally {
       setIsRefreshingDeviceDiag(false);
@@ -297,7 +308,7 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
     await systemCapabilityManager.recheckAll();
     const [diag, devSnap, svc, wrk, svDiag] = await Promise.all([
       androidPermissionBridgeClient.getNotificationDiagnostics().catch(() => null),
-      deviceContextManager.getDiagnosticsSnapshot(true).catch(() => null),
+      deviceContextManager.getDiagnosticsSnapshot(true, { caller: 'user_ui' }).catch(() => null),
       getBackgroundEvaluationServiceStatus().catch(() => null),
       getNativeWorkerStatus().catch(() => null),
       androidPermissionBridgeClient.getScreenViewDiagnostics().catch(() => null),
@@ -518,7 +529,7 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
 
       {/* Top Banner: Master Mute & One-Click Summary */}
       <div className="p-3 bg-[#F7FBFF] dark:bg-zinc-900/60 border-b border-[#D9EAF7] dark:border-zinc-800/60 shrink-0 space-y-2.5">
-        {/* "今天别管我" Master Mute Switch */}
+        {/* "今天别打扰我" AI Capability Master Pause Switch */}
         <div className="flex items-center justify-between p-2.5 rounded-2xl bg-white dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800/80 shadow-2xs">
           <div className="flex items-center gap-2.5">
             <div className={`w-8 h-8 rounded-xl flex items-center justify-center ${dndToday ? 'bg-[#FEF3C7] text-[#92400E] border border-[#FDE68A] dark:bg-amber-500/20 dark:text-amber-300 dark:border-amber-500/30' : 'bg-[#F3FAFF] dark:bg-zinc-800 text-[#5B6B7C] dark:text-zinc-400'}`}>
@@ -526,15 +537,15 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <span className="text-xs font-bold text-[#243040] dark:text-zinc-200">今天别管我</span>
+                <span className="text-xs font-bold text-[#243040] dark:text-zinc-200">今天别打扰我</span>
                 {dndToday && (
                   <span className="px-1.5 py-0.2 rounded-md bg-[#FEF3C7] text-[#92400E] text-[10px] font-bold border border-[#FDE68A] dark:bg-amber-500/20 dark:text-amber-300 dark:border-amber-500/30">
-                    静默中
+                    全部 AI 能力已暂停
                   </span>
                 )}
               </div>
-              <p className="text-[10px] text-[#5B6B7C] dark:text-zinc-400 mt-0.5">
-                开启后暂停后台决策、主动消息与悬浮窗；用户主动聊天正常；不删除原有权限设置。
+              <p className="text-[10px] text-[#5B6B7C] dark:text-zinc-400 mt-0.5 leading-relaxed">
+                开启后暂停所有角色的主动消息、后台任务、定时唤醒、看屏、应用管控、定位感知与通知等全部系统能力（普通聊天仅文字回复）；不改动系统或原有权限，今日 24:00 自动恢复。
               </p>
             </div>
           </div>
@@ -544,7 +555,7 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
             checked={dndToday}
             onChange={() => handleToggleDnd()}
             accent="amber"
-            ariaLabel="今天别管我静默模式"
+            ariaLabel="今天别打扰我总暂停开关"
           />
         </div>
 

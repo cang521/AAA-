@@ -83,6 +83,16 @@ public final class ScheduledAlarmManager {
                 return result;
             }
 
+            if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
+                cancelSystemAlarmOnly(context, id);
+                result.put("success", true);
+                result.put("paused", true);
+                result.put("exactAlarmGranted", canScheduleExactAlarms(context));
+                result.put("degraded", false);
+                result.put("message", "已保存定时规则；「今天别打扰我」开启期间暂不激活系统唤醒");
+                return result;
+            }
+
             boolean exact = applySystemAlarm(context, id, triggerAtMs);
             result.put("success", true);
             result.put("exactAlarmGranted", exact);
@@ -143,6 +153,7 @@ public final class ScheduledAlarmManager {
 
     public static void markAlarmFiredAndRescheduleIfNeeded(Context context, String alarmId, long nowMs) {
         if (context == null || alarmId == null) return;
+        boolean paused = com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context);
         synchronized (LOCK) {
             JSONArray list = loadAlarmsArray(context);
             JSONArray next = new JSONArray();
@@ -161,7 +172,11 @@ public final class ScheduledAlarmManager {
                             }
                             item.put("triggerAtMs", nextTrigger);
                             item.put("enabled", true);
-                            applySystemAlarm(context, alarmId, nextTrigger);
+                            if (!paused) {
+                                applySystemAlarm(context, alarmId, nextTrigger);
+                            } else {
+                                cancelSystemAlarmOnly(context, alarmId);
+                            }
                         } else {
                             item.put("enabled", false);
                         }
@@ -171,6 +186,83 @@ public final class ScheduledAlarmManager {
             }
             prefs(context).edit().putString(KEY_ALARMS_JSON, next.toString()).commit();
         }
+    }
+
+    public static void pauseAllOnMasterDnd(Context context) {
+        if (context == null) return;
+        synchronized (LOCK) {
+            JSONArray list = loadAlarmsArray(context);
+            JSONArray updated = new JSONArray();
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject item = list.optJSONObject(i);
+                if (item == null) continue;
+                String id = item.optString("id", "").trim();
+                String actionType = item.optString("actionType", "");
+                if (!id.isEmpty()) {
+                    cancelSystemAlarmOnly(context, id);
+                }
+                if ("unlock_app_lock".equals(actionType)) {
+                    continue;
+                }
+                updated.put(item);
+            }
+            prefs(context).edit().putString(KEY_ALARMS_JSON, updated.toString()).commit();
+        }
+    }
+
+    /**
+     * Recomputes enabled alarm schedules strictly > nowMs when unpaused or at local 00:00.
+     * Expired one-time alarms are disabled and NEVER backfilled.
+     */
+    public static int rescheduleAllAfterUnpause(Context context, long nowMs) {
+        if (context == null || com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
+            return 0;
+        }
+        int restored = 0;
+        synchronized (LOCK) {
+            JSONArray list = loadAlarmsArray(context);
+            JSONArray updated = new JSONArray();
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject item = list.optJSONObject(i);
+                if (item == null) continue;
+                try {
+                    boolean enabled = item.optBoolean("enabled", true);
+                    String id = item.optString("id", "").trim();
+                    long triggerAtMs = item.optLong("triggerAtMs", 0L);
+                    boolean repeatDaily = item.optBoolean("repeatDaily", false);
+                    String actionType = item.optString("actionType", "");
+                    if ("unlock_app_lock".equals(actionType)) {
+                        if (triggerAtMs <= nowMs) {
+                            item.put("enabled", false);
+                        }
+                    } else if (enabled && !id.isEmpty() && triggerAtMs > 0L) {
+                        if (triggerAtMs <= nowMs + 1000L) {
+                            if (repeatDaily) {
+                                long dayMs = 24L * 60L * 60L * 1000L;
+                                while (triggerAtMs <= nowMs + 1000L) {
+                                    triggerAtMs += dayMs;
+                                }
+                                item.put("triggerAtMs", triggerAtMs);
+                                applySystemAlarm(context, id, triggerAtMs);
+                                restored++;
+                            } else {
+                                // Expired during pause -> mark disabled, never backfill
+                                item.put("enabled", false);
+                                cancelSystemAlarmOnly(context, id);
+                            }
+                        } else {
+                            applySystemAlarm(context, id, triggerAtMs);
+                            restored++;
+                        }
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "rescheduleAllAfterUnpause item error", e);
+                }
+                updated.put(item);
+            }
+            prefs(context).edit().putString(KEY_ALARMS_JSON, updated.toString()).commit();
+        }
+        return restored;
     }
 
     public static void enqueueFiredEvent(Context context, JSONObject firedEvent) {
@@ -210,40 +302,11 @@ public final class ScheduledAlarmManager {
 
     public static int rescheduleAllOnBoot(Context context) {
         if (context == null) return 0;
-        int restored = 0;
-        long now = System.currentTimeMillis();
-        synchronized (LOCK) {
-            JSONArray list = loadAlarmsArray(context);
-            JSONArray updated = new JSONArray();
-            for (int i = 0; i < list.length(); i++) {
-                JSONObject item = list.optJSONObject(i);
-                if (item == null) continue;
-                try {
-                    boolean enabled = item.optBoolean("enabled", true);
-                    String id = item.optString("id", "").trim();
-                    long triggerAtMs = item.optLong("triggerAtMs", 0L);
-                    boolean repeatDaily = item.optBoolean("repeatDaily", false);
-                    if (enabled && !id.isEmpty() && triggerAtMs > 0L) {
-                        if (repeatDaily && triggerAtMs <= now) {
-                            long dayMs = 24L * 60L * 60L * 1000L;
-                            while (triggerAtMs <= now + 1000L) {
-                                triggerAtMs += dayMs;
-                            }
-                            item.put("triggerAtMs", triggerAtMs);
-                        }
-                        if (triggerAtMs > now - 60_000L) {
-                            long effectiveTarget = Math.max(now + 2000L, triggerAtMs);
-                            applySystemAlarm(context, id, effectiveTarget);
-                            restored++;
-                        }
-                    }
-                } catch (Exception e) {
-                    Log.w(TAG, "rescheduleAllOnBoot item error", e);
-                }
-                updated.put(item);
-            }
-            prefs(context).edit().putString(KEY_ALARMS_JSON, updated.toString()).commit();
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
+            pauseAllOnMasterDnd(context);
+            return 0;
         }
+        int restored = rescheduleAllAfterUnpause(context, System.currentTimeMillis());
         Log.i(TAG, "Restored " + restored + " native alarms after boot/update");
         return restored;
     }

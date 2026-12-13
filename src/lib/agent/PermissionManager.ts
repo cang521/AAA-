@@ -7,7 +7,7 @@
  * 3. AI permission change events (PERMISSION_CHANGED) and history
  * 4. AI-restricted self permission query (getMyPermissions, getMyAvailableActions)
  * 5. Scene rules management with 10 predefined scenes & Gaming / Short video defaults
- * 6. Global "今天别管我" (Do Not Disturb Today) master toggle
+ * 6. Global "今天别打扰我" (Unified AI Capability Master Pause Switch)
  * 7. Synchronized with existing AI characters from storage
  */
 
@@ -24,6 +24,7 @@ import {
 import { systemCapabilityManager } from './SystemCapabilityManager';
 import { activityLogger } from './ActivityLogger';
 import { androidPermissionBridgeClient, NativeScreenViewLogEntry } from './AndroidPermissionBridgeClient';
+import { aiCapabilityGuard, getLocalDateStr } from './AiCapabilityGuard';
 import { loadCharacters } from '../storage';
 
 export interface ScreenViewPolicy {
@@ -400,6 +401,11 @@ class PermissionManager {
   private constructor() {
     this.loadAll();
     this.syncWithExistingCharacters();
+    aiCapabilityGuard.subscribe((snap) => {
+      this.doNotDisturbToday = snap.paused;
+      this.dndDate = snap.pausedDateLocal || getLocalDateStr();
+      this.notify();
+    });
   }
 
   public static getInstance(): PermissionManager {
@@ -451,19 +457,10 @@ class PermissionManager {
         this.currentScene = rawCurrentScene as SceneId;
       }
 
-      // 5. DND Today
-      const rawDnd = localStorage.getItem(STORAGE_KEYS.DND_TODAY);
-      if (rawDnd) {
-        const parsed = JSON.parse(rawDnd);
-        const todayStr = new Date().toISOString().slice(0, 10);
-        if (parsed.date === todayStr) {
-          this.doNotDisturbToday = Boolean(parsed.enabled);
-          this.dndDate = todayStr;
-        } else {
-          this.doNotDisturbToday = false;
-          this.dndDate = todayStr;
-        }
-      }
+      // 5. DND Today (authoritative source: AiCapabilityGuard using local timezone)
+      const snap = aiCapabilityGuard.getStateSnapshot();
+      this.doNotDisturbToday = snap.paused;
+      this.dndDate = snap.pausedDateLocal || getLocalDateStr();
 
       // 6. ScreenViewPolicy
       const rawPolicy = localStorage.getItem(STORAGE_KEYS.SCREEN_VIEW_POLICY);
@@ -502,10 +499,6 @@ class PermissionManager {
       localStorage.setItem(STORAGE_KEYS.PERM_EVENTS, JSON.stringify(this.permChangeEvents.slice(0, 200)));
       localStorage.setItem(STORAGE_KEYS.SCENE_RULES, JSON.stringify(this.sceneRules));
       localStorage.setItem(STORAGE_KEYS.CURRENT_SCENE, this.currentScene);
-      localStorage.setItem(
-        STORAGE_KEYS.DND_TODAY,
-        JSON.stringify({ enabled: this.doNotDisturbToday, date: this.dndDate })
-      );
       localStorage.setItem(STORAGE_KEYS.SCREEN_VIEW_POLICY, JSON.stringify(this.screenViewPolicy));
       localStorage.setItem(STORAGE_KEYS.SCREEN_VIEW_LOGS, JSON.stringify(this.screenViewLogs.slice(0, 120)));
     } catch (e) {
@@ -729,7 +722,7 @@ class PermissionManager {
       }
 
       // Master switch check
-      if (this.doNotDisturbToday) {
+      if (aiCapabilityGuard.isPaused()) {
         deniedActions.push(item.id);
         return;
       }
@@ -746,10 +739,11 @@ class PermissionManager {
       ? this.permChangeEvents.filter((e) => e.aiId === aiId).slice(0, 10)
       : [];
 
+    const paused = aiCapabilityGuard.isPaused();
     return {
       aiId,
       aiName: config.aiName,
-      doNotDisturbActive: this.doNotDisturbToday,
+      doNotDisturbActive: paused,
       permissions: { ...config.permissions },
       systemCapabilities: sysCaps,
       currentScene: this.currentScene,
@@ -809,7 +803,7 @@ class PermissionManager {
 
     return [
       `【🔐 角色自身手机权限认知（仅限 ${config.aiName} 本人，严禁窥探或提及他人权限）】:`,
-      `- 全局静默状态（今天别管我）：${view.doNotDisturbActive ? '已开启（除当前被动回消息外，所有主动感知/主动消息/跳转/提醒均被暂停）' : '未开启'}`,
+      `- 全局暂停状态（今天别打扰我）：${view.doNotDisturbActive ? '已开启（所有 AI 系统能力、工具调用、看屏、跳转、通知、监测与后台行为均已统一暂停，仅允许普通聊天纯文字回复，今日 24:00 自动恢复）' : '未开启'}`,
       `- 当前场景模式：${view.currentSceneRules.sceneName}`,
       `- 你当前【已授权可用】的权限：${allowLabels.length > 0 ? allowLabels.join('、') : '无'}`,
       `- 你当前【每次需询问用户】的权限：${askLabels.length > 0 ? askLabels.join('、') : '无'}`,
@@ -817,7 +811,7 @@ class PermissionManager {
       recentChangesLines.length > 0
         ? `- 用户近期对你进行的权限调整记录：\n${recentChangesLines.join('\n')}`
         : `- 近期权限调整记录：暂无新变更`,
-      `【权限遵守铁律】：你只能知道自己的权限。若某项权限被禁止或系统未授权，你不得假装自己已经看到或执行了它，只能在话题合适时自然表达理解或礼貌询问，绝不可尝试绕过。`,
+      `【权限遵守铁律】：你只能知道自己的权限。若某项权限被禁止、处于暂停状态或系统未授权，你不得假装自己已经看到或执行了它，只能在话题合适时自然表达理解或礼貌询问，绝不可尝试绕过。`,
     ].join('\n');
   }
 
@@ -856,23 +850,21 @@ class PermissionManager {
   }
 
   // ==========================================
-  // "今天别管我" (Do Not Disturb Today) Master Switch
+  // "今天别打扰我" (Unified AI Capability Master Pause Switch)
   // ==========================================
 
   public isDoNotDisturbToday(): boolean {
-    const todayStr = new Date().toISOString().slice(0, 10);
-    if (this.dndDate !== todayStr) {
-      this.doNotDisturbToday = false;
-      this.dndDate = todayStr;
-      this.persist();
-    }
-    return this.doNotDisturbToday;
+    const paused = aiCapabilityGuard.isPaused();
+    this.doNotDisturbToday = paused;
+    this.dndDate = aiCapabilityGuard.getPausedDateLocal() || getLocalDateStr();
+    return paused;
   }
 
   public setDoNotDisturbToday(enabled: boolean): void {
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = getLocalDateStr();
     this.doNotDisturbToday = enabled;
     this.dndDate = todayStr;
+    void aiCapabilityGuard.setPaused(enabled);
     this.persist();
     this.notify();
 
@@ -880,8 +872,8 @@ class PermissionManager {
       aiId: 'system',
       aiName: '系统主控',
       eventType: 'ACTION_REQUEST',
-      requestedAction: enabled ? '开启【今天别管我】总静默模式' : '关闭【今天别管我】，恢复原有权限配置',
-      trigger: '用户在 AI权限 控制中心顶栏操作',
+      requestedAction: enabled ? '开启【今天别打扰我】AI 能力总暂停开关' : '关闭【今天别打扰我】，恢复原有 AI 权限配置',
+      trigger: '用户在 AI权限 控制中心操作',
       permissionResult: 'PASSED',
       executionResult: 'SUCCESS',
       metadata: { enabled, date: todayStr },

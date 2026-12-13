@@ -58,6 +58,10 @@ public class AiBackgroundEvaluationService extends Service {
     public static void startService(Context context) {
         if (context == null) return;
         Context appCtx = context.getApplicationContext();
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(appCtx)) {
+            stopService(appCtx);
+            return;
+        }
         Intent intent = new Intent(appCtx, AiBackgroundEvaluationService.class);
         intent.setAction(ACTION_START);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -86,7 +90,8 @@ public class AiBackgroundEvaluationService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+        if ((intent != null && ACTION_STOP.equals(intent.getAction()))
+            || com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(this)) {
             stopForegroundCompat();
             stopSelf();
             return START_NOT_STICKY;
@@ -128,6 +133,11 @@ public class AiBackgroundEvaluationService extends Service {
         scheduledTask = scheduler.scheduleAtFixedRate(
             () -> {
                 try {
+                    if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(getApplicationContext())) {
+                        stopForegroundCompat();
+                        stopSelf();
+                        return;
+                    }
                     LAST_HEARTBEAT_AT.set(System.currentTimeMillis());
                     ProactiveNativeExecutor.runBackgroundInspection(
                         getApplicationContext(),

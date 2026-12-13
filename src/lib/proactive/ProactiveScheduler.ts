@@ -21,11 +21,13 @@ import {
   syncProactiveStateToNative,
   initProactiveNativeStoreHooks,
   scheduleDebouncedNativeSync,
+  cancelDebouncedNativeSync,
   getNativeWorkerStatus,
   NativeWorkerStatus,
 } from './proactiveNativeBridge';
 import { loadProactiveRuntimeState, loadProactiveSettings } from './proactiveStore';
 import { subscribeChatDb } from '../chatDb';
+import { aiCapabilityGuard } from '../agent/AiCapabilityGuard';
 
 class ProactiveSchedulerService {
   private static instance: ProactiveSchedulerService;
@@ -43,6 +45,7 @@ class ProactiveSchedulerService {
   }
 
   public isSchedulerActive(): boolean {
+    if (aiCapabilityGuard.isPaused()) return false;
     const settings = loadProactiveSettings();
     return this.isStarted && settings.enabled && settings.androidBackgroundEnabled !== false;
   }
@@ -130,6 +133,20 @@ class ProactiveSchedulerService {
       scheduleDebouncedNativeSync();
     });
     this.cleanupFns.push(unsubDb);
+
+    // Unified AI Capability Pause/Resume lifecycle hooks (zero backfill on unpause)
+    const unsubGuard = aiCapabilityGuard.registerLifecycleHooks({
+      onPauseImmediate: async () => {
+        cancelDebouncedNativeSync();
+        await ensureHourlyAndroidWorkerRegistered();
+        await syncProactiveStateToNative();
+      },
+      onUnpauseRecalculate: async () => {
+        await ensureHourlyAndroidWorkerRegistered();
+        await syncProactiveStateToNative({ pauseExplicitlyCleared: true });
+      },
+    });
+    this.cleanupFns.push(unsubGuard);
   }
 
   public stop(): void {

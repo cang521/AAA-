@@ -57,9 +57,33 @@ public class ScreenCaptureService extends Service {
     public static final String EXTRA_RESULT_DATA = "result_data";
 
     private static volatile CaptureCallback pendingCallback = null;
+    private static volatile ScreenCaptureService activeInstance = null;
 
     public static void setPendingCallback(CaptureCallback callback) {
         pendingCallback = callback;
+    }
+
+    public static void forceStopAndRelease(Context context) {
+        CaptureCallback cb = pendingCallback;
+        pendingCallback = null;
+        if (cb != null) {
+            try {
+                cb.onFailure(true, "已开启「今天别打扰我」，单次屏幕捕获已终止");
+            } catch (Throwable ignored) {}
+        }
+        ScreenCaptureService inst = activeInstance;
+        if (inst != null) {
+            try {
+                inst.frameHandled.set(true);
+                inst.cleanupCaptureResources();
+                inst.stopForegroundSafe();
+            } catch (Throwable ignored) {}
+        }
+        if (context != null) {
+            try {
+                context.getApplicationContext().stopService(new Intent(context.getApplicationContext(), ScreenCaptureService.class));
+            } catch (Throwable ignored) {}
+        }
     }
 
     public static void deliverCancelled(String message) {
@@ -94,7 +118,13 @@ public class ScreenCaptureService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        activeInstance = this;
         startMediaProjectionForeground();
+
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(this)) {
+            finishCancelled("已开启「今天别打扰我」，已中止屏幕捕获");
+            return START_NOT_STICKY;
+        }
 
         if (intent == null) {
             finishWithError("未收到 MediaProjection 授权数据");
@@ -369,6 +399,9 @@ public class ScreenCaptureService extends Service {
 
     @Override
     public void onDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
         super.onDestroy();
         cleanupCaptureResources();
     }

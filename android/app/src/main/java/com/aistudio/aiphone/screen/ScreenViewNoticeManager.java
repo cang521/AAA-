@@ -54,6 +54,7 @@ public final class ScreenViewNoticeManager {
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
     private static final Map<Integer, Runnable> pendingCancelTasks = new ConcurrentHashMap<>();
     private static final Map<String, AskWaiter> activeAskWaiters = new ConcurrentHashMap<>();
+    private static final java.util.Set<Integer> activeNoticeIds = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     public static final class NoticeResult {
         public final boolean shown;
@@ -194,6 +195,9 @@ public final class ScreenViewNoticeManager {
         if (context == null) {
             return NoticeResult.unavailable(ScreenViewErrorCodes.SERVICE_UNAVAILABLE);
         }
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
+            return NoticeResult.unavailable(com.aistudio.aiphone.guard.AiCapabilityGuard.ERROR_CODE_PAUSED);
+        }
 
         if (!areOsNotificationsAvailable(context)) {
             return NoticeResult.unavailable(ScreenViewErrorCodes.NOTICE_PERMISSION_DENIED);
@@ -254,6 +258,7 @@ public final class ScreenViewNoticeManager {
                 builder.setLargeIcon(avatarBmp);
             }
 
+            activeNoticeIds.add(notificationId);
             nm.notify(notificationId, builder.build());
             scheduleAutoCancel(context.getApplicationContext(), notificationId, safeDuration);
             return NoticeResult.ok("NOTIFICATION", NOTICE_CHANNEL_ID, noticeTitle, notificationId);
@@ -315,6 +320,44 @@ public final class ScreenViewNoticeManager {
         mainHandler.postDelayed(task, delayMs);
     }
 
+    public static void cancelAllNoticesAndAsks(Context context) {
+        for (Map.Entry<Integer, Runnable> entry : pendingCancelTasks.entrySet()) {
+            Runnable task = entry.getValue();
+            if (task != null) {
+                mainHandler.removeCallbacks(task);
+            }
+        }
+        pendingCancelTasks.clear();
+
+        if (context != null) {
+            try {
+                NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    for (Integer id : activeNoticeIds) {
+                        if (id != null) {
+                            nm.cancel(id);
+                        }
+                    }
+                    for (AskWaiter waiter : activeAskWaiters.values()) {
+                        if (waiter != null && waiter.notificationId > 0) {
+                            nm.cancel(waiter.notificationId);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        activeNoticeIds.clear();
+
+        for (AskWaiter waiter : activeAskWaiters.values()) {
+            if (waiter != null) {
+                waiter.decision = "DENY";
+                waiter.latch.countDown();
+            }
+        }
+        activeAskWaiters.clear();
+        AiAccessibilityService.cancelAccessibilityFallbackNotice();
+    }
+
     /**
      * Post non-intrusive background ASK notification ("{AI名}想看一眼当前屏幕" with 允许本次 / 拒绝 buttons).
      * Never forces MainActivity to foreground.
@@ -327,6 +370,9 @@ public final class ScreenViewNoticeManager {
         String reason
     ) {
         if (context == null || askId == null || askId.trim().isEmpty()) return false;
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
+            return false;
+        }
         if (!areOsNotificationsAvailable(context)) {
             return false;
         }

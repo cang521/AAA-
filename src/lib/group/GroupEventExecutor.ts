@@ -4,6 +4,7 @@ import { scheduleContinueInPrivate } from '../crossChannel/crossChannelExecutor'
 import { NativeNotificationService } from '../NativeNotificationService';
 import { loadCharacters } from '../storage';
 import { calculateTypingDelay } from '../wechatMultiBubble';
+import { aiCapabilityGuard } from '../agent/AiCapabilityGuard';
 import {
   GroupActivePlaybackIndicator,
   GroupReplyTask,
@@ -298,7 +299,7 @@ export async function executeGroupTimelinePlan(params: {
         liveGroup.members.find((m) => m.name === ev.actorName && m.memberType !== 'human');
 
       const targetCharId = ev.characterId || actorMember?.characterId || actorMember?.id || '';
-      if (targetCharId && ev.privateOpeningMessages.length > 0) {
+      if (!aiCapabilityGuard.isPaused() && targetCharId && ev.privateOpeningMessages.length > 0) {
         const recentGroupSnippet = (liveGroup.messages || [])
           .filter((m) => !m.isRecalled && (m.text || m.payload))
           .slice(-CROSS_CHANNEL_GROUP_LIMIT)

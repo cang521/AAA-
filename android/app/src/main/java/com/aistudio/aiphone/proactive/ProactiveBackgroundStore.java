@@ -120,6 +120,30 @@ public final class ProactiveBackgroundStore {
                     effectiveReason = incomingReason;
                 }
 
+                // Reconcile dndToday / doNotDisturbToday against native AiCapabilityGuard (device local timezone)
+                com.aistudio.aiphone.guard.AiCapabilityGuard.PauseStateSnapshot guardSnap =
+                    com.aistudio.aiphone.guard.AiCapabilityGuard.getStateSnapshot(context);
+                if (guardSnap.paused) {
+                    incoming.put("dndToday", true);
+                    incoming.put("dndDate", guardSnap.pausedDateLocal);
+                    incoming.put("doNotDisturbToday", true);
+                    incoming.put("doNotDisturbDate", guardSnap.pausedDateLocal);
+                } else {
+                    String todayLocal = com.aistudio.aiphone.guard.AiCapabilityGuard.getLocalDateStr(System.currentTimeMillis());
+                    String incomingDndDate = incoming.optString("dndDate", incoming.optString("doNotDisturbDate", ""));
+                    long incomingPauseTs = incoming.optLong("masterPauseUpdatedAt", 0L);
+                    long nativeChangeTs = Math.max(guardSnap.lastAutoResumedAtMs, guardSnap.lastManualChangedAtMs);
+                    if (incoming.optBoolean("dndToday", false) || incoming.optBoolean("doNotDisturbToday", false)) {
+                        if ((!incomingDndDate.isEmpty() && !todayLocal.equals(incomingDndDate))
+                            || (nativeChangeTs > 0L && incomingPauseTs <= nativeChangeTs)) {
+                            incoming.put("dndToday", false);
+                            incoming.put("dndDate", "");
+                            incoming.put("doNotDisturbToday", false);
+                            incoming.put("doNotDisturbDate", "");
+                        }
+                    }
+                }
+
                 // Merge quotaExhaustedUntil
                 long incomingQuota = incoming.optLong("quotaExhaustedUntil", 0L);
                 long nativeQuota = sp.getLong(KEY_QUOTA_EXHAUSTED_UNTIL, 0L);
@@ -154,6 +178,29 @@ public final class ProactiveBackgroundStore {
                 editor.commit();
             } catch (Exception e) {
                 Log.w(TAG, "saveStateSnapshot parse error: " + e.getClass().getSimpleName());
+            }
+        }
+    }
+
+    public static void setMasterDndState(Context context, boolean paused, String pausedDateLocal) {
+        if (context == null) return;
+        synchronized (LOCK) {
+            try {
+                SharedPreferences sp = prefs(context);
+                String raw = sp.getString(KEY_STATE_SNAPSHOT, null);
+                if (raw == null || raw.trim().isEmpty()) {
+                    return;
+                }
+                JSONObject obj = new JSONObject(raw);
+                String dateVal = paused && pausedDateLocal != null ? pausedDateLocal : "";
+                obj.put("dndToday", paused);
+                obj.put("dndDate", dateVal);
+                obj.put("doNotDisturbToday", paused);
+                obj.put("doNotDisturbDate", dateVal);
+                obj.put("masterPauseUpdatedAt", System.currentTimeMillis());
+                sp.edit().putString(KEY_STATE_SNAPSHOT, obj.toString()).commit();
+            } catch (Exception e) {
+                Log.w(TAG, "setMasterDndState failed: " + e.getClass().getSimpleName());
             }
         }
     }

@@ -13,8 +13,10 @@
 import { SceneId } from './types';
 import { systemNativeService, BatteryInfo } from '../systemNativeService';
 import { permissionManager } from './PermissionManager';
+import { aiCapabilityGuard } from './AiCapabilityGuard';
 import {
   androidPermissionBridgeClient,
+  BridgeCallerRole,
   ForegroundAppStatusResult,
 } from './AndroidPermissionBridgeClient';
 
@@ -124,23 +126,57 @@ class DeviceContextManager {
     }
   }
 
-  public async getRealBatteryCached(forceRefresh = false): Promise<BatteryInfo> {
+  public async getRealBatteryCached(
+    forceRefresh = false,
+    options?: { caller?: BridgeCallerRole }
+  ): Promise<BatteryInfo> {
+    const caller: BridgeCallerRole = options?.caller || 'ai';
+    if (caller !== 'user_ui' && caller !== 'user_settings' && aiCapabilityGuard.isPaused()) {
+      return {
+        level: 0,
+        isCharging: false,
+        isSupported: false,
+        isPowerSaveMode: false,
+        pluggedType: 'unknown',
+        isRealAndroid: androidPermissionBridgeClient.isNativeAndroid(),
+        source: 'paused_by_user',
+        timestamp: Date.now(),
+        unavailableReason: 'PAUSED_BY_USER',
+      };
+    }
+
     const now = Date.now();
     if (!forceRefresh && this.lastBatteryCache && now - this.lastBatteryQueryAt < 10000) {
       return this.lastBatteryCache;
     }
-    const battery = await systemNativeService.getBattery();
+    const battery = await systemNativeService.getBattery({ caller });
     this.lastBatteryCache = battery;
     this.lastBatteryQueryAt = Date.now();
     return battery;
   }
 
-  public async getRealForegroundAppCached(forceRefresh = false): Promise<ForegroundAppStatusResult> {
+  public async getRealForegroundAppCached(
+    forceRefresh = false,
+    options?: { caller?: BridgeCallerRole }
+  ): Promise<ForegroundAppStatusResult> {
+    const caller: BridgeCallerRole = options?.caller || 'ai';
+    if (caller !== 'user_ui' && caller !== 'user_settings' && aiCapabilityGuard.isPaused()) {
+      return {
+        available: false,
+        isRealAndroid: androidPermissionBridgeClient.isNativeAndroid(),
+        hasUsagePermission: false,
+        accessibilityRunning: false,
+        timestamp: Date.now(),
+        unavailableReason: 'PAUSED_BY_USER',
+        message: '已开启「今天别打扰我」，前台应用感知已暂停。',
+      };
+    }
+
     const now = Date.now();
     if (!forceRefresh && this.lastForegroundCache && now - this.lastForegroundQueryAt < 8000) {
       return this.lastForegroundCache;
     }
-    const fg = await androidPermissionBridgeClient.getForegroundAppStatus();
+    const fg = await androidPermissionBridgeClient.getForegroundAppStatus({ caller });
     this.lastForegroundCache = fg;
     this.lastForegroundQueryAt = Date.now();
     if (fg.available) {
@@ -157,10 +193,14 @@ class DeviceContextManager {
     return fg;
   }
 
-  public async getDiagnosticsSnapshot(forceRefresh = true): Promise<DeviceDiagnosticsSnapshot> {
+  public async getDiagnosticsSnapshot(
+    forceRefresh = true,
+    options?: { caller?: BridgeCallerRole }
+  ): Promise<DeviceDiagnosticsSnapshot> {
+    const caller: BridgeCallerRole = options?.caller || 'user_ui';
     const [battery, foregroundApp] = await Promise.all([
-      this.getRealBatteryCached(forceRefresh),
-      this.getRealForegroundAppCached(forceRefresh),
+      this.getRealBatteryCached(forceRefresh, { caller }),
+      this.getRealForegroundAppCached(forceRefresh, { caller }),
     ]);
 
     return {
@@ -179,7 +219,7 @@ class DeviceContextManager {
    */
   public async getContextForAi(aiId: string): Promise<AiGatedDeviceContext> {
     const result: AiGatedDeviceContext = { aiId };
-    if (!aiId || permissionManager.isDoNotDisturbToday()) {
+    if (!aiId || aiCapabilityGuard.isPaused()) {
       return result;
     }
 
@@ -221,14 +261,42 @@ class DeviceContextManager {
     return result;
   }
 
-  public async getContext(): Promise<DeviceContextState> {
-    const battery = await this.getRealBatteryCached(false);
-    const network = systemNativeService.getNetworkState();
+  public async getContext(options?: { caller?: BridgeCallerRole }): Promise<DeviceContextState> {
+    const caller: BridgeCallerRole = options?.caller || 'ai';
     const currentScene = permissionManager.getCurrentScene();
     const isNative = androidPermissionBridgeClient.isNativeAndroid();
 
+    if (caller !== 'user_ui' && caller !== 'user_settings' && aiCapabilityGuard.isPaused()) {
+      return {
+        currentApp: '已暂停读取',
+        appCategory: currentScene,
+        foregroundDurationMinutes: 0,
+        continuousUsageSeconds: 0,
+        totalScreenTimeMinutes: 0,
+        appUsageTimeMinutes: 0,
+        currentScene,
+        batteryLevel: 0,
+        batterySupported: false,
+        isCharging: false,
+        isPowerSaveMode: false,
+        pluggedType: 'unknown',
+        networkType: 'unknown',
+        isScreenOn: true,
+        timestamp: Date.now(),
+        usageStatsPermissionGranted: false,
+        foregroundSource: 'paused_by_user',
+        foregroundAvailable: false,
+        foregroundUnavailableReason: 'PAUSED_BY_USER',
+        batterySource: 'paused_by_user',
+        batteryUnavailableReason: 'PAUSED_BY_USER',
+      };
+    }
+
+    const battery = await this.getRealBatteryCached(false, { caller });
+    const network = systemNativeService.getNetworkState();
+
     if (isNative) {
-      const fg = await this.getRealForegroundAppCached(false);
+      const fg = await this.getRealForegroundAppCached(false, { caller });
       const now = Date.now();
       let permissionGranted = Boolean(fg.hasUsagePermission);
 
@@ -237,7 +305,7 @@ class DeviceContextManager {
           const perms = await androidPermissionBridgeClient.checkAllPermissions();
           permissionGranted = perms?.['usage_stats'] === 'GRANTED';
           if (permissionGranted) {
-            const res = await androidPermissionBridgeClient.getScreenUsageMinutes();
+            const res = await androidPermissionBridgeClient.getScreenUsageMinutes({ caller });
             if (res && res.hasPermission) {
               this.nativeTotalScreenTimeCache = res.totalScreenTimeMinutes || this.nativeTotalScreenTimeCache;
               this.nativeAppUsageTimeCache = res.appUsageTimeMinutes || this.nativeAppUsageTimeCache;

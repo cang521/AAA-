@@ -87,7 +87,7 @@ export async function runNativeNotificationTest(): Promise<string> {
 }
 
 export async function runVibrationTest(): Promise<string> {
-  const result = await androidPermissionBridgeClient.vibrateDevice(180);
+  const result = await androidPermissionBridgeClient.vibrateDevice(180, { caller: 'user_ui' });
   return `${result.success ? '成功' : '失败'}：${result.message || '设备未返回说明'}`;
 }
 

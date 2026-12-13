@@ -11,6 +11,13 @@
 import { registerPlugin, Capacitor, WebPlugin, PluginListenerHandle } from '@capacitor/core';
 import { CapabilityStatus, SystemCapabilityId } from './types';
 import { AppUsageListResult } from '../../types';
+import {
+  aiCapabilityGuard,
+  AiPauseStateSnapshot,
+  NativePauseStatePayload,
+} from './AiCapabilityGuard';
+
+export type BridgeCallerRole = 'ai' | 'user_ui' | 'user_settings' | 'user_diagnostic';
 
 export interface AndroidNativeInfo {
   isNativeAndroid: boolean;
@@ -139,15 +146,21 @@ export interface InstalledAppsListResult {
 }
 
 export interface AndroidPermissionBridgePlugin {
+  setAiPermissionsPaused(options: {
+    paused: boolean;
+    reason?: string;
+  }): Promise<NativePauseStatePayload & { success?: boolean }>;
+  getAiPermissionsPausedState(): Promise<NativePauseStatePayload & { success?: boolean }>;
+  acknowledgeAiPauseSync(): Promise<{ success: boolean; message?: string }>;
   getEnvironmentInfo(): Promise<AndroidNativeInfo>;
   checkAllPermissions(): Promise<Record<string, CapabilityStatus>>;
   requestPermission(options: { id: string }): Promise<{ success: boolean; message?: string }>;
   openSystemSettings(options: { target: string }): Promise<{ success: boolean; message?: string }>;
-  getBatteryStatus(): Promise<BatteryStatusResult>;
-  getForegroundAppStatus(): Promise<ForegroundAppStatusResult>;
+  getBatteryStatus(options?: { caller?: BridgeCallerRole }): Promise<BatteryStatusResult>;
+  getForegroundAppStatus(options?: { caller?: BridgeCallerRole }): Promise<ForegroundAppStatusResult>;
   getInstalledLaunchableApps(): Promise<InstalledAppsListResult>;
-  getScreenUsageMinutes(): Promise<ScreenUsageStatsResult>;
-  getAppUsageList(): Promise<AppUsageListResult>;
+  getScreenUsageMinutes(options?: { caller?: BridgeCallerRole }): Promise<ScreenUsageStatsResult>;
+  getAppUsageList(options?: { caller?: BridgeCallerRole }): Promise<AppUsageListResult>;
   showAiMessageNotification(options: ShowAiMessageNotificationOptions): Promise<NativeNotificationResult>;
   consumePendingNotificationAction(): Promise<PendingNotificationAction>;
   getNotificationDiagnostics(): Promise<NotificationDiagnostics>;
@@ -165,6 +178,7 @@ export interface AndroidPermissionBridgePlugin {
   captureScreenWithAccessibility(options?: {
     aiId?: string;
     retractNotice?: boolean;
+    caller?: BridgeCallerRole;
   }): Promise<AccessibilityCaptureResult>;
   showScreenViewNotice(options: {
     aiId: string;
@@ -201,10 +215,14 @@ export interface AndroidPermissionBridgePlugin {
   captureScreenOnce(options: {
     manualUserConfirmation: true;
     triggerSource: 'manual_diagnostic_button';
+    caller?: BridgeCallerRole;
   }): Promise<ScreenCaptureOnceResult>;
-  openInstalledApp(options: { packageNameOrName: string }): Promise<OpenInstalledAppResult>;
-  goToAndroidHomeScreen(): Promise<{ success: boolean; method?: string; message?: string }>;
-  scheduleNativeAlarm(options: NativeAlarmSchedulePayload): Promise<NativeAlarmScheduleResult>;
+  openInstalledApp(options: {
+    packageNameOrName: string;
+    caller?: BridgeCallerRole;
+  }): Promise<OpenInstalledAppResult>;
+  goToAndroidHomeScreen(options?: { caller?: BridgeCallerRole }): Promise<{ success: boolean; method?: string; message?: string }>;
+  scheduleNativeAlarm(options: NativeAlarmSchedulePayload & { caller?: BridgeCallerRole }): Promise<NativeAlarmScheduleResult>;
   cancelNativeAlarm(options: { alarmId: string }): Promise<{ success: boolean; message?: string }>;
   getNativeAlarmDiagnostics(): Promise<NativeAlarmDiagnostics>;
   consumeFiredNativeAlarms(): Promise<{ events: NativeFiredAlarmEvent[] }>;
@@ -240,7 +258,7 @@ export interface AndroidPermissionBridgePlugin {
     withAnimation?: boolean;
   }): Promise<{ success: boolean; message?: string }>;
   getNativeAppLockStatus(): Promise<NativeAppLockDiagnostics>;
-  vibrateDevice(options: { durationMs: number }): Promise<{ success: boolean; message?: string }>;
+  vibrateDevice(options: { durationMs: number; caller?: BridgeCallerRole }): Promise<{ success: boolean; message?: string }>;
   addListener(
     eventName: 'appLimitAskRequest',
     listenerFunc: (payload: AppLimitAskEventPayload) => void
@@ -395,6 +413,7 @@ export type ScreenViewErrorCode =
   | 'PERMISSION_DENIED'
   | 'PERMISSION_ASK_PENDING'
   | 'DND_ACTIVE'
+  | 'PAUSED_BY_USER'
   | 'COOLDOWN_ACTIVE'
   | 'AUTONOMOUS_DISABLED';
 
@@ -519,6 +538,43 @@ export interface GroupPhotoPickResult {
 }
 
 export class AndroidPermissionBridgeWeb extends WebPlugin implements AndroidPermissionBridgePlugin {
+  async setAiPermissionsPaused(options: {
+    paused: boolean;
+    reason?: string;
+  }): Promise<NativePauseStatePayload & { success?: boolean }> {
+    const snap = aiCapabilityGuard.getStateSnapshot();
+    return {
+      success: true,
+      paused: Boolean(options.paused),
+      pausedDateLocal: snap.pausedDateLocal,
+      pausedAtMs: snap.pausedAtMs,
+      autoResumeAtMs: snap.autoResumeAtMs,
+      reason: options.reason || snap.reason,
+      updatedAt: snap.updatedAt,
+      pendingResumeSync: false,
+      resumeCause: '',
+    };
+  }
+
+  async getAiPermissionsPausedState(): Promise<NativePauseStatePayload & { success?: boolean }> {
+    const snap = aiCapabilityGuard.getStateSnapshot();
+    return {
+      success: true,
+      paused: snap.paused,
+      pausedDateLocal: snap.pausedDateLocal,
+      pausedAtMs: snap.pausedAtMs,
+      autoResumeAtMs: snap.autoResumeAtMs,
+      reason: snap.reason,
+      updatedAt: snap.updatedAt,
+      pendingResumeSync: false,
+      resumeCause: '',
+    };
+  }
+
+  async acknowledgeAiPauseSync(): Promise<{ success: boolean; message?: string }> {
+    return { success: true, message: 'Web 预览环境已确认状态' };
+  }
+
   async getEnvironmentInfo(): Promise<AndroidNativeInfo> {
     return {
       isNativeAndroid: false,
@@ -1021,11 +1077,57 @@ export class AndroidPermissionBridgeClient {
   private isNativeCache: boolean | null = null;
   private nativeInfo: AndroidNativeInfo | null = null;
 
+  private constructor() {
+    aiCapabilityGuard.registerLifecycleHooks({
+      syncPauseToNative: async (paused: boolean, reason: string, _state: AiPauseStateSnapshot) => {
+        if (!this.isNativeAndroid()) return;
+        await AndroidPermissionBridge.setAiPermissionsPaused({ paused, reason });
+      },
+      fetchNativePauseState: async (): Promise<NativePauseStatePayload | null> => {
+        if (!this.isNativeAndroid()) return null;
+        return await AndroidPermissionBridge.getAiPermissionsPausedState();
+      },
+      acknowledgeNativePauseSync: async () => {
+        if (!this.isNativeAndroid()) return;
+        await AndroidPermissionBridge.acknowledgeAiPauseSync();
+      },
+    });
+  }
+
   public static getInstance(): AndroidPermissionBridgeClient {
     if (!AndroidPermissionBridgeClient.instance) {
       AndroidPermissionBridgeClient.instance = new AndroidPermissionBridgeClient();
     }
     return AndroidPermissionBridgeClient.instance;
+  }
+
+  public async setAiPermissionsPaused(paused: boolean, reason?: string): Promise<NativePauseStatePayload | null> {
+    if (!this.isNativeAndroid()) return null;
+    try {
+      return await AndroidPermissionBridge.setAiPermissionsPaused({ paused, reason });
+    } catch (e) {
+      console.warn('[AndroidPermissionBridgeClient] setAiPermissionsPaused error:', e);
+      return null;
+    }
+  }
+
+  public async getAiPermissionsPausedState(): Promise<NativePauseStatePayload | null> {
+    if (!this.isNativeAndroid()) return null;
+    try {
+      return await AndroidPermissionBridge.getAiPermissionsPausedState();
+    } catch (e) {
+      console.warn('[AndroidPermissionBridgeClient] getAiPermissionsPausedState error:', e);
+      return null;
+    }
+  }
+
+  public async acknowledgeAiPauseSync(): Promise<void> {
+    if (!this.isNativeAndroid()) return;
+    try {
+      await AndroidPermissionBridge.acknowledgeAiPauseSync();
+    } catch {
+      // ignore
+    }
   }
 
   public isNativeAndroid(): boolean {
@@ -1131,6 +1233,16 @@ export class AndroidPermissionBridgeClient {
   public async showAiMessageNotification(
     options: ShowAiMessageNotificationOptions
   ): Promise<NativeNotificationResult> {
+    const guard = aiCapabilityGuard.canExecute('system_notification');
+    if (!guard.allowed) {
+      return {
+        success: false,
+        code: 'PAUSED_BY_USER',
+        message: guard.reason || '已开启「今天别打扰我」，AI 系统通知已暂停',
+        notificationId: options.notificationId,
+      };
+    }
+
     if (!this.isNativeAndroid()) {
       return {
         success: false,
@@ -1203,7 +1315,25 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
-  public async getBatteryStatus(): Promise<BatteryStatusResult> {
+  public async getBatteryStatus(options?: { caller?: BridgeCallerRole }): Promise<BatteryStatusResult> {
+    const caller: BridgeCallerRole = options?.caller || 'ai';
+    if (caller !== 'user_ui' && caller !== 'user_settings') {
+      const guard = aiCapabilityGuard.canExecute('battery_network');
+      if (!guard.allowed) {
+        return {
+          available: false,
+          level: 0,
+          isCharging: false,
+          pluggedType: 'unknown',
+          isPowerSaveMode: false,
+          isRealAndroid: this.isNativeAndroid(),
+          source: 'paused_by_user',
+          timestamp: Date.now(),
+          unavailableReason: 'PAUSED_BY_USER',
+        };
+      }
+    }
+
     if (!this.isNativeAndroid()) {
       return {
         available: false,
@@ -1219,7 +1349,7 @@ export class AndroidPermissionBridgeClient {
     }
 
     try {
-      return await AndroidPermissionBridge.getBatteryStatus();
+      return await AndroidPermissionBridge.getBatteryStatus({ caller });
     } catch (e: any) {
       console.warn('[AndroidPermissionBridgeClient] getBatteryStatus error:', e);
       return {
@@ -1236,7 +1366,23 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
-  public async getForegroundAppStatus(): Promise<ForegroundAppStatusResult> {
+  public async getForegroundAppStatus(options?: { caller?: BridgeCallerRole }): Promise<ForegroundAppStatusResult> {
+    const caller: BridgeCallerRole = options?.caller || 'ai';
+    if (caller !== 'user_ui' && caller !== 'user_settings') {
+      const guard = aiCapabilityGuard.canExecute('app_awareness');
+      if (!guard.allowed) {
+        return {
+          available: false,
+          isRealAndroid: this.isNativeAndroid(),
+          hasUsagePermission: false,
+          accessibilityRunning: false,
+          timestamp: Date.now(),
+          unavailableReason: 'PAUSED_BY_USER',
+          message: guard.reason || '已开启「今天别打扰我」，前台应用感知已暂停',
+        };
+      }
+    }
+
     if (!this.isNativeAndroid()) {
       return {
         available: false,
@@ -1250,7 +1396,7 @@ export class AndroidPermissionBridgeClient {
     }
 
     try {
-      return await AndroidPermissionBridge.getForegroundAppStatus();
+      return await AndroidPermissionBridge.getForegroundAppStatus({ caller });
     } catch (e: any) {
       console.warn('[AndroidPermissionBridgeClient] getForegroundAppStatus error:', e);
       return {
@@ -1287,7 +1433,21 @@ export class AndroidPermissionBridgeClient {
   /**
    * Query screen usage statistics from Android OS UsageStatsManager
    */
-  public async getScreenUsageMinutes(): Promise<ScreenUsageStatsResult> {
+  public async getScreenUsageMinutes(options?: { caller?: BridgeCallerRole }): Promise<ScreenUsageStatsResult> {
+    const caller: BridgeCallerRole = options?.caller || 'ai';
+    if (caller !== 'user_ui' && caller !== 'user_settings') {
+      const guard = aiCapabilityGuard.canExecute('app_awareness');
+      if (!guard.allowed) {
+        return {
+          hasPermission: false,
+          totalScreenTimeMinutes: 0,
+          appUsageTimeMinutes: 0,
+          continuousUsageMinutes: 0,
+          minutes: 0,
+        };
+      }
+    }
+
     if (!this.isNativeAndroid()) {
       return {
         hasPermission: false,
@@ -1299,7 +1459,7 @@ export class AndroidPermissionBridgeClient {
     }
 
     try {
-      return await AndroidPermissionBridge.getScreenUsageMinutes();
+      return await AndroidPermissionBridge.getScreenUsageMinutes({ caller });
     } catch (e) {
       console.warn('[AndroidPermissionBridgeClient] getScreenUsageMinutes error:', e);
       return {
@@ -1312,7 +1472,19 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
-  public async getAppUsageList(): Promise<AppUsageListResult> {
+  public async getAppUsageList(options?: { caller?: BridgeCallerRole }): Promise<AppUsageListResult> {
+    const caller: BridgeCallerRole = options?.caller || 'ai';
+    if (caller !== 'user_ui' && caller !== 'user_settings') {
+      const guard = aiCapabilityGuard.canExecute('app_awareness');
+      if (!guard.allowed) {
+        return {
+          hasPermission: false,
+          apps: [],
+          isSimulation: false,
+        };
+      }
+    }
+
     if (!this.isNativeAndroid()) {
       return {
         hasPermission: false,
@@ -1322,7 +1494,7 @@ export class AndroidPermissionBridgeClient {
     }
 
     try {
-      return await AndroidPermissionBridge.getAppUsageList();
+      return await AndroidPermissionBridge.getAppUsageList({ caller });
     } catch (e) {
       console.warn('[AndroidPermissionBridgeClient] getAppUsageList error:', e);
       return {
@@ -1476,7 +1648,22 @@ export class AndroidPermissionBridgeClient {
   public async captureScreenWithAccessibility(options?: {
     aiId?: string;
     retractNotice?: boolean;
+    caller?: BridgeCallerRole;
   }): Promise<AccessibilityCaptureResult> {
+    const caller: BridgeCallerRole = options?.caller || 'ai';
+    if (caller !== 'user_diagnostic') {
+      const guard = aiCapabilityGuard.canExecute('screen_view');
+      if (!guard.allowed) {
+        return {
+          success: false,
+          source: 'android_accessibility',
+          captureMethod: 'AccessibilityService.takeScreenshot()',
+          errorCode: 'PAUSED_BY_USER',
+          message: guard.reason || '已开启「今天别打扰我」，屏幕查看已暂停',
+        };
+      }
+    }
+
     if (!this.isNativeAndroid()) {
       return {
         success: false,
@@ -1488,7 +1675,7 @@ export class AndroidPermissionBridgeClient {
       };
     }
     try {
-      return await AndroidPermissionBridge.captureScreenWithAccessibility(options);
+      return await AndroidPermissionBridge.captureScreenWithAccessibility({ ...options, caller });
     } catch (e: any) {
       return {
         success: false,
@@ -1506,6 +1693,18 @@ export class AndroidPermissionBridgeClient {
     avatarDataUrl?: string;
     durationMs?: number;
   }): Promise<ScreenViewNoticeResult> {
+    const guard = aiCapabilityGuard.canExecute('screen_view_notice');
+    if (!guard.allowed) {
+      return {
+        shown: false,
+        noticeChannel: 'NONE',
+        noticeChannelId: 'ai_screen_view_notice_v2',
+        noticeText: '',
+        errorCode: 'PAUSED_BY_USER',
+        message: guard.reason || '已开启「今天别打扰我」，看屏通知已暂停',
+      };
+    }
+
     if (!this.isNativeAndroid()) {
       return {
         shown: false,
@@ -1544,6 +1743,16 @@ export class AndroidPermissionBridgeClient {
     aiName: string;
     reason: string;
   }): Promise<BackgroundScreenAskResult> {
+    const guard = aiCapabilityGuard.canExecute('screen_view');
+    if (!guard.allowed) {
+      return {
+        allowed: false,
+        decision: 'DENY',
+        errorCode: 'PAUSED_BY_USER',
+        message: guard.reason || '已开启「今天别打扰我」，后台看屏询问已暂停',
+      };
+    }
+
     if (!this.isNativeAndroid()) {
       return {
         allowed: false,
@@ -1689,7 +1898,21 @@ export class AndroidPermissionBridgeClient {
   public async captureScreenOnce(options: {
     manualUserConfirmation: true;
     triggerSource: 'manual_diagnostic_button';
+    caller?: BridgeCallerRole;
   }): Promise<ScreenCaptureOnceResult> {
+    const caller: BridgeCallerRole = options?.caller || 'user_diagnostic';
+    if (caller !== 'user_diagnostic') {
+      const guard = aiCapabilityGuard.canExecute('screen_view');
+      if (!guard.allowed) {
+        return {
+          success: false,
+          cancelled: true,
+          errorCode: 'PAUSED_BY_USER',
+          source: 'paused_by_user',
+          message: guard.reason || '已开启「今天别打扰我」，屏幕捕获已暂停',
+        };
+      }
+    }
     if (options?.manualUserConfirmation !== true || options?.triggerSource !== 'manual_diagnostic_button') {
       return {
         success: false,
@@ -1700,7 +1923,7 @@ export class AndroidPermissionBridgeClient {
       };
     }
     try {
-      return await AndroidPermissionBridge.captureScreenOnce(options);
+      return await AndroidPermissionBridge.captureScreenOnce({ ...options, caller });
     } catch (e: any) {
       console.warn('[AndroidPermissionBridgeClient] captureScreenOnce error:', e);
       return {
@@ -1712,7 +1935,22 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
-  public async openInstalledApp(packageNameOrName: string): Promise<OpenInstalledAppResult> {
+  public async openInstalledApp(
+    packageNameOrName: string,
+    options?: { caller?: BridgeCallerRole }
+  ): Promise<OpenInstalledAppResult> {
+    const caller: BridgeCallerRole = options?.caller || 'ai';
+    if (caller !== 'user_ui') {
+      const guard = aiCapabilityGuard.canExecute('applet_navigation');
+      if (!guard.allowed) {
+        return {
+          success: false,
+          found: false,
+          message: guard.reason || '已开启「今天别打扰我」，外部应用跳转已暂停。',
+        };
+      }
+    }
+
     if (!this.isNativeAndroid()) {
       return {
         success: false,
@@ -1721,7 +1959,7 @@ export class AndroidPermissionBridgeClient {
       };
     }
     try {
-      return await AndroidPermissionBridge.openInstalledApp({ packageNameOrName });
+      return await AndroidPermissionBridge.openInstalledApp({ packageNameOrName, caller });
     } catch (e: any) {
       console.warn('[AndroidPermissionBridgeClient] openInstalledApp error:', e);
       return {
@@ -1732,7 +1970,21 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
-  public async goToAndroidHomeScreen(): Promise<{ success: boolean; method?: string; message?: string }> {
+  public async goToAndroidHomeScreen(options?: {
+    caller?: BridgeCallerRole;
+  }): Promise<{ success: boolean; method?: string; message?: string }> {
+    const caller: BridgeCallerRole = options?.caller || 'ai';
+    if (caller !== 'user_ui') {
+      const guard = aiCapabilityGuard.canExecute('applet_navigation');
+      if (!guard.allowed) {
+        return {
+          success: false,
+          method: 'paused_by_user',
+          message: guard.reason || '已开启「今天别打扰我」，返回桌面已暂停。',
+        };
+      }
+    }
+
     if (!this.isNativeAndroid()) {
       return {
         success: false,
@@ -1741,7 +1993,7 @@ export class AndroidPermissionBridgeClient {
       };
     }
     try {
-      return await AndroidPermissionBridge.goToAndroidHomeScreen();
+      return await AndroidPermissionBridge.goToAndroidHomeScreen({ caller });
     } catch (e: any) {
       console.warn('[AndroidPermissionBridgeClient] goToAndroidHomeScreen error:', e);
       return {
@@ -1751,7 +2003,23 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
-  public async scheduleNativeAlarm(payload: NativeAlarmSchedulePayload): Promise<NativeAlarmScheduleResult> {
+  public async scheduleNativeAlarm(
+    payload: NativeAlarmSchedulePayload,
+    options?: { caller?: BridgeCallerRole }
+  ): Promise<NativeAlarmScheduleResult> {
+    const caller: BridgeCallerRole = options?.caller || 'ai';
+    if (caller !== 'user_ui') {
+      const guard = aiCapabilityGuard.canExecute('scheduled_alarm_wake');
+      if (!guard.allowed) {
+        return {
+          success: false,
+          exactAlarmGranted: false,
+          degraded: true,
+          message: guard.reason || '已开启「今天别打扰我」，定时唤醒已暂停',
+        };
+      }
+    }
+
     if (!this.isNativeAndroid()) {
       return {
         success: false,
@@ -1761,7 +2029,7 @@ export class AndroidPermissionBridgeClient {
       };
     }
     try {
-      return await AndroidPermissionBridge.scheduleNativeAlarm(payload);
+      return await AndroidPermissionBridge.scheduleNativeAlarm({ ...payload, caller });
     } catch (e: any) {
       return {
         success: false,
@@ -1826,6 +2094,17 @@ export class AndroidPermissionBridgeClient {
     showing?: boolean;
     message?: string;
   }> {
+    if (!payload.isVisualTest) {
+      const guard = aiCapabilityGuard.canExecute('app_time_limit');
+      if (!guard.allowed) {
+        return {
+          success: false,
+          canOverlay: false,
+          showing: false,
+          message: guard.reason || '已开启「今天别打扰我」，应用限时锁定已暂停',
+        };
+      }
+    }
     if (!this.isNativeAndroid()) {
       return { success: false, canOverlay: false, message: 'Web 预览模式使用内置锁屏展示' };
     }
@@ -1856,6 +2135,14 @@ export class AndroidPermissionBridgeClient {
     preferredPackage?: string;
     preferredAppName?: string;
   }): Promise<SimulateAppLimitResult> {
+    const guard = aiCapabilityGuard.canExecute('app_time_limit');
+    if (!guard.allowed) {
+      return {
+        success: false,
+        errorCode: 'PAUSED_BY_USER',
+        message: guard.reason || '已开启「今天别打扰我」，应用限时监测与模拟已暂停',
+      };
+    }
     if (!this.isNativeAndroid()) {
       return {
         success: false,
@@ -1952,9 +2239,22 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
-  public async vibrateDevice(durationMs = 120): Promise<{ success: boolean; message?: string }> {
+  public async vibrateDevice(
+    durationMs = 120,
+    options?: { caller?: BridgeCallerRole }
+  ): Promise<{ success: boolean; message?: string }> {
+    const caller: BridgeCallerRole = options?.caller || 'ai';
+    if (caller !== 'user_ui') {
+      const guard = aiCapabilityGuard.canExecute('haptic_vibration');
+      if (!guard.allowed) {
+        return {
+          success: false,
+          message: guard.reason || '已开启「今天别打扰我」，设备震动已暂停',
+        };
+      }
+    }
     try {
-      return await AndroidPermissionBridge.vibrateDevice({ durationMs });
+      return await AndroidPermissionBridge.vibrateDevice({ durationMs, caller });
     } catch (e: any) {
       return { success: false, message: e?.message || '振动桥调用失败' };
     }

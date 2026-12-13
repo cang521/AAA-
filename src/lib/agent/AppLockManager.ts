@@ -17,6 +17,7 @@ import {
   getAppUsageMonitoringConfig,
 } from './AppTimeLimitStore';
 import { permissionManager } from './PermissionManager';
+import { aiCapabilityGuard } from './AiCapabilityGuard';
 import { activityLogger } from './ActivityLogger';
 import { askPromptBridge } from './askPromptBridge';
 import {
@@ -51,13 +52,28 @@ class AppLockManager {
   private unsubCharacters: (() => void) | null = null;
   private unsubNativeAsk: (() => void) | null = null;
 
-  private constructor() {}
+  private constructor() {
+    aiCapabilityGuard.registerLifecycleHooks({
+      onPauseImmediate: () => {
+        this.pauseAndClearActiveState();
+      },
+    });
+  }
 
   public static getInstance(): AppLockManager {
     if (!AppLockManager.instance) {
       AppLockManager.instance = new AppLockManager();
     }
     return AppLockManager.instance;
+  }
+
+  public pauseAndClearActiveState(): void {
+    this.activeGraceTimers.forEach((t) => clearTimeout(t));
+    this.activeGraceTimers.clear();
+    if (this.currentOverlay && !this.currentOverlay.lock.isVisualTest) {
+      this.setOverlay(null);
+    }
+    void appTimeLimitStore.syncToNative();
   }
 
   public subscribeOverlay(listener: OverlayListener): () => void {
@@ -96,6 +112,10 @@ class AppLockManager {
     if (androidPermissionBridgeClient.isNativeAndroid() && !this.unsubNativeAsk) {
       void androidPermissionBridgeClient
         .addAppLimitAskListener((payload) => {
+          if (aiCapabilityGuard.isPaused()) {
+            void androidPermissionBridgeClient.respondToNativeAppLockAsk(payload.askId, 'DENY');
+            return;
+          }
           const currentScene = permissionManager.getCurrentScene();
           const sceneRule = permissionManager.getSceneRule(currentScene);
           void askPromptBridge
@@ -369,11 +389,12 @@ class AppLockManager {
         message: '「AI 限时锁定」开关已关闭，请先开启后再模拟。',
       };
     }
-    if (permissionManager.isDoNotDisturbToday()) {
+    const guard = aiCapabilityGuard.canExecute('app_time_limit');
+    if (!guard.allowed) {
       return {
         success: false,
-        errorCode: 'DND_TODAY',
-        message: '「今天别管我」免打扰模式已开启，已拦截限时提醒与锁定。',
+        errorCode: 'PAUSED_BY_USER',
+        message: guard.reason || '「今天别打扰我」总暂停开关已开启，已拦截限时提醒与锁定。',
       };
     }
     if (usageCfg.monitoredPackages.length === 0) {
@@ -441,7 +462,8 @@ class AppLockManager {
   }
 
   private async verifyAppLimitPermission(ai: AiCharacter, rule: AppTimeLimitRule): Promise<boolean> {
-    if (permissionManager.isDoNotDisturbToday()) {
+    const guard = aiCapabilityGuard.canExecute('app_time_limit');
+    if (!guard.allowed) {
       activityLogger.log({
         aiId: ai.id,
         aiName: ai.name,
@@ -450,8 +472,8 @@ class AppLockManager {
         trigger: `连续使用达 ${rule.thresholdMinutes} 分钟`,
         permissionResult: 'DENY',
         executionResult: 'REJECTED',
-        failureReason: '今天别管我静默模式开启，拦截应用限时锁屏',
-        metadata: { actionId: 'app_time_limit', packageName: rule.packageName },
+        failureReason: guard.reason || '今天别打扰我总暂停开关已开启，拦截应用限时锁屏',
+        metadata: { actionId: 'app_time_limit', packageName: rule.packageName, errorCode: 'PAUSED_BY_USER' },
       });
       return false;
     }
@@ -568,7 +590,7 @@ class AppLockManager {
     continuousMinutes: number,
     isWebSimulation = false
   ): Promise<void> {
-    if (permissionManager.isDoNotDisturbToday()) return;
+    if (aiCapabilityGuard.isPaused()) return;
 
     if (!isWebSimulation || androidPermissionBridgeClient.isNativeAndroid()) {
       const fg = await androidPermissionBridgeClient.getForegroundAppStatus();
@@ -658,6 +680,10 @@ class AppLockManager {
     continuousMinutes: number,
     showInAppModal = true
   ): Promise<ActiveAppLock> {
+    const guard = aiCapabilityGuard.canExecute('app_time_limit');
+    if (!guard.allowed) {
+      throw new Error(guard.reason || '已开启「今天别打扰我」，应用限时锁定已暂停');
+    }
     const now = Date.now();
     const lockEndTime = now + Math.max(1, rule.lockDurationMinutes) * 60_000;
     const reason = await this.generateAiLimitCopy({

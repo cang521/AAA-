@@ -8,6 +8,7 @@ import { sanitizeSensitiveText } from '../apiCapabilities';
 import { apiFetch, ensureBackendReady } from '../localBackend';
 import { getMessagesByIds, getRecentChatMessages, updateChatMessage } from '../chatDb';
 import { compressImage } from '../imageCompressor';
+import { aiCapabilityGuard } from '../agent/AiCapabilityGuard';
 
 const PENDING_IMAGE_GEN_STORAGE_KEY = 'aiphone_pending_image_tasks_v1';
 
@@ -270,6 +271,18 @@ export async function generateImageForMessage(
   options?: { isRetry?: boolean }
 ): Promise<ChatMessage> {
   if (!msg?.id) return msg;
+
+  if (!options?.isRetry && aiCapabilityGuard.isPaused()) {
+    const blockedMsg: ChatMessage = {
+      ...msg,
+      messageType: 'generated_image',
+      type: 'generated_image',
+      generationStatus: 'failed',
+      generationError: '已开启「今天别打扰我」，AI 自动画图已暂停',
+    };
+    await updateChatMessage(blockedMsg).catch(() => {});
+    return blockedMsg;
+  }
 
   const existing = inFlightGenerations.get(msg.id);
   if (existing) {
