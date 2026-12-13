@@ -741,6 +741,7 @@ public final class ProactiveNativeExecutor {
             boolean canOfferScreenView = VisionConfigStore.isGlobalAutonomousEnabled(context)
                 && !"DENY".equalsIgnoreCase(svPerm)
                 && AiAccessibilityService.isRunning()
+                && com.aistudio.aiphone.screen.ScreenViewNoticeManager.areOsNotificationsAvailable(context)
                 && VisionConfigStore.isVisionApiConfigured(context)
                 && VisionConfigStore.getCooldownRemainingSeconds(context, aiId, now) == 0L;
 
@@ -820,7 +821,9 @@ public final class ProactiveNativeExecutor {
                     vsIntent,
                     vsStyle,
                     true,
-                    false
+                    false,
+                    triggerType + "_screen_view",
+                    "ProactiveNativeExecutor.runBackgroundInspection"
                 );
 
                 String stage2ReqId = requestId + "_sv2";
@@ -1362,21 +1365,37 @@ public final class ProactiveNativeExecutor {
         sb.append("\n\n【刚刚由你本人自主发起的单帧屏幕查看结果（depth=1，本轮禁止再次请求 view_screen）】:\n");
         sb.append("- initiatedByAi: true（这是你自己决定偷偷看一眼用户屏幕的行动，不是用户主动给你发图，也不是第三人视角）\n");
         sb.append("- viewerAiName: ").append(svRes.viewerAiName).append("\n");
-        sb.append("- 用户可见提示已展示: ").append(svRes.noticeShown ? ("是（" + svRes.noticeText + "）") : "否").append("\n");
+        sb.append("- 用户可见系统通知已展示: ").append(svRes.noticeShown ? ("是（" + svRes.noticeText + "）") : "否").append("\n");
         sb.append("- 查看原因/意图: ").append(svRes.reason).append(" / ").append(svRes.intent).append("\n");
         if (svRes.captureSuccess) {
             sb.append("- captureSuccess: true\n");
-            sb.append("- 画面描述: ").append(svRes.screenDescription).append("\n");
-            if (!svRes.detectedText.isEmpty()) {
-                sb.append("- 画面关键文字: ").append(svRes.detectedText).append("\n");
+            sb.append("- 结构化观察结果 JSON：\n");
+            try {
+                JSONObject obs = new JSONObject();
+                obs.put("appName", svRes.appName);
+                obs.put("packageName", svRes.packageName);
+                obs.put("primaryContent", svRes.primaryContent);
+                obs.put("visibleText", svRes.visibleText != null ? svRes.visibleText : new JSONArray());
+                obs.put("peopleOrObjects", svRes.peopleOrObjects != null ? svRes.peopleOrObjects : new JSONArray());
+                obs.put("obstruction", svRes.obstruction);
+                obs.put("ownAppVisible", svRes.ownAppVisible);
+                obs.put("systemDialogVisible", svRes.systemDialogVisible);
+                obs.put("confidence", svRes.confidence);
+                obs.put("uncertainty", svRes.uncertainty != null ? svRes.uncertainty : new JSONArray());
+                sb.append(obs.toString()).append("\n");
+            } catch (Exception ignored) {
+                sb.append("- 画面描述: ").append(svRes.screenDescription).append("\n");
             }
-            sb.append("- 场景分类: ").append(svRes.scene).append("\n");
-            sb.append("请以【你主动看了一眼对方屏幕】且符合自己人设口吻的方式自然发消息互动；不要误说是用户发给你的图片。\n");
+            sb.append("【说话风格与诚实要求】:\n");
+            sb.append("1. 用你自己的口吻自然说 1~2 条短句（像真实微信聊天），体现“我刚刚偷看了一眼你的屏幕”，绝不要误说成用户给你发图片。\n");
+            sb.append("2. 若 confidence < 0.55、ownAppVisible=true、systemDialogVisible=true 或 obstruction 非 none，只说确实能确认的部分，看不清或被遮挡就直接自然承认（如“刚瞥了一眼没太看清，你那会儿刚好切走了？”）。\n");
+            sb.append("3. 严禁输出任何机械/技术词或错误码，包括但不限于：识别无效、截图无效、图像分析失败、CAPTURED_TRANSIENT_UI、置信度不足、工具调用失败、“图片显示……”、“根据识别结果……”、原始 JSON 或英文 errorCode。\n");
         } else {
             sb.append("- captureSuccess: false\n");
-            sb.append("- errorCode: ").append(svRes.errorCode).append("\n");
-            sb.append("- errorMessage: ").append(svRes.errorMessage).append("\n");
-            sb.append("本次未能成功看到屏幕（绝不能编造屏幕画面内容！）。你可以根据实际情况选择不提看屏直接发普通问候，或者选择 defer。\n");
+            sb.append("- failureReason: ").append(svRes.errorMessage != null && !svRes.errorMessage.isEmpty() ? svRes.errorMessage : svRes.errorCode).append("\n");
+            sb.append("【未能看到屏幕时的处理规则】:\n");
+            sb.append("本次没有看到用户屏幕（绝不能编造画面内容！）。你可以按自己性格自然关心一句、换回日常话题，或选择 defer。\n");
+            sb.append("严禁把内部故障词、JSON 或错误码直接发给用户（禁止出现：识别无效、截图无效、图像分析失败、CAPTURED_TRANSIENT_UI、置信度不足、工具调用失败、NOTICE_PERMISSION_DENIED、ACCESSIBILITY_DISABLED 等）。\n");
         }
         return sb.toString();
     }
@@ -1882,13 +1901,13 @@ public final class ProactiveNativeExecutor {
                 JSONArray rawMsgs = obj.optJSONArray("messages");
                 if (rawMsgs != null) {
                     for (int i = 0; i < rawMsgs.length() && cleanMsgs.length() < 3; i++) {
-                        String m = rawMsgs.optString(i, "").trim();
+                        String m = sanitizeScreenViewBubbleText(rawMsgs.optString(i, "").trim());
                         if (!m.isEmpty() && !looksLikeRawJsonLeak(m)) {
                             cleanMsgs.put(m);
                         }
                     }
                 } else {
-                    String single = obj.optString("candidateText", obj.optString("text", "")).trim();
+                    String single = sanitizeScreenViewBubbleText(obj.optString("candidateText", obj.optString("text", "")).trim());
                     if (!single.isEmpty() && !looksLikeRawJsonLeak(single)) {
                         cleanMsgs.put(single);
                     }
@@ -1970,6 +1989,24 @@ public final class ProactiveNativeExecutor {
             return true;
         }
         return t.contains("\"followUpPlan\"") || t.contains("\"pauseProactiveMinutes\"") || t.contains("```json");
+    }
+
+    private static String sanitizeScreenViewBubbleText(String text) {
+        if (text == null) return "";
+        String t = text.trim();
+        if (t.isEmpty()) return "";
+        String[] bannedTerms = {
+            "识别无效", "截图无效", "图像分析失败", "CAPTURED_TRANSIENT_UI",
+            "置信度不足", "工具调用失败", "CAPTURE_SOURCE_FORBIDDEN", "NOTICE_PERMISSION_DENIED",
+            "ACCESSIBILITY_DISABLED", "SCREEN_VIEW_NOTICE_UNAVAILABLE", "UNMONITORED_APP",
+            "图片显示", "根据识别结果"
+        };
+        for (String term : bannedTerms) {
+            if (t.contains(term)) {
+                return "";
+            }
+        }
+        return t;
     }
 
     private static JSONObject buildInboxMessage(
@@ -2163,5 +2200,231 @@ public final class ProactiveNativeExecutor {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    public static final class AppLockCopyResult {
+        public final boolean success;
+        public final String text;
+        public final String fallbackReason;
+
+        public AppLockCopyResult(boolean success, String text, String fallbackReason) {
+            this.success = success;
+            this.text = text != null ? text : "";
+            this.fallbackReason = fallbackReason != null ? fallbackReason : "";
+        }
+    }
+
+    /**
+     * Generate persona-specific app-limit warning or lock copy natively using the user's configured text LLM API.
+     * Enqueues a privacy-safe API monitor record and returns honest fallback copy if API is unconfigured or fails.
+     */
+    public static AppLockCopyResult generateAppLockCopyNative(
+        Context context,
+        JSONObject configObj,
+        JSONObject aiManager,
+        String targetAppName,
+        String targetPkg,
+        int thresholdMinutes,
+        int continuousMinutes,
+        int graceSeconds,
+        int lockDurationMinutes,
+        String stage
+    ) {
+        String safeAppName = (targetAppName != null && !targetAppName.trim().isEmpty())
+            ? targetAppName.trim()
+            : (targetPkg != null ? targetPkg : "目标应用");
+        String aiId = aiManager != null ? aiManager.optString("aiId", "default_ai") : "default_ai";
+        String aiName = aiManager != null ? aiManager.optString("aiName", "AI 管理员") : "AI 管理员";
+        String persona = aiManager != null ? aiManager.optString("personaSummary", "") : "";
+        String relationship = aiManager != null ? aiManager.optString("relationship", "") : "";
+        String modelName = aiManager != null ? aiManager.optString("modelName", "") : "";
+        String userName = configObj != null ? configObj.optString("userName", "你") : "你";
+        if (userName == null || userName.trim().isEmpty()) userName = "你";
+
+        String fallbackText = "warning".equals(stage)
+            ? "你已经连续使用【" + safeAppName + "】" + continuousMinutes + " 分钟啦，超过设定的 "
+                + thresholdMinutes + " 分钟阈值了。如果 " + graceSeconds + " 秒后你还在继续刷，我就暂时帮你锁上 "
+                + lockDurationMinutes + " 分钟休息一下哦。"
+            : "因为你连续使用【" + safeAppName + "】已达 " + continuousMinutes + " 分钟，超过 "
+                + thresholdMinutes + " 分钟限制，我先帮你锁住 " + lockDurationMinutes
+                + " 分钟，放下手机休息一下或来和我聊聊吧。";
+
+        try {
+            JSONObject apiConfig = configObj != null ? configObj.optJSONObject("apiConfig") : null;
+            if (apiConfig == null || !hasConfiguredTextKey(apiConfig)) {
+                JSONObject snap = ProactiveBackgroundStore.loadStateSnapshot(context);
+                if (snap != null) {
+                    apiConfig = snap.optJSONObject("apiConfig");
+                }
+            }
+            if (apiConfig == null || !hasConfiguredTextKey(apiConfig)) {
+                return new AppLockCopyResult(false, fallbackText, "未配置文本生成 API，已使用兜底文案");
+            }
+
+            StringBuilder prompt = new StringBuilder();
+            prompt.append("你现在扮演手机中的 AI 角色「").append(aiName).append("」。\n");
+            if (!relationship.isEmpty()) {
+                prompt.append("你与用户「").append(userName).append("」的关系：").append(relationship).append("\n");
+            }
+            if (!persona.isEmpty()) {
+                prompt.append("你的人设与说话风格：").append(persona).append("\n");
+            }
+            prompt.append("当前场景事实：\n");
+            prompt.append("- 用户当前正在连续使用第三方应用【").append(safeAppName).append("】\n");
+            prompt.append("- 已连续使用：").append(continuousMinutes).append(" 分钟（设定阈值：").append(thresholdMinutes).append(" 分钟）\n");
+            if ("warning".equals(stage)) {
+                prompt.append("- 阶段：限时前提醒。若用户 ").append(graceSeconds).append(" 秒后仍未离开该应用，将被锁定 ").append(lockDurationMinutes).append(" 分钟。\n");
+                prompt.append("请你用符合自己人设的口吻给用户发一条自然简短的中文提醒消息（45~90字，直接输出台词内容，不要加引号或多余解释）。");
+            } else {
+                prompt.append("- 阶段：宽限期结束仍未离开，现已触发全屏锁定 ").append(lockDurationMinutes).append(" 分钟。\n");
+                prompt.append("请你用符合自己人设的口吻写一句展示在锁屏页面的锁定原因说明（35~85字，自然关心或符合性格，直接输出文本，不要加引号）。");
+            }
+            prompt.append("\n请返回合法 JSON：{\"text\":\"...\"}");
+
+            JSONObject charShim = new JSONObject();
+            charShim.put("id", aiId);
+            charShim.put("name", aiName);
+            if (!modelName.isEmpty()) charShim.put("modelName", modelName);
+
+            long now = System.currentTimeMillis();
+            String eventId = "applock_" + stage + "_" + aiId + "_" + now;
+            String reqId = "req_applock_" + stage + "_" + now;
+            ApiCallResult res = callAiProviderDirectly(apiConfig, charShim, prompt.toString(), reqId);
+            enqueueBackgroundApiMonitorLog(
+                context,
+                res,
+                aiId,
+                aiName,
+                "app_time_limit_" + stage,
+                eventId,
+                reqId
+            );
+
+            if (res.success && res.rawText != null && !res.rawText.trim().isEmpty()) {
+                String parsed = extractAppLockCopyText(res.rawText);
+                if (!parsed.isEmpty()) {
+                    return new AppLockCopyResult(true, parsed, "");
+                }
+            }
+            return new AppLockCopyResult(
+                false,
+                fallbackText,
+                res.errorType != null && !res.errorType.isEmpty() ? res.errorType : "AI 生成返回空内容"
+            );
+        } catch (Throwable t) {
+            return new AppLockCopyResult(false, fallbackText, t.getClass().getSimpleName());
+        }
+    }
+
+    private static boolean hasConfiguredTextKey(JSONObject apiConfig) {
+        if (apiConfig == null) return false;
+        JSONObject textApiCfg = apiConfig.optJSONObject("textApiConfig");
+        String k = textApiCfg != null ? textApiCfg.optString("apiKey", "").trim() : "";
+        if (k.isEmpty()) k = apiConfig.optString("textApiKey", "").trim();
+        return !k.isEmpty();
+    }
+
+    private static String extractAppLockCopyText(String rawText) {
+        if (rawText == null) return "";
+        String cleaned = rawText
+            .replaceAll("(?s)<think>.*?</think>", "")
+            .replaceAll("(?i)```json", "")
+            .replace("```", "")
+            .trim();
+        try {
+            if (cleaned.startsWith("{") && cleaned.endsWith("}")) {
+                JSONObject obj = new JSONObject(cleaned);
+                String t = obj.optString("text", obj.optString("message", obj.optString("reason", ""))).trim();
+                if (!t.isEmpty() && !looksLikeRawJsonLeak(t)) return t;
+            }
+        } catch (Exception ignored) {
+        }
+        if (cleaned.startsWith("{") || cleaned.startsWith("[")) {
+            int s = cleaned.indexOf('{');
+            int e = cleaned.lastIndexOf('}');
+            if (s >= 0 && e > s) {
+                try {
+                    JSONObject obj = new JSONObject(cleaned.substring(s, e + 1));
+                    String t = obj.optString("text", obj.optString("message", obj.optString("reason", ""))).trim();
+                    if (!t.isEmpty() && !looksLikeRawJsonLeak(t)) return t;
+                } catch (Exception ignored) {
+                }
+            }
+            return "";
+        }
+        if ((cleaned.startsWith("\"") && cleaned.endsWith("\"")) || (cleaned.startsWith("“") && cleaned.endsWith("”"))) {
+            cleaned = cleaned.substring(1, cleaned.length() - 1).trim();
+        }
+        return looksLikeRawJsonLeak(cleaned) ? "" : cleaned;
+    }
+
+    /**
+     * Record app-time-limit chat message into pending native inbox (when requested) and upsert ActivityLogger record.
+     */
+    public static void enqueueAppLimitChatAndActivity(
+        Context context,
+        String aiId,
+        String aiName,
+        String messageText,
+        String requestedAction,
+        String triggerReason,
+        String status,
+        String blockReason,
+        String failureReason,
+        String eventId,
+        long timestamp,
+        boolean addChatMessage
+    ) {
+        if (context == null) return;
+        String safeAiId = (aiId != null && !aiId.trim().isEmpty()) ? aiId.trim() : "default_ai";
+        String safeAiName = (aiName != null && !aiName.trim().isEmpty()) ? aiName.trim() : "AI 管理员";
+        String safeEventId = (eventId != null && !eventId.trim().isEmpty())
+            ? eventId.trim()
+            : ("applock_evt_" + timestamp);
+
+        JSONArray msgIds = new JSONArray();
+        if (addChatMessage && messageText != null && !messageText.trim().isEmpty()) {
+            try {
+                String msgId = "msg_applock_" + timestamp + "_" + Math.abs(safeEventId.hashCode());
+                JSONObject inboxMsg = buildInboxMessage(
+                    msgId,
+                    safeAiId,
+                    messageText.trim(),
+                    timestamp,
+                    "ep_applock_" + timestamp,
+                    "warn",
+                    "app_time_limit",
+                    safeEventId,
+                    "app_time_limit_warning",
+                    0,
+                    1
+                );
+                if (ProactiveBackgroundStore.enqueuePendingInboxMessage(context, inboxMsg)) {
+                    msgIds.put(msgId);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "enqueueAppLimitChat failed: " + t.getClass().getSimpleName());
+            }
+        }
+
+        upsertActivityLog(
+            context,
+            safeEventId,
+            safeAiId,
+            safeAiName,
+            "app_time_limit",
+            "NATIVE_APP_LIMIT_MONITOR",
+            triggerReason,
+            requestedAction,
+            status,
+            blockReason,
+            failureReason,
+            false,
+            0,
+            null,
+            msgIds.length() > 0 ? msgIds : null,
+            null,
+            timestamp
+        );
     }
 }

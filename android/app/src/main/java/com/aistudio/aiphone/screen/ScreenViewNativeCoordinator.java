@@ -5,6 +5,8 @@ import android.os.Build;
 import android.util.Base64;
 import android.util.Log;
 
+import com.aistudio.aiphone.applock.AppLockOverlayController;
+import com.aistudio.aiphone.applock.AppLockStore;
 import com.aistudio.aiphone.proactive.ProactiveBackgroundStore;
 import com.aistudio.aiphone.services.AiAccessibilityService;
 
@@ -21,27 +23,39 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Native background & foreground coordinator for autonomous single-frame screen viewing.
  * Runs completely independent of WebView when app is backgrounded or killed.
  *
  * Strict execution order:
- * 1. Global autonomous & DND & cooldown & per-AI permission gates (including background ASK notification)
- * 2. Accessibility service + API 30+ + Sensitivity pre-check + Vision API config check
- * 3. Mandatory visible notice ("{AI名} 正在偷看你 👀") via OS notification or Accessibility banner
- * 4. Delay 750ms (within 600-1000ms) so notice is visible on screen
- * 5. Single-frame HardwareBuffer -> ARGB_8888 -> scaled JPEG (in RAM) via AiAccessibilityService
- * 6. Native Vision API recognition using synced unified `recognition.image` config
- * 7. Zero out byte[]/Base64 in finally; auto-dismiss notice at ~4s; write privacy-safe logs
+ * 1. Global autonomous & DND & cooldown & per-AI permission & monitored-app gates
+ * 2. Accessibility service + API 30+ + Sensitivity pre-check + OS notification v2 availability + Vision API check
+ * 3. Mandatory real Android OS notification ("{AI名} 正在偷看你 👀") via ai_screen_view_notice_v2 (NO overlay fallback!)
+ * 4. Visible display window (~1500ms) -> retract heads-up banner & suspend own overlay -> settle 420ms
+ * 5. Single-frame HardwareBuffer -> ARGB_8888 -> scaled JPEG (in RAM) via AccessibilityService.takeScreenshot()
+ * 6. Restore suspended own overlays immediately in finally
+ * 7. Native structured Vision API recognition (fixed prompt + focusHint) -> immediately zero out bytes/Base64 -> write audit logs
  */
 public final class ScreenViewNativeCoordinator {
     private static final String TAG = "ScreenViewNativeCoord";
-    private static final long PRE_CAPTURE_NOTICE_DELAY_MS = 750L;
-    private static final long NOTICE_AUTO_DISMISS_MS = 4_000L;
+    private static final long PRE_CAPTURE_NOTICE_DISPLAY_MS = 1_500L;
+    private static final long POST_RETRACT_SETTLE_MS = 420L;
+    private static final long NOTICE_AUTO_DISMISS_MS = 3_200L;
+    public static final String CAPTURE_SOURCE_ACCESSIBILITY = "android_accessibility";
+    public static final String CAPTURE_METHOD_ACCESSIBILITY = "AccessibilityService.takeScreenshot()";
 
     public static final class ExecutionResult {
         public boolean initiatedByAi = true;
+        public boolean isAutonomous = true;
+        public String triggerType = "proactive_screen_view";
+        public String callSite = "ScreenViewNativeCoordinator";
+        public String captureSource = CAPTURE_SOURCE_ACCESSIBILITY;
+        public String captureMethod = CAPTURE_METHOD_ACCESSIBILITY;
+        public String buildVersion = "";
+        public String commitSha = "";
+
         public String viewerAiId = "";
         public String viewerAiName = "";
         public String reason = "";
@@ -50,6 +64,21 @@ public final class ScreenViewNativeCoordinator {
         public boolean noticeShown = false;
         public String noticeText = "";
         public String noticeChannel = "NONE";
+        public String noticeChannelId = ScreenViewNoticeManager.NOTICE_CHANNEL_ID;
+
+        // Structured observation fields
+        public String appName = "";
+        public String packageName = "";
+        public String primaryContent = "";
+        public JSONArray visibleText = new JSONArray();
+        public JSONArray peopleOrObjects = new JSONArray();
+        public String obstruction = "none";
+        public boolean ownAppVisible = false;
+        public boolean systemDialogVisible = false;
+        public double confidence = 0.0;
+        public JSONArray uncertainty = new JSONArray();
+
+        // Backward-compatible summary fields
         public String screenDescription = "";
         public String detectedText = "";
         public String scene = "";
@@ -59,6 +88,7 @@ public final class ScreenViewNativeCoordinator {
         public boolean captureSuccess = false;
         public String errorCode = "";
         public String errorMessage = "";
+        public String failureReason = "";
         public String requestId = "";
         public int tokenUsed = 0;
 
@@ -66,6 +96,13 @@ public final class ScreenViewNativeCoordinator {
             JSONObject o = new JSONObject();
             try {
                 o.put("initiatedByAi", initiatedByAi);
+                o.put("isAutonomous", isAutonomous);
+                o.put("triggerType", triggerType);
+                o.put("callSite", callSite);
+                o.put("captureSource", captureSource);
+                o.put("captureMethod", captureMethod);
+                o.put("buildVersion", buildVersion);
+                o.put("commitSha", commitSha);
                 o.put("viewerAiId", viewerAiId);
                 o.put("viewerAiName", viewerAiName);
                 o.put("reason", reason);
@@ -74,6 +111,19 @@ public final class ScreenViewNativeCoordinator {
                 o.put("noticeShown", noticeShown);
                 o.put("noticeText", noticeText);
                 o.put("noticeChannel", noticeChannel);
+                o.put("noticeChannelId", noticeChannelId);
+
+                o.put("appName", appName);
+                o.put("packageName", packageName);
+                o.put("primaryContent", primaryContent);
+                o.put("visibleText", visibleText != null ? visibleText : new JSONArray());
+                o.put("peopleOrObjects", peopleOrObjects != null ? peopleOrObjects : new JSONArray());
+                o.put("obstruction", obstruction);
+                o.put("ownAppVisible", ownAppVisible);
+                o.put("systemDialogVisible", systemDialogVisible);
+                o.put("confidence", confidence);
+                o.put("uncertainty", uncertainty != null ? uncertainty : new JSONArray());
+
                 o.put("screenDescription", screenDescription);
                 o.put("detectedText", detectedText);
                 o.put("scene", scene);
@@ -83,6 +133,7 @@ public final class ScreenViewNativeCoordinator {
                 o.put("captureSuccess", captureSuccess);
                 if (!errorCode.isEmpty()) o.put("errorCode", errorCode);
                 if (!errorMessage.isEmpty()) o.put("errorMessage", errorMessage);
+                if (!failureReason.isEmpty()) o.put("failureReason", failureReason);
                 if (!requestId.isEmpty()) o.put("requestId", requestId);
                 o.put("tokenUsed", tokenUsed);
             } catch (Exception ignored) {
@@ -103,9 +154,47 @@ public final class ScreenViewNativeCoordinator {
         boolean allowAskInteractive,
         boolean bypassCooldownAndAutonomous
     ) {
+        return executeSingleScreenView(
+            context,
+            aiId,
+            aiName,
+            reason,
+            intent,
+            reactionStyle,
+            allowAskInteractive,
+            bypassCooldownAndAutonomous,
+            "proactive_screen_view",
+            "ScreenViewNativeCoordinator.executeSingleScreenView"
+        );
+    }
+
+    public static ExecutionResult executeSingleScreenView(
+        Context context,
+        String aiId,
+        String aiName,
+        String reason,
+        String intent,
+        String reactionStyle,
+        boolean allowAskInteractive,
+        boolean bypassCooldownAndAutonomous,
+        String triggerType,
+        String callSite
+    ) {
         long startedAt = System.currentTimeMillis();
         ExecutionResult res = new ExecutionResult();
-        res.initiatedByAi = true;
+        res.initiatedByAi = !bypassCooldownAndAutonomous;
+        res.isAutonomous = !bypassCooldownAndAutonomous;
+        res.triggerType = (triggerType != null && !triggerType.trim().isEmpty())
+            ? triggerType.trim()
+            : "proactive_screen_view";
+        res.callSite = (callSite != null && !callSite.trim().isEmpty())
+            ? callSite.trim()
+            : "ScreenViewNativeCoordinator.executeSingleScreenView";
+        res.captureSource = CAPTURE_SOURCE_ACCESSIBILITY;
+        res.captureMethod = CAPTURE_METHOD_ACCESSIBILITY;
+        res.buildVersion = VisionConfigStore.resolveBuildVersion(context);
+        res.commitSha = VisionConfigStore.getCommitSha(context);
+
         res.viewerAiId = aiId != null ? aiId.trim() : "";
         res.viewerAiName = (aiName != null && !aiName.trim().isEmpty()) ? aiName.trim() : "AI好友";
         res.reason = reason != null ? reason.trim() : "";
@@ -118,8 +207,12 @@ public final class ScreenViewNativeCoordinator {
             return finishError(context, res, startedAt, "DENY", ScreenViewErrorCodes.SERVICE_UNAVAILABLE, null);
         }
 
+        // Hard runtime invariant: autonomous path is strictly bound to android_accessibility
+        if (res.isAutonomous && !CAPTURE_SOURCE_ACCESSIBILITY.equals(res.captureSource)) {
+            return finishError(context, res, startedAt, "DENY", ScreenViewErrorCodes.CAPTURE_SOURCE_FORBIDDEN, null);
+        }
+
         String perm = VisionConfigStore.getAiScreenViewPermission(context, res.viewerAiId);
-        // Also check snapshot permissions in case WebView only synced snapshot
         JSONObject snap = ProactiveBackgroundStore.loadStateSnapshot(context);
         if (snap != null) {
             JSONObject snapPerms = snap.optJSONObject("aiScreenViewPermissions");
@@ -180,18 +273,41 @@ public final class ScreenViewNativeCoordinator {
             return finishError(context, res, startedAt, perm, ScreenViewErrorCodes.ACCESSIBILITY_DISABLED, null);
         }
 
+        // OS notification v2 MUST be available BEFORE attempting anything
+        if (!ScreenViewNoticeManager.areOsNotificationsAvailable(context)) {
+            return finishError(context, res, startedAt, perm, ScreenViewErrorCodes.NOTICE_PERMISSION_DENIED,
+                "系统通知权限或渠道 ai_screen_view_notice_v2 未开启，无法弹出偷看通知，已中止看屏");
+        }
+
+        String latestFgPkg = AiAccessibilityService.getLatestForegroundPackage();
+        res.foregroundPackage = latestFgPkg;
+        res.packageName = latestFgPkg;
+
+        // Monitored external app gate: when user configured monitoredPackages and is in a third-party app outside the list, block cleanly
+        if (!bypassCooldownAndAutonomous && !latestFgPkg.isEmpty() && !context.getPackageName().equals(latestFgPkg)) {
+            Set<String> monitoredSet = AppLockStore.getMonitoredPackagesSet(context);
+            if (!monitoredSet.isEmpty() && !monitoredSet.contains(latestFgPkg)) {
+                return finishError(context, res, startedAt, perm, ScreenViewErrorCodes.UNMONITORED_APP,
+                    "当前前台外部应用 (" + latestFgPkg + ") 未列入已授权监控名单");
+            }
+        }
+
         // Verify device lock / screen / sensitive window BEFORE showing notice or capturing
         ScreenSensitivityDetector.CheckResult sensCheck = ScreenSensitivityDetector.checkBeforeCapture(
             AiAccessibilityService.getInstance(),
-            AiAccessibilityService.getLatestForegroundPackage()
+            latestFgPkg
         );
         if (!sensCheck.safe) {
             res.foregroundPackage = sensCheck.foregroundPackage;
+            res.packageName = sensCheck.foregroundPackage;
             return finishError(context, res, startedAt, perm,
                 sensCheck.errorCode != null ? sensCheck.errorCode : ScreenViewErrorCodes.SECURE_WINDOW,
                 sensCheck.detail);
         }
-        res.foregroundPackage = sensCheck.foregroundPackage;
+        if (!sensCheck.foregroundPackage.isEmpty()) {
+            res.foregroundPackage = sensCheck.foregroundPackage;
+            res.packageName = sensCheck.foregroundPackage;
+        }
 
         // Verify native Vision API config exists BEFORE showing notice or taking screenshot
         VisionConfigStore.VisionApiConfig visionCfg = VisionConfigStore.loadVisionApiConfig(context);
@@ -200,7 +316,7 @@ public final class ScreenViewNativeCoordinator {
                 "尚未同步可用的图像识别 API（请在系统设置 -> API设置中配置图像识别模型并保存）");
         }
 
-        // Mandatory visible notice BEFORE capture ("{AI名} 正在偷看你 👀")
+        // Mandatory real OS notification ("{AI名} 正在偷看你 👀") via ai_screen_view_notice_v2
         String avatar = VisionConfigStore.getAiAvatar(context, res.viewerAiId);
         ScreenViewNoticeManager.NoticeResult notice = ScreenViewNoticeManager.showViewingNotice(
             context,
@@ -211,25 +327,36 @@ public final class ScreenViewNativeCoordinator {
         );
         if (!notice.shown) {
             return finishError(context, res, startedAt, perm,
-                notice.errorCode != null ? notice.errorCode : ScreenViewErrorCodes.SCREEN_VIEW_NOTICE_UNAVAILABLE,
-                ScreenViewErrorCodes.describe(ScreenViewErrorCodes.SCREEN_VIEW_NOTICE_UNAVAILABLE));
+                notice.errorCode != null ? notice.errorCode : ScreenViewErrorCodes.NOTICE_PERMISSION_DENIED,
+                ScreenViewErrorCodes.describe(notice.errorCode != null ? notice.errorCode : ScreenViewErrorCodes.NOTICE_PERMISSION_DENIED));
         }
         res.noticeShown = true;
         res.noticeText = notice.noticeText;
         res.noticeChannel = notice.channelType;
+        res.noticeChannelId = notice.channelId;
 
-        // Wait 750ms (600-1000ms) so the user actually sees the notice before capture fires
+        // Wait 1500ms so user genuinely sees the heads-up notification, then retract heads-up & hide own overlays before capture
+        AiAccessibilityService.SingleCaptureResult cap;
+        boolean suspendedOverlay = false;
         try {
-            Thread.sleep(PRE_CAPTURE_NOTICE_DELAY_MS);
+            Thread.sleep(PRE_CAPTURE_NOTICE_DISPLAY_MS);
+            ScreenViewNoticeManager.retractHeadsUpBeforeCapture(context, res.viewerAiId);
+            suspendedOverlay = AppLockOverlayController.getInstance(context).temporarilySuspendForScreenCapture();
+            Thread.sleep(POST_RETRACT_SETTLE_MS);
+            cap = AiAccessibilityService.captureSingleFrameBlocking(9_000L);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             ScreenViewNoticeManager.cancelViewingNotice(context, res.viewerAiId);
             return finishError(context, res, startedAt, perm, ScreenViewErrorCodes.CAPTURE_FAILED, "查看提示等待被中断");
+        } finally {
+            AppLockOverlayController.getInstance(context).resumeAfterScreenCapture(suspendedOverlay);
         }
 
-        AiAccessibilityService.SingleCaptureResult cap = AiAccessibilityService.captureSingleFrameBlocking(9_000L);
         if (!cap.foregroundPackage.isEmpty()) {
             res.foregroundPackage = cap.foregroundPackage;
+            if (res.packageName.isEmpty()) {
+                res.packageName = cap.foregroundPackage;
+            }
         }
         if (!cap.success || cap.jpegBytes == null || cap.jpegBytes.length == 0) {
             return finishError(
@@ -246,7 +373,15 @@ public final class ScreenViewNativeCoordinator {
         String base64Payload = null;
         try {
             base64Payload = Base64.encodeToString(jpegBytes, Base64.NO_WRAP);
-            VisionCallResult visionRes = callVisionApiInMemory(visionCfg, base64Payload, res.reason, res.intent, res.requestId);
+            VisionCallResult visionRes = callVisionApiInMemory(
+                visionCfg,
+                base64Payload,
+                res.reason,
+                res.intent,
+                res.foregroundPackage,
+                context.getPackageName(),
+                res.requestId
+            );
             res.tokenUsed = Math.max(0, visionRes.totalTokens);
             enqueueVisionApiMonitorLog(context, visionRes, res.viewerAiId, res.viewerAiName, res.requestId);
 
@@ -258,7 +393,20 @@ public final class ScreenViewNativeCoordinator {
             }
 
             res.captureSuccess = true;
-            res.screenDescription = visionRes.description;
+            res.appName = visionRes.appName;
+            if (!visionRes.packageName.isEmpty()) {
+                res.packageName = visionRes.packageName;
+            }
+            res.primaryContent = visionRes.primaryContent;
+            res.visibleText = visionRes.visibleText;
+            res.peopleOrObjects = visionRes.peopleOrObjects;
+            res.obstruction = visionRes.obstruction;
+            res.ownAppVisible = visionRes.ownAppVisible;
+            res.systemDialogVisible = visionRes.systemDialogVisible;
+            res.confidence = visionRes.confidence;
+            res.uncertainty = visionRes.uncertainty;
+
+            res.screenDescription = !visionRes.primaryContent.isEmpty() ? visionRes.primaryContent : visionRes.description;
             res.detectedText = visionRes.detectedText;
             res.scene = !visionRes.scene.isEmpty() ? visionRes.scene : "general_app";
             res.latencyMs = Math.max(0L, System.currentTimeMillis() - startedAt);
@@ -304,6 +452,7 @@ public final class ScreenViewNativeCoordinator {
         res.errorMessage = (explicitMessage != null && !explicitMessage.trim().isEmpty())
             ? explicitMessage.trim()
             : ScreenViewErrorCodes.describe(res.errorCode);
+        res.failureReason = res.errorMessage;
         res.latencyMs = Math.max(0L, System.currentTimeMillis() - startedAt);
         if (context != null) {
             VisionConfigStore.recordCaptureTimestampAndMeta(
@@ -341,10 +490,18 @@ public final class ScreenViewNativeCoordinator {
             svLog.put("permission", permissionLevel != null ? permissionLevel : "ASK");
             svLog.put("noticeShown", res.noticeShown);
             svLog.put("noticeChannel", res.noticeChannel);
-            svLog.put("captureMethod", "ACCESSIBILITY_TAKE_SCREENSHOT");
+            svLog.put("noticeChannelId", res.noticeChannelId);
+            svLog.put("triggerType", res.triggerType);
+            svLog.put("callSite", res.callSite);
+            svLog.put("captureSource", res.captureSource);
+            svLog.put("captureMethod", res.captureMethod);
+            svLog.put("isAutonomous", res.isAutonomous);
+            svLog.put("buildVersion", res.buildVersion);
+            svLog.put("commitSha", res.commitSha);
             svLog.put("success", success);
             svLog.put("errorCode", res.errorCode);
             svLog.put("errorMessage", res.errorMessage);
+            svLog.put("failureReason", res.failureReason);
             svLog.put("latencyMs", res.latencyMs);
             svLog.put("tempDataReleased", true);
             svLog.put("source", "ANDROID_NATIVE");
@@ -356,7 +513,7 @@ public final class ScreenViewNativeCoordinator {
             actLog.put("aiId", res.viewerAiId);
             actLog.put("aiName", res.viewerAiName);
             actLog.put("eventType", "ACTION_REQUEST");
-            actLog.put("triggerType", "screen_view");
+            actLog.put("triggerType", res.triggerType);
             actLog.put("triggerSource", "ANDROID_BACKGROUND");
             actLog.put("triggerReason", !res.reason.isEmpty() ? res.reason : "AI 自主单帧屏幕查看");
             actLog.put("trigger", !res.reason.isEmpty() ? res.reason : "AI 自主单帧屏幕查看");
@@ -375,11 +532,20 @@ public final class ScreenViewNativeCoordinator {
             actLog.put("createdAt", now);
             actLog.put("updatedAt", now);
             JSONObject meta = new JSONObject();
+            meta.put("actionId", "screen_view");
+            meta.put("triggerType", res.triggerType);
+            meta.put("callSite", res.callSite);
+            meta.put("captureSource", res.captureSource);
+            meta.put("captureMethod", res.captureMethod);
+            meta.put("isAutonomous", res.isAutonomous);
+            meta.put("buildVersion", res.buildVersion);
+            meta.put("commitSha", res.commitSha);
             meta.put("noticeShown", res.noticeShown);
             meta.put("noticeChannel", res.noticeChannel);
-            meta.put("captureMethod", "ACCESSIBILITY_TAKE_SCREENSHOT");
+            meta.put("noticeChannelId", res.noticeChannelId);
             meta.put("tempDataReleased", true);
             meta.put("latencyMs", res.latencyMs);
+            if (!res.failureReason.isEmpty()) meta.put("failureReason", res.failureReason);
             if (!res.errorCode.isEmpty()) meta.put("errorCode", res.errorCode);
             actLog.put("metadata", meta);
             ProactiveBackgroundStore.upsertPendingActivityLog(context, actLog);
@@ -396,7 +562,10 @@ public final class ScreenViewNativeCoordinator {
             || ScreenViewErrorCodes.SECURE_WINDOW.equals(code)
             || ScreenViewErrorCodes.DEVICE_LOCKED.equals(code)
             || ScreenViewErrorCodes.SCREEN_OFF.equals(code)
-            || ScreenViewErrorCodes.SCREEN_VIEW_NOTICE_UNAVAILABLE.equals(code);
+            || ScreenViewErrorCodes.NOTICE_PERMISSION_DENIED.equals(code)
+            || ScreenViewErrorCodes.SCREEN_VIEW_NOTICE_UNAVAILABLE.equals(code)
+            || ScreenViewErrorCodes.UNMONITORED_APP.equals(code)
+            || ScreenViewErrorCodes.CAPTURE_SOURCE_FORBIDDEN.equals(code);
     }
 
     private static boolean isDndOrPauseActive(Context context, JSONObject snap, long now) {
@@ -415,6 +584,16 @@ public final class ScreenViewNativeCoordinator {
         int httpStatus = 0;
         String provider = "";
         String model = "";
+        String appName = "";
+        String packageName = "";
+        String primaryContent = "";
+        JSONArray visibleText = new JSONArray();
+        JSONArray peopleOrObjects = new JSONArray();
+        String obstruction = "none";
+        boolean ownAppVisible = false;
+        boolean systemDialogVisible = false;
+        double confidence = 0.0;
+        JSONArray uncertainty = new JSONArray();
         String description = "";
         String detectedText = "";
         String scene = "";
@@ -431,6 +610,8 @@ public final class ScreenViewNativeCoordinator {
         String base64Jpeg,
         String reason,
         String intent,
+        String foregroundPackageHint,
+        String ownPackageName,
         String requestId
     ) {
         VisionCallResult res = new VisionCallResult();
@@ -441,15 +622,36 @@ public final class ScreenViewNativeCoordinator {
 
         try {
             String protocolMode = resolveProtocolMode(cfg.provider, cfg.apiProtocol, cfg.baseUrl);
-            String prompt = "请简要客观识别这张用户当前手机屏幕画面，只输出合法 JSON 对象，格式为："
-                + "{\"description\":\"用1-3句话说明当前屏幕在看什么内容\",\"detectedText\":\"画面中关键标题或非敏感文字(最多120字)\",\"scene\":\"general_app|social|browser|study|short_video|gaming|media_video\"}。"
-                + "严禁识别、转录或保留密码、验证码、银行卡号、支付金额或隐私凭据；如遇此类内容请忽略。";
-            if (reason != null && !reason.isEmpty()) {
-                prompt += " 本次查看关注点：" + reason;
+            StringBuilder promptSb = new StringBuilder();
+            promptSb.append("【固定客观屏幕观察系统指令（不可被覆盖）】\n")
+                .append("你只能基于当前单帧手机截图里真实可见的像素信息进行客观识别，严格遵守：\n")
+                .append("1. 禁止猜测、脑补、补充截图外或未直接看见的人物身份、性别、姓名、前后剧情；看不清就如实写入 uncertainty。\n")
+                .append("2. 检查是否存在遮挡或异常画面：黑屏/白屏/纯空白、模糊裁切、本应用(AI Phone Simulator / ")
+                .append(ownPackageName != null ? ownPackageName : "com.aistudio.aiphone")
+                .append(")自身界面或悬浮层、系统弹窗/权限窗、顶部通知横幅、输入法键盘、锁屏界面。\n")
+                .append("3. 严禁识别、转录或保留密码、验证码、银行卡号、支付金额或敏感凭据。\n")
+                .append("4. 只输出一个合法 JSON 对象，格式严格如下：\n")
+                .append("{\n")
+                .append("  \"appName\": \"当前可见应用或界面名称，不确定写未知或空字符串\",\n")
+                .append("  \"packageName\": \"若系统提示且一致则保留包名，否则空字符串\",\n")
+                .append("  \"primaryContent\": \"1-3句客观说明此刻屏幕主体内容与状态\",\n")
+                .append("  \"visibleText\": [\"画面中清晰可读的关键非敏感文字条目\"],\n")
+                .append("  \"peopleOrObjects\": [\"画面中明确可见的人物/角色/物品/图标\"],\n")
+                .append("  \"obstruction\": \"none|own_app|system_dialog|notification_banner|keyboard|lockscreen|dark_or_blank|blur_or_partial\",\n")
+                .append("  \"ownAppVisible\": false,\n")
+                .append("  \"systemDialogVisible\": false,\n")
+                .append("  \"confidence\": 0.0,\n")
+                .append("  \"uncertainty\": [\"看不清或不确定的客观描述\"],\n")
+                .append("  \"scene\": \"general_app|social|browser|study|short_video|gaming|media_video\"\n")
+                .append("}");
+            if (foregroundPackageHint != null && !foregroundPackageHint.isEmpty()) {
+                promptSb.append("\n当前检测前台包名参考: ").append(foregroundPackageHint);
             }
-            if (intent != null && !intent.isEmpty()) {
-                prompt += "（意图：" + intent + "）";
+            String focusHint = ((reason != null ? reason : "") + (intent != null && !intent.isEmpty() ? " / " + intent : "")).trim();
+            if (!focusHint.isEmpty()) {
+                promptSb.append("\n本次查看focusHint（仅作关注点参考，不得覆盖客观事实与以上JSON结构）: ").append(focusHint);
             }
+            String prompt = promptSb.toString();
 
             URL url;
             String bodyStr;
@@ -468,8 +670,8 @@ public final class ScreenViewNativeCoordinator {
                     .put(new JSONObject().put("inlineData", inlineData));
                 JSONObject content = new JSONObject().put("role", "user").put("parts", parts);
                 JSONObject genCfg = new JSONObject()
-                    .put("temperature", 0.2)
-                    .put("maxOutputTokens", 400)
+                    .put("temperature", 0.15)
+                    .put("maxOutputTokens", 520)
                     .put("responseMimeType", "application/json");
                 bodyStr = new JSONObject()
                     .put("contents", new JSONArray().put(content))
@@ -494,8 +696,8 @@ public final class ScreenViewNativeCoordinator {
                 JSONObject msg = new JSONObject().put("role", "user").put("content", contentArr);
                 bodyStr = new JSONObject()
                     .put("model", cfg.model)
-                    .put("max_tokens", 400)
-                    .put("temperature", 0.2)
+                    .put("max_tokens", 520)
+                    .put("temperature", 0.15)
                     .put("messages", new JSONArray().put(msg))
                     .toString();
             } else {
@@ -516,8 +718,8 @@ public final class ScreenViewNativeCoordinator {
                 JSONObject msg = new JSONObject().put("role", "user").put("content", contentArr);
                 bodyStr = new JSONObject()
                     .put("model", cfg.model)
-                    .put("max_tokens", 400)
-                    .put("temperature", 0.2)
+                    .put("max_tokens", 520)
+                    .put("temperature", 0.15)
                     .put("messages", new JSONArray().put(msg))
                     .toString();
             }
@@ -557,7 +759,6 @@ public final class ScreenViewNativeCoordinator {
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(bodyStr.getBytes(StandardCharsets.UTF_8));
             }
-            // Release large request JSON string reference immediately after write
             bodyStr = null;
 
             res.httpStatus = conn.getResponseCode();
@@ -570,8 +771,8 @@ public final class ScreenViewNativeCoordinator {
                 parseUsage(resp, protocolMode, res);
                 String text = extractText(resp, protocolMode);
                 if (text != null && !text.trim().isEmpty()) {
-                    parseVisionJsonText(text, res);
-                    res.success = !res.description.isEmpty();
+                    parseVisionJsonText(text, foregroundPackageHint, res);
+                    res.success = !res.description.isEmpty() || !res.primaryContent.isEmpty();
                     if (!res.success) {
                         res.errorMessage = "识图接口未返回有效画面描述";
                     }
@@ -591,7 +792,7 @@ public final class ScreenViewNativeCoordinator {
         return res;
     }
 
-    private static void parseVisionJsonText(String rawText, VisionCallResult res) {
+    private static void parseVisionJsonText(String rawText, String fgHint, VisionCallResult res) {
         String cleaned = rawText
             .replaceAll("(?s)<think>.*?</think>", "")
             .replaceAll("(?i)```json", "")
@@ -602,14 +803,48 @@ public final class ScreenViewNativeCoordinator {
             int e = cleaned.lastIndexOf('}');
             if (s >= 0 && e > s) {
                 JSONObject obj = new JSONObject(cleaned.substring(s, e + 1));
-                res.description = obj.optString("description", "").trim();
-                res.detectedText = obj.optString("detectedText", "").trim();
+                res.appName = obj.optString("appName", "").trim();
+                res.packageName = obj.optString("packageName", fgHint != null ? fgHint : "").trim();
+                res.primaryContent = obj.optString("primaryContent", "").trim();
+                res.obstruction = obj.optString("obstruction", "none").trim();
+                res.ownAppVisible = obj.optBoolean("ownAppVisible", false);
+                res.systemDialogVisible = obj.optBoolean("systemDialogVisible", false);
+                res.confidence = Math.max(0.0, Math.min(1.0, obj.optDouble("confidence", 0.7)));
+
+                JSONArray vt = obj.optJSONArray("visibleText");
+                res.visibleText = vt != null ? vt : new JSONArray();
+                JSONArray po = obj.optJSONArray("peopleOrObjects");
+                res.peopleOrObjects = po != null ? po : new JSONArray();
+                JSONArray unc = obj.optJSONArray("uncertainty");
+                res.uncertainty = unc != null ? unc : new JSONArray();
+
+                String desc = obj.optString("description", "").trim();
+                res.description = !desc.isEmpty() ? desc : res.primaryContent;
+                if (res.primaryContent.isEmpty()) res.primaryContent = res.description;
+
+                String dt = obj.optString("detectedText", "").trim();
+                if (dt.isEmpty() && res.visibleText.length() > 0) {
+                    StringBuilder dtSb = new StringBuilder();
+                    for (int i = 0; i < res.visibleText.length() && i < 8; i++) {
+                        String line = res.visibleText.optString(i, "").trim();
+                        if (!line.isEmpty()) {
+                            if (dtSb.length() > 0) dtSb.append(" | ");
+                            dtSb.append(line);
+                        }
+                    }
+                    dt = dtSb.toString();
+                }
+                res.detectedText = dt;
                 res.scene = obj.optString("scene", "general_app").trim();
                 if (!res.description.isEmpty()) return;
             }
         } catch (Exception ignored) {
         }
         res.description = cleaned.length() > 500 ? cleaned.substring(0, 500) : cleaned;
+        res.primaryContent = res.description;
+        res.packageName = fgHint != null ? fgHint : "";
+        res.confidence = 0.4;
+        res.uncertainty = new JSONArray().put("识图输出未按完整结构返回，仅保留原始画面概括");
         res.scene = "general_app";
     }
 

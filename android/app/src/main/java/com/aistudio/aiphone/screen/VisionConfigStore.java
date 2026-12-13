@@ -2,7 +2,9 @@ package com.aistudio.aiphone.screen;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.os.Build;
+import androidx.core.content.pm.PackageInfoCompat;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
@@ -54,6 +56,8 @@ public final class VisionConfigStore {
     private static final String KEY_LAST_CAPTURE_META = "last_capture_meta_json";
     private static final String KEY_PENDING_SCREEN_LOGS = "pending_screen_view_logs_json";
     private static final String KEY_AI_AVATARS = "ai_avatars_json";
+    private static final String KEY_BUILD_VERSION = "synced_build_version";
+    private static final String KEY_COMMIT_SHA = "synced_commit_sha";
 
     private static final Object LOCK = new Object();
 
@@ -201,6 +205,18 @@ public final class VisionConfigStore {
         JSONObject aiScreenViewPermissions,
         JSONObject aiAvatars
     ) {
+        savePolicyAndPermissions(context, globalAutonomousEnabled, cooldownSeconds, aiScreenViewPermissions, aiAvatars, "", "");
+    }
+
+    public static void savePolicyAndPermissions(
+        Context context,
+        boolean globalAutonomousEnabled,
+        int cooldownSeconds,
+        JSONObject aiScreenViewPermissions,
+        JSONObject aiAvatars,
+        String buildVersion,
+        String commitSha
+    ) {
         if (context == null) return;
         synchronized (LOCK) {
             SharedPreferences.Editor ed = prefs(context).edit();
@@ -212,7 +228,52 @@ public final class VisionConfigStore {
             if (aiAvatars != null) {
                 ed.putString(KEY_AI_AVATARS, aiAvatars.toString());
             }
+            if (buildVersion != null && !buildVersion.trim().isEmpty()) {
+                ed.putString(KEY_BUILD_VERSION, buildVersion.trim());
+            }
+            if (commitSha != null && !commitSha.trim().isEmpty()) {
+                ed.putString(KEY_COMMIT_SHA, commitSha.trim());
+            }
             ed.commit();
+        }
+    }
+
+    public static String resolveBuildVersion(Context context) {
+        if (context == null) return "unknown";
+        String nativeVer = "";
+        try {
+            PackageInfo pi = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            if (pi != null) {
+                long code = PackageInfoCompat.getLongVersionCode(pi);
+                String name = pi.versionName != null ? pi.versionName : "1.0.0";
+                nativeVer = name + " (" + code + ")";
+            }
+        } catch (Throwable ignored) {
+        }
+        if (!nativeVer.isEmpty()) return nativeVer;
+        synchronized (LOCK) {
+            String synced = prefs(context).getString(KEY_BUILD_VERSION, "");
+            return synced != null && !synced.isEmpty() ? synced : "unknown";
+        }
+    }
+
+    public static long resolveVersionCode(Context context) {
+        if (context == null) return 0L;
+        try {
+            PackageInfo pi = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            if (pi != null) {
+                return PackageInfoCompat.getLongVersionCode(pi);
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0L;
+    }
+
+    public static String getCommitSha(Context context) {
+        if (context == null) return "unknown";
+        synchronized (LOCK) {
+            String sha = prefs(context).getString(KEY_COMMIT_SHA, "");
+            return sha != null && !sha.trim().isEmpty() ? sha.trim() : "unknown";
         }
     }
 

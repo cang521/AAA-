@@ -8,7 +8,7 @@
  * navigation into exact Android system setting pages.
  */
 
-import { registerPlugin, Capacitor, WebPlugin } from '@capacitor/core';
+import { registerPlugin, Capacitor, WebPlugin, PluginListenerHandle } from '@capacitor/core';
 import { CapabilityStatus, SystemCapabilityId } from './types';
 import { AppUsageListResult } from '../../types';
 
@@ -162,7 +162,10 @@ export interface AndroidPermissionBridgePlugin {
   setSystemBarAppearance(options: SystemBarAppearanceOptions): Promise<{ success: boolean }>;
   takeGroupPhotoWithCamera(): Promise<GroupPhotoPickResult>;
   pickGroupPhotoFromGallery(): Promise<GroupPhotoPickResult>;
-  captureScreenWithAccessibility(): Promise<AccessibilityCaptureResult>;
+  captureScreenWithAccessibility(options?: {
+    aiId?: string;
+    retractNotice?: boolean;
+  }): Promise<AccessibilityCaptureResult>;
   showScreenViewNotice(options: {
     aiId: string;
     aiName: string;
@@ -190,10 +193,15 @@ export interface AndroidPermissionBridgePlugin {
     cooldownSeconds: number;
     aiPermissionsJson: string;
     aiAvatarsJson?: string;
+    buildVersion?: string;
+    commitSha?: string;
   }): Promise<{ success: boolean; message?: string }>;
   consumeNativeScreenViewLogs(): Promise<{ logs: NativeScreenViewLogEntry[] }>;
   getScreenViewDiagnostics(): Promise<NativeScreenViewDiagnostics>;
-  captureScreenOnce(): Promise<ScreenCaptureOnceResult>;
+  captureScreenOnce(options: {
+    manualUserConfirmation: true;
+    triggerSource: 'manual_diagnostic_button';
+  }): Promise<ScreenCaptureOnceResult>;
   openInstalledApp(options: { packageNameOrName: string }): Promise<OpenInstalledAppResult>;
   goToAndroidHomeScreen(): Promise<{ success: boolean; method?: string; message?: string }>;
   scheduleNativeAlarm(options: NativeAlarmSchedulePayload): Promise<NativeAlarmScheduleResult>;
@@ -212,6 +220,20 @@ export interface AndroidPermissionBridgePlugin {
     showing?: boolean;
     message?: string;
   }>;
+  showVisualTestAppLock(options: NativeAppLockPayload): Promise<{
+    success: boolean;
+    canOverlay?: boolean;
+    showing?: boolean;
+    message?: string;
+  }>;
+  simulateNativeAppLimitThreshold(options: {
+    preferredPackage?: string;
+    preferredAppName?: string;
+  }): Promise<SimulateAppLimitResult>;
+  respondToNativeAppLockAsk(options: {
+    askId: string;
+    decision: 'ALLOW' | 'DENY';
+  }): Promise<{ success: boolean; message?: string }>;
   clearNativeAppLock(options: {
     lockId?: string;
     packageName?: string;
@@ -219,6 +241,10 @@ export interface AndroidPermissionBridgePlugin {
   }): Promise<{ success: boolean; message?: string }>;
   getNativeAppLockStatus(): Promise<NativeAppLockDiagnostics>;
   vibrateDevice(options: { durationMs: number }): Promise<{ success: boolean; message?: string }>;
+  addListener(
+    eventName: 'appLimitAskRequest',
+    listenerFunc: (payload: AppLimitAskEventPayload) => void
+  ): Promise<PluginListenerHandle>;
 }
 
 export interface NativeAppLockPayload {
@@ -227,6 +253,7 @@ export interface NativeAppLockPayload {
   targetAppName: string;
   aiId: string;
   aiName: string;
+  aiAvatar?: string;
   reason: string;
   lockStartTime: number;
   lockEndTime: number;
@@ -234,6 +261,37 @@ export interface NativeAppLockPayload {
   earlyUnlockAllowed?: boolean;
   emergencyExitEnabled?: boolean;
   emergencyPin?: string;
+  isVisualTest?: boolean;
+}
+
+export interface NativeAppLimitLogEntry {
+  timestamp: number;
+  state: string;
+  packageName: string;
+  appName: string;
+  event: string;
+  detail: string;
+  errorCode?: string;
+}
+
+export interface SimulateAppLimitResult {
+  success: boolean;
+  errorCode?: string;
+  targetPackage?: string;
+  targetAppName?: string;
+  graceSeconds?: number;
+  message?: string;
+}
+
+export interface AppLimitAskEventPayload {
+  askId: string;
+  aiId: string;
+  aiName: string;
+  targetPackage: string;
+  targetAppName: string;
+  thresholdMinutes: number;
+  lockDurationMinutes: number;
+  timeoutMs?: number;
 }
 
 export interface NativeAppLockDiagnostics {
@@ -244,6 +302,31 @@ export interface NativeAppLockDiagnostics {
   isShowingOverlay: boolean;
   currentLockedPackage?: string;
   activeCount: number;
+  overlayLifecycleState?: string;
+  activeWindowType?: string;
+  lockAnimationRunning?: boolean;
+  unlockAnimationRunning?: boolean;
+  lastRealForegroundPackage?: string;
+  mainActivityActuallyForeground?: boolean;
+  monitorState?: string;
+  foregroundPackage?: string;
+  foregroundAppName?: string;
+  foregroundInMonitoredPackages?: boolean;
+  currentMonitoredPackage?: string;
+  currentMonitoredAppName?: string;
+  continuousStartAt?: number;
+  continuousElapsedSeconds?: number;
+  thresholdMinutes?: number;
+  graceSeconds?: number;
+  lockDurationMinutes?: number;
+  monitoredPackagesCount?: number;
+  pendingGracePackage?: string;
+  pendingGraceEndsAt?: number;
+  lastWarningAt?: number;
+  lastLockAt?: number;
+  lastFailureReason?: string;
+  lastEventDetail?: string;
+  logs?: NativeAppLimitLogEntry[];
 }
 
 export interface NativeAlarmSchedulePayload {
@@ -304,6 +387,8 @@ export type ScreenViewErrorCode =
   | 'RECOGNITION_FAILED'
   | 'NOTICE_PERMISSION_DENIED'
   | 'SCREEN_VIEW_NOTICE_UNAVAILABLE'
+  | 'CAPTURE_SOURCE_FORBIDDEN'
+  | 'UNMONITORED_APP'
   | 'SERVICE_UNAVAILABLE'
   | 'UNSUPPORTED_ANDROID_VERSION'
   | 'PERMISSION_DENIED'
@@ -319,15 +404,20 @@ export interface AccessibilityCaptureResult {
   width?: number;
   height?: number;
   source?: string;
+  captureMethod?: string;
   foregroundPackage?: string;
+  foregroundInMonitoredPackages?: boolean;
   isAppForeground?: boolean;
+  buildVersion?: string;
+  commitSha?: string;
   errorCode?: ScreenViewErrorCode | string;
   message?: string;
 }
 
 export interface ScreenViewNoticeResult {
   shown: boolean;
-  noticeChannel: 'NOTIFICATION' | 'ACCESSIBILITY_BANNER' | 'WEB_BANNER' | 'NONE';
+  noticeChannel: 'NOTIFICATION' | 'NONE';
+  noticeChannelId?: string;
   noticeText: string;
   errorCode?: ScreenViewErrorCode | string;
   message?: string;
@@ -350,10 +440,18 @@ export interface NativeScreenViewLogEntry {
   permission: string;
   noticeShown: boolean;
   noticeChannel?: string;
+  noticeChannelId?: string;
   captureMethod?: string;
+  captureSource?: string;
+  triggerType?: string;
+  callSite?: string;
+  isAutonomous?: boolean;
+  buildVersion?: string;
+  commitSha?: string;
   success: boolean;
   errorCode?: string;
   errorMessage?: string;
+  failureReason?: string;
   latencyMs?: number;
   tempDataReleased?: boolean;
   source?: string;
@@ -367,6 +465,8 @@ export interface NativeScreenViewDiagnostics {
   accessibilityServiceRunning: boolean;
   notificationsAvailable: boolean;
   noticeChannelEnabled: boolean;
+  noticeChannelHighOrAbove?: boolean;
+  noticeChannelId?: string;
   visionApiConfigured: boolean;
   globalAutonomousEnabled: boolean;
   cooldownSeconds: number;
@@ -374,6 +474,11 @@ export interface NativeScreenViewDiagnostics {
   deviceScreenInteractive: boolean;
   deviceLocked: boolean;
   foregroundPackage: string;
+  monitoredPackagesCount?: number;
+  foregroundInMonitoredPackages?: boolean;
+  buildVersion?: string;
+  versionCode?: number;
+  commitSha?: string;
   lastCaptureMeta?: {
     aiId?: string;
     aiName?: string;
@@ -396,6 +501,7 @@ export interface ScreenCaptureOnceResult {
   width?: number;
   height?: number;
   source?: string;
+  errorCode?: ScreenViewErrorCode | string;
   message?: string;
 }
 
@@ -581,28 +687,33 @@ export class AndroidPermissionBridgeWeb extends WebPlugin implements AndroidPerm
     };
   }
 
-  async captureScreenWithAccessibility(): Promise<AccessibilityCaptureResult> {
+  async captureScreenWithAccessibility(_options?: {
+    aiId?: string;
+    retractNotice?: boolean;
+  }): Promise<AccessibilityCaptureResult> {
     return {
       success: false,
       isWebPreview: true,
       source: 'web_preview',
+      captureMethod: 'AccessibilityService.takeScreenshot()',
       errorCode: 'SERVICE_UNAVAILABLE',
-      message: '当前运行于 Web 预览环境，无障碍单帧屏幕查看需在 Android 11+ 真机 APK 中运行（可在下方手动备用中测试浏览器共享）。',
+      message: '当前运行于 Web 预览环境，无障碍单帧屏幕查看仅在 Android 11+ 真机 APK 中生效。',
     };
   }
 
-  async showScreenViewNotice(options: {
+  async showScreenViewNotice(_options: {
     aiId: string;
     aiName: string;
     avatarDataUrl?: string;
     durationMs?: number;
   }): Promise<ScreenViewNoticeResult> {
-    const aiName = options.aiName?.trim() || 'AI好友';
     return {
-      shown: true,
-      noticeChannel: 'WEB_BANNER',
-      noticeText: `${aiName} 正在偷看你 👀`,
-      message: 'Web 预览横幅已就绪',
+      shown: false,
+      noticeChannel: 'NONE',
+      noticeChannelId: 'ai_screen_view_notice_v2',
+      noticeText: '',
+      errorCode: 'NOTICE_PERMISSION_DENIED',
+      message: '非 Android 真机环境无法发送真实系统通知提示（已禁用页内横幅兜底）。',
     };
   }
 
@@ -650,6 +761,8 @@ export class AndroidPermissionBridgeWeb extends WebPlugin implements AndroidPerm
       accessibilityServiceRunning: false,
       notificationsAvailable: webPermGranted,
       noticeChannelEnabled: false,
+      noticeChannelHighOrAbove: false,
+      noticeChannelId: 'ai_screen_view_notice_v2',
       visionApiConfigured: false,
       globalAutonomousEnabled: true,
       cooldownSeconds: 30,
@@ -657,10 +770,25 @@ export class AndroidPermissionBridgeWeb extends WebPlugin implements AndroidPerm
       deviceScreenInteractive: true,
       deviceLocked: false,
       foregroundPackage: '',
+      monitoredPackagesCount: 0,
+      foregroundInMonitoredPackages: false,
     };
   }
 
-  async captureScreenOnce(): Promise<ScreenCaptureOnceResult> {
+  async captureScreenOnce(options?: {
+    manualUserConfirmation?: boolean;
+    triggerSource?: string;
+  }): Promise<ScreenCaptureOnceResult> {
+    if (options?.manualUserConfirmation !== true || options?.triggerSource !== 'manual_diagnostic_button') {
+      return {
+        success: false,
+        cancelled: false,
+        isWebPreview: true,
+        errorCode: 'CAPTURE_SOURCE_FORBIDDEN',
+        source: 'media_projection_blocked',
+        message: 'AI 自主/后台链路严格禁止调用录屏或共享屏幕。',
+      };
+    }
     if (
       typeof navigator === 'undefined' ||
       !navigator.mediaDevices ||
@@ -833,6 +961,30 @@ export class AndroidPermissionBridgeWeb extends WebPlugin implements AndroidPerm
     };
   }
 
+  async showVisualTestAppLock(_options: NativeAppLockPayload) {
+    return {
+      success: false,
+      canOverlay: false,
+      showing: false,
+      message: 'Web 预览环境使用应用内全屏测试遮罩。',
+    };
+  }
+
+  async simulateNativeAppLimitThreshold(_options: {
+    preferredPackage?: string;
+    preferredAppName?: string;
+  }): Promise<SimulateAppLimitResult> {
+    return {
+      success: false,
+      errorCode: 'WEB_PREVIEW',
+      message: 'Web 预览环境将使用前端模拟通道验证阈后提醒与锁定流程。',
+    };
+  }
+
+  async respondToNativeAppLockAsk(_options: { askId: string; decision: 'ALLOW' | 'DENY' }) {
+    return { success: true, message: 'Web 预览模式已处理' };
+  }
+
   async clearNativeAppLock(_options: { lockId?: string; packageName?: string; withAnimation?: boolean }) {
     return { success: true, message: 'Web 预览环境已清理锁状态' };
   }
@@ -845,6 +997,8 @@ export class AndroidPermissionBridgeWeb extends WebPlugin implements AndroidPerm
       overlayGranted: false,
       isShowingOverlay: false,
       activeCount: 0,
+      monitorState: 'IDLE',
+      logs: [],
     };
   }
 
@@ -1318,22 +1472,27 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
-  public async captureScreenWithAccessibility(): Promise<AccessibilityCaptureResult> {
+  public async captureScreenWithAccessibility(options?: {
+    aiId?: string;
+    retractNotice?: boolean;
+  }): Promise<AccessibilityCaptureResult> {
     if (!this.isNativeAndroid()) {
       return {
         success: false,
         isWebPreview: true,
         source: 'web_preview',
+        captureMethod: 'AccessibilityService.takeScreenshot()',
         errorCode: 'SERVICE_UNAVAILABLE',
         message: '无障碍单帧屏幕截图仅支持 Android 11+ 真机 APK。',
       };
     }
     try {
-      return await AndroidPermissionBridge.captureScreenWithAccessibility();
+      return await AndroidPermissionBridge.captureScreenWithAccessibility(options);
     } catch (e: any) {
       return {
         success: false,
         source: 'android_accessibility',
+        captureMethod: 'AccessibilityService.takeScreenshot()',
         errorCode: 'CAPTURE_FAILED',
         message: e?.message || '无障碍单帧截屏调用失败',
       };
@@ -1348,9 +1507,12 @@ export class AndroidPermissionBridgeClient {
   }): Promise<ScreenViewNoticeResult> {
     if (!this.isNativeAndroid()) {
       return {
-        shown: true,
-        noticeChannel: 'WEB_BANNER',
-        noticeText: `${options.aiName?.trim() || 'AI好友'} 正在偷看你 👀`,
+        shown: false,
+        noticeChannel: 'NONE',
+        noticeChannelId: 'ai_screen_view_notice_v2',
+        noticeText: '',
+        errorCode: 'NOTICE_PERMISSION_DENIED',
+        message: '非 Android 真机环境无法展示真实系统通知提醒（已禁用页内横幅兜底）。',
       };
     }
     try {
@@ -1359,6 +1521,7 @@ export class AndroidPermissionBridgeClient {
       return {
         shown: false,
         noticeChannel: 'NONE',
+        noticeChannelId: 'ai_screen_view_notice_v2',
         noticeText: '',
         errorCode: 'SCREEN_VIEW_NOTICE_UNAVAILABLE',
         message: e?.message || '展示屏幕查看提醒失败',
@@ -1443,6 +1606,8 @@ export class AndroidPermissionBridgeClient {
     cooldownSeconds: number;
     aiPermissions: Record<string, string>;
     aiAvatars?: Record<string, string>;
+    buildVersion?: string;
+    commitSha?: string;
   }): Promise<{ success: boolean; message?: string }> {
     if (!this.isNativeAndroid()) {
       return { success: true };
@@ -1453,6 +1618,8 @@ export class AndroidPermissionBridgeClient {
         cooldownSeconds: options.cooldownSeconds,
         aiPermissionsJson: JSON.stringify(options.aiPermissions || {}),
         aiAvatarsJson: JSON.stringify(options.aiAvatars || {}),
+        buildVersion: options.buildVersion,
+        commitSha: options.commitSha,
       });
     } catch (e: any) {
       return { success: false, message: e?.message || '同步屏幕查看策略失败' };
@@ -1481,6 +1648,8 @@ export class AndroidPermissionBridgeClient {
         accessibilityServiceRunning: false,
         notificationsAvailable: webPermGranted,
         noticeChannelEnabled: false,
+        noticeChannelHighOrAbove: false,
+        noticeChannelId: 'ai_screen_view_notice_v2',
         visionApiConfigured: false,
         globalAutonomousEnabled: true,
         cooldownSeconds: 30,
@@ -1488,6 +1657,8 @@ export class AndroidPermissionBridgeClient {
         deviceScreenInteractive: true,
         deviceLocked: false,
         foregroundPackage: '',
+        monitoredPackagesCount: 0,
+        foregroundInMonitoredPackages: false,
       };
     }
     try {
@@ -1501,6 +1672,8 @@ export class AndroidPermissionBridgeClient {
         accessibilityServiceRunning: false,
         notificationsAvailable: false,
         noticeChannelEnabled: false,
+        noticeChannelHighOrAbove: false,
+        noticeChannelId: 'ai_screen_view_notice_v2',
         visionApiConfigured: false,
         globalAutonomousEnabled: true,
         cooldownSeconds: 30,
@@ -1512,9 +1685,21 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
-  public async captureScreenOnce(): Promise<ScreenCaptureOnceResult> {
+  public async captureScreenOnce(options: {
+    manualUserConfirmation: true;
+    triggerSource: 'manual_diagnostic_button';
+  }): Promise<ScreenCaptureOnceResult> {
+    if (options?.manualUserConfirmation !== true || options?.triggerSource !== 'manual_diagnostic_button') {
+      return {
+        success: false,
+        cancelled: false,
+        errorCode: 'CAPTURE_SOURCE_FORBIDDEN',
+        source: 'media_projection_blocked',
+        message: 'AI 自主/后台链路严格禁止调用 MediaProjection 录屏或共享屏幕。',
+      };
+    }
     try {
-      return await AndroidPermissionBridge.captureScreenOnce();
+      return await AndroidPermissionBridge.captureScreenOnce(options);
     } catch (e: any) {
       console.warn('[AndroidPermissionBridgeClient] captureScreenOnce error:', e);
       return {
@@ -1650,6 +1835,78 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
+  public async showVisualTestAppLock(payload: NativeAppLockPayload): Promise<{
+    success: boolean;
+    canOverlay?: boolean;
+    showing?: boolean;
+    message?: string;
+  }> {
+    if (!this.isNativeAndroid()) {
+      return { success: false, canOverlay: false, message: 'Web 预览模式将直接展示应用内全屏锁层测试' };
+    }
+    try {
+      return await AndroidPermissionBridge.showVisualTestAppLock(payload);
+    } catch (e: any) {
+      return { success: false, message: e?.message || '拉起原生全屏锁层视觉测试失败' };
+    }
+  }
+
+  public async simulateNativeAppLimitThreshold(options?: {
+    preferredPackage?: string;
+    preferredAppName?: string;
+  }): Promise<SimulateAppLimitResult> {
+    if (!this.isNativeAndroid()) {
+      return {
+        success: false,
+        errorCode: 'WEB_PREVIEW',
+        message: 'Web 预览环境改走前端完整阈值流程',
+      };
+    }
+    try {
+      return await AndroidPermissionBridge.simulateNativeAppLimitThreshold({
+        preferredPackage: options?.preferredPackage || '',
+        preferredAppName: options?.preferredAppName || '',
+      });
+    } catch (e: any) {
+      return {
+        success: false,
+        errorCode: 'SIMULATE_BRIDGE_ERROR',
+        message: e?.message || '模拟达到使用阈值调用失败',
+      };
+    }
+  }
+
+  public async respondToNativeAppLockAsk(
+    askId: string,
+    decision: 'ALLOW' | 'DENY'
+  ): Promise<{ success: boolean; message?: string }> {
+    if (!this.isNativeAndroid()) {
+      return { success: true };
+    }
+    try {
+      return await AndroidPermissionBridge.respondToNativeAppLockAsk({ askId, decision });
+    } catch (e: any) {
+      return { success: false, message: e?.message || '提交限时锁定询问响应失败' };
+    }
+  }
+
+  public async addAppLimitAskListener(
+    handler: (payload: AppLimitAskEventPayload) => void
+  ): Promise<(() => void) | null> {
+    if (!this.isNativeAndroid()) {
+      return null;
+    }
+    try {
+      const handle = await AndroidPermissionBridge.addListener('appLimitAskRequest', handler);
+      return () => {
+        void handle.remove();
+      };
+    } catch (e) {
+      console.warn('[AndroidPermissionBridgeClient] addAppLimitAskListener error:', e);
+      return null;
+    }
+  }
+
   public async clearNativeAppLock(options: {
     lockId?: string;
     packageName?: string;
@@ -1674,6 +1931,8 @@ export class AndroidPermissionBridgeClient {
         overlayGranted: false,
         isShowingOverlay: false,
         activeCount: 0,
+        monitorState: 'IDLE',
+        logs: [],
       };
     }
     try {
@@ -1686,6 +1945,8 @@ export class AndroidPermissionBridgeClient {
         overlayGranted: false,
         isShowingOverlay: false,
         activeCount: 0,
+        monitorState: 'UNKNOWN',
+        logs: [],
       };
     }
   }

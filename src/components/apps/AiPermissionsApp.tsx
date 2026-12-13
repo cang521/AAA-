@@ -250,11 +250,12 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
         aiId: targetAi?.id || 'system_screen_test',
         aiName: targetAi?.name || '小手机测试助手',
         trigger: '权限中心无障碍单次屏幕查看与识别测试',
+        triggerType: 'manual_accessibility_diagnostic',
+        callSite: 'AiPermissionsApp.handleTestScreenView',
         reason: '用户在 AI权限中心 主动测试无障碍单次截屏识图',
         source: 'AI权限中心-无障碍单次屏幕查看诊断',
         isAutonomous: false,
         isManualDiagnosticTest: true,
-        manualMediaProjectionFallback: false,
       });
       setScreenTestResult(result);
       triggerToast(
@@ -274,15 +275,10 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
     setIsTestingManualFallback(true);
     try {
       const targetAi = characters.find((c) => c.id === selectedAiId) || characters[0];
-      const result = await screenViewPipeline.captureAndAnalyzeScreenOnce({
+      const result = await screenViewPipeline.runManualMediaProjectionDiagnostic({
         aiId: targetAi?.id || 'system_screen_test',
         aiName: targetAi?.name || '系统诊断(手动备用)',
-        trigger: '手动触发 MediaProjection / 浏览器备用截屏测试',
-        reason: '手动备用截屏测试',
-        source: 'AI权限中心-手动备用MediaProjection',
-        isAutonomous: false,
-        isManualDiagnosticTest: true,
-        manualMediaProjectionFallback: true,
+        reason: '手动备用诊断按钮测试',
       });
       setScreenTestResult(result);
       triggerToast(
@@ -461,6 +457,7 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
           setSubView('main');
           void systemCapabilityManager.recheckAll();
         }}
+        onOpenUsageStats={() => setSubView('usage_stats')}
       />
     );
   }
@@ -889,7 +886,7 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                           </div>
 
                           <p className="text-[#5B6B7C] dark:text-zinc-400 leading-relaxed">
-                            默认走 Android 11+ 无障碍静默单帧截图：先展示「AI名 正在偷看你 👀」提醒 → 等待约 0.75 秒 → 仅抓拍内存单帧并调用统一「图像识别 API」→ 立即清空内存缓冲区与 Base64（绝不存相册或落盘），全程不弹系统录屏询问框。
+                            仅允许走 Android 11+ 无障碍服务单帧截图：先通过系统通知渠道 <span className="font-mono">ai_screen_view_notice_v2</span> 发送真实「AI名 正在偷看你 👀」提醒 → 展示约 1.5 秒并撤回横幅、临时避让自身遮罩 → 抓拍内存单帧并调用「图像识别 API」→ 即刻归零释放原图。若系统通知关闭则直接中止，严禁静默看屏或退回录屏弹窗。
                           </p>
 
                           {/* Global Autonomous Toggle + Cooldown Selector */}
@@ -956,7 +953,7 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                                 无障碍服务: {screenViewDiag?.isNativeAndroid ? (screenViewDiag.accessibilityServiceRunning ? '🟢 运行中' : screenViewDiag.accessibilityEnabled ? '🟡 已开启待连接' : '🔴 未开启') : '需真机 APK'}
                               </span>
                               <span>
-                                查看提示通知: {screenViewDiag?.notificationsAvailable ? (screenViewDiag.noticeChannelEnabled ? '🟢 就绪 (静音横幅)' : '🟡 渠道受限(走无障碍兜底)') : '🟡 将使用无障碍横幅'}
+                                系统通知 ({screenViewDiag?.noticeChannelId || 'v2'}): {screenViewDiag?.notificationsAvailable ? (screenViewDiag.noticeChannelEnabled ? '🟢 就绪 (顶部横幅)' : '🔴 渠道已关闭 (禁看屏)') : '🔴 未开启 (禁静默/兜底)'}
                               </span>
                               <span>
                                 图像识别API: {webVisionReady ? `🟢 已配(${recImgCfg.model || recImgCfg.provider})` : '🔴 未配置密钥'}
@@ -965,17 +962,20 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                                 亮屏/锁屏: {screenViewDiag?.deviceScreenInteractive === false ? '熄屏' : '亮屏'} · {screenViewDiag?.deviceLocked ? '🔒 锁屏' : '🔓 解锁'}
                               </span>
                               <span>
-                                前台状态: {screenViewDiag?.appInForeground === false ? `后台(${screenViewDiag.foregroundPackage || '外部'})` : '小手机前台'}
+                                前台 / 监测池: {screenViewDiag?.appInForeground === false ? `${screenViewDiag.foregroundPackage || '外部'}` : '小手机前台'} · {screenViewDiag?.monitoredPackagesCount ?? 0}款
+                              </span>
+                              <span className="col-span-2 text-[9px] opacity-85">
+                                构建指纹: {screenViewDiag?.buildVersion || 'Web/Dev'} · SHA: {screenViewDiag?.commitSha || 'local'}
                               </span>
                             </div>
                             {lastCapMeta?.capturedAt ? (
                               <div className="pt-1 border-t border-[#D9EAF7] dark:border-zinc-800/70 text-[9px]">
                                 最近一次看屏：{lastCapMeta.aiName || lastCapMeta.aiId} · {new Date(lastCapMeta.capturedAt).toLocaleTimeString()} ·{' '}
-                                {lastCapMeta.success ? `成功 (${lastCapMeta.noticeChannel || 'NOTICE'} · ${lastCapMeta.latencyMs || 0}ms)` : `失败 (${lastCapMeta.errorCode || 'FAILED'})`}
+                                {lastCapMeta.success ? `成功 (${lastCapMeta.noticeChannel || 'NOTIFICATION'} · ${lastCapMeta.latencyMs || 0}ms)` : `失败 (${lastCapMeta.errorCode || 'FAILED'})`}
                               </div>
                             ) : null}
                             <div className="font-sans text-[9px] text-emerald-700 dark:text-emerald-400">
-                              隐私保护：已启用银行/支付/密码/验证码/锁屏窗口自动拦截；原图内存处理后即刻归零释放。
+                              隐私与合规保证：严禁 AI 自主链路调用录屏/共享；银行/密码/锁屏窗口自动拦截；原图内存处理后即刻归零释放。
                             </div>
                           </div>
 
@@ -991,12 +991,15 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                               {screenTestResult.success ? (
                                 <>
                                   <div className="font-bold">
-                                    识别完成（{screenTestResult.captureSource} · {screenTestResult.width}×{screenTestResult.height} · 耗时 {screenTestResult.latencyMs}ms · 提示：{screenTestResult.noticeShown ? screenTestResult.noticeChannel : '无'} · 原图已清除）
+                                    识别完成（{screenTestResult.captureSource} · {screenTestResult.width}×{screenTestResult.height} · 耗时 {screenTestResult.latencyMs}ms · 通知：{screenTestResult.noticeShown ? `${screenTestResult.noticeChannel}/${screenTestResult.noticeChannelId || 'v2'}` : '无'} · 原图已清除）
                                   </div>
-                                  <div>画面描述：{screenTestResult.description}</div>
+                                  <div>主画面：{screenTestResult.primaryContent || screenTestResult.description}</div>
                                   {screenTestResult.detectedText && (
                                     <div className="opacity-90">可见文字：{screenTestResult.detectedText}</div>
                                   )}
+                                  <div className="text-[9px] opacity-80 font-mono">
+                                    app={screenTestResult.appName || 'unknown'} · conf={typeof screenTestResult.confidence === 'number' ? screenTestResult.confidence.toFixed(2) : '0.78'} · obstruction={screenTestResult.obstruction || 'none'}
+                                  </div>
                                 </>
                               ) : (
                                 <div>
@@ -1015,20 +1018,20 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                               onClick={() => setShowManualFallback((prev) => !prev)}
                               className="w-full px-2.5 py-1.5 flex items-center justify-between text-left text-[10px] font-medium text-[#5B6B7C] dark:text-zinc-400 hover:bg-[#EAF7FF]/50 dark:hover:bg-zinc-800/50 cursor-pointer"
                             >
-                              <span>备用截图方式（仅限手动触发：MediaProjection）</span>
+                              <span>手动兼容诊断（仅用户主动按钮触发：MediaProjection）</span>
                               <span>{showManualFallback ? '收起 ▲' : '展开 ▼'}</span>
                             </button>
                             {showManualFallback && (
                               <div className="px-2.5 pb-2.5 pt-1 border-t border-[#D9EAF7] dark:border-zinc-800 space-y-1.5">
                                 <p className="text-[9px] text-[#5B6B7C] dark:text-zinc-400">
-                                  仅用于低版本兼容或手动排查：每次点击都会弹出系统“录制或共享屏幕”授权窗。AI 自主后台看屏绝不会自动调用此备用方案。
+                                  已与 AI 自主/后台链路物理隔离：仅当用户亲自点击下方诊断按钮才会调起系统“录制或共享屏幕”确认窗，AI 自主看屏绝不会调用或降级到此路径。
                                 </p>
                                 <PressableButton
                                   onClick={handleTestManualMediaProjectionFallback}
                                   disabled={isTestingManualFallback}
                                   className="px-2.5 py-1 rounded-lg bg-zinc-700 hover:bg-zinc-600 text-white font-semibold text-[10px] cursor-pointer disabled:opacity-60"
                                 >
-                                  {isTestingManualFallback ? '捕获中...' : '手动备用：MediaProjection / 浏览器单帧测试'}
+                                  {isTestingManualFallback ? '捕获中...' : '手动诊断：MediaProjection / 浏览器单帧测试'}
                                 </PressableButton>
                               </div>
                             )}
@@ -1055,11 +1058,11 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                             </div>
                             {screenViewLogs.length === 0 ? (
                               <div className="text-[9px] text-[#5B6B7C] dark:text-zinc-500 py-1">
-                                暂无屏幕查看记录（仅保存摘要与元信息，绝不记录原图、Base64 或隐私字段）。
+                                暂无屏幕查看记录（仅保存审计元信息与摘要，绝不记录原图、Base64 或隐私字段）。
                               </div>
                             ) : (
-                              <div className="max-h-40 overflow-y-auto space-y-1 pr-0.5">
-                                {screenViewLogs.slice(0, 15).map((log) => (
+                              <div className="max-h-48 overflow-y-auto space-y-1 pr-0.5">
+                                {screenViewLogs.slice(0, 20).map((log) => (
                                   <div
                                     key={log.id}
                                     className="p-1.5 rounded-lg bg-[#F7FBFF] dark:bg-zinc-950/70 border border-[#D9EAF7] dark:border-zinc-800/80 text-[9px] space-y-0.5"
@@ -1080,13 +1083,16 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                                     </div>
                                     <div className="flex items-center justify-between text-[#5B6B7C] dark:text-zinc-400 font-mono">
                                       <span>
-                                        {new Date(log.timestamp).toLocaleTimeString()} · 权限:{log.permission} · 提示:{log.noticeShown ? log.noticeChannel || '是' : '否'}
+                                        {new Date(log.timestamp).toLocaleTimeString()} · 权限:{log.permission} · 通知:{log.noticeShown ? log.noticeChannel || '是' : '否'}
                                       </span>
                                       <span>{log.latencyMs ? `${log.latencyMs}ms · ` : ''}原图已释放</span>
                                     </div>
-                                    {!log.success && log.errorMessage && (
+                                    <div className="text-[8px] font-mono text-[#5B6B7C]/80 dark:text-zinc-500 truncate">
+                                      源:{log.captureSource || log.source || '-'} · 入口:{log.callSite || '-'} · {log.isAutonomous ? '自主' : '手动'} · {log.buildVersion || '-'}
+                                    </div>
+                                    {!log.success && (log.failureReason || log.errorMessage) && (
                                       <div className="text-amber-700 dark:text-amber-300 truncate">
-                                        原因：{log.errorMessage}
+                                        原因：{log.failureReason || log.errorMessage}
                                       </div>
                                     )}
                                   </div>

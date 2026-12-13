@@ -435,12 +435,8 @@ class SystemCapabilityManager {
       this.statusMap['media_storage'] = 'GRANTED';
     }
 
-    // G. Screen capture
-    if (typeof navigator !== 'undefined' && navigator.mediaDevices && 'getDisplayMedia' in navigator.mediaDevices) {
-      this.statusMap['screen_capture'] = 'TEMPORARY';
-    } else {
-      this.statusMap['screen_capture'] = 'NEED_APK';
-    }
+    // G. Screen capture (AccessibilityService single-frame capture strictly requires Android 11+ APK)
+    this.statusMap['screen_capture'] = 'NEED_APK';
 
     // H. Background Execution
     if (typeof navigator !== 'undefined' && 'wakeLock' in navigator) {
@@ -531,13 +527,13 @@ class SystemCapabilityManager {
           this.statusMap['media_storage'] = 'GRANTED';
         }
       } else if (id === 'screen_capture') {
-        if (navigator.mediaDevices && (navigator.mediaDevices as any).getDisplayMedia) {
-          const stream = await (navigator.mediaDevices as any).getDisplayMedia({ video: true });
-          stream.getTracks().forEach((t: any) => t.stop());
-          this.statusMap['screen_capture'] = 'TEMPORARY';
-        } else {
-          this.statusMap['screen_capture'] = 'NEED_APK';
-        }
+        this.statusMap['screen_capture'] = 'NEED_APK';
+        this.notify();
+        return {
+          success: false,
+          status: 'NEED_APK',
+          error: '【单次屏幕查看】使用 Android 11+ 无障碍服务单帧截图，需安装 Android APK 后开启无障碍服务（禁止使用录屏或浏览器共享弹窗）。',
+        };
       } else if (id === 'background_execution') {
         if ('wakeLock' in navigator) {
           try {

@@ -268,10 +268,12 @@ class ActionExecutor {
           aiId,
           aiName,
           trigger,
+          triggerType: payload?.triggerType || 'action_executor_screen_view',
+          callSite: payload?.callSite || 'ActionExecutor.executeAction',
           reason: payload?.reason || trigger,
           intent: payload?.intent,
           reactionStyle: payload?.reactionStyle,
-          customPrompt: payload?.prompt,
+          focusHint: payload?.focusHint || payload?.prompt,
           source: payload?.source || 'AI动作调度-屏幕查看',
           isAutonomous: payload?.isAutonomous !== false,
           skipPermissionCheck: true,
@@ -284,15 +286,17 @@ class ActionExecutor {
             message: result.error || '单次屏幕查看与识别失败',
           };
         }
-        executionMessage = `已完成单次屏幕查看：${(result.description || '').slice(0, 60)}`;
+        executionMessage = `已完成单次屏幕查看：${(result.primaryContent || result.description || '').slice(0, 60)}`;
       } else if (actionId === 'app_time_limit') {
-        const pkg = String(payload?.packageName || '').trim();
-        const rule =
-          appTimeLimitStore.getConfig().rules.find((r) => r.packageName === pkg) ||
-          appTimeLimitStore.getConfig().rules[0];
-        if (!rule) {
-          throw new Error('尚未配置需要限时锁定的目标应用规则');
+        const monitored = appTimeLimitStore.getMonitoredPackages();
+        const pkg = String(payload?.packageName || '').trim() || monitored[0] || '';
+        if (!pkg) {
+          throw new Error('尚未在「应用使用监测」中勾选需要限时管控的目标应用');
         }
+        if (monitored.length > 0 && !monitored.includes(pkg)) {
+          throw new Error(`应用【${pkg}】不在「应用使用监测」已勾选名单中`);
+        }
+        const rule = appTimeLimitStore.buildRuntimeRule(pkg, String(payload?.appName || pkg));
         const ai = loadCharacters().find((c) => c.id === aiId) || {
           id: aiId,
           name: aiName,

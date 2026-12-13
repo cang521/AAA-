@@ -30,20 +30,21 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Manages visible user-facing notices ("{AI名} 正在偷看你 👀") and interactive
+ * Manages real Android OS system notifications ("{AI名} 正在偷看你 👀") and interactive
  * background ASK authorization notifications ("{AI名}想看一眼当前屏幕").
  *
  * Design guarantees:
- * - Dedicated channel "ai_screen_view_notice_v1" ("AI屏幕查看提示"), silent & non-vibrating.
- * - Heads-up importance so user always sees the notice on screen during single-frame capture.
- * - Falls back strictly to AiAccessibilityService overlay banner if OS notification is unavailable.
- * - Returns SCREEN_VIEW_NOTICE_UNAVAILABLE if NEITHER can be shown (silent capture is forbidden).
+ * - Dedicated OS notification channel "ai_screen_view_notice_v2" ("AI屏幕查看提示"), IMPORTANCE_HIGH, badge enabled.
+ * - NEVER falls back to Accessibility overlays, in-app modals, Toasts, or Web banners.
+ * - Returns NOTICE_PERMISSION_DENIED if POST_NOTIFICATIONS or channel v2 is disabled (silent capture is forbidden).
+ * - Provides retractHeadsUpBeforeCapture() so transient heads-up notification is dismissed before AccessibilityService.takeScreenshot().
  */
 public final class ScreenViewNoticeManager {
     private static final String TAG = "ScreenViewNoticeMgr";
 
-    public static final String NOTICE_CHANNEL_ID = "ai_screen_view_notice_v1";
+    public static final String NOTICE_CHANNEL_ID = "ai_screen_view_notice_v2";
     public static final String NOTICE_CHANNEL_NAME = "AI屏幕查看提示";
+    public static final String NOTICE_BODY_TEXT = "正在单次查看当前屏幕，不会保存原始截图";
     public static final String ASK_CHANNEL_ID = "ai_screen_view_ask_v1";
     public static final String ASK_CHANNEL_NAME = "AI屏幕查看授权询问";
 
@@ -56,25 +57,27 @@ public final class ScreenViewNoticeManager {
 
     public static final class NoticeResult {
         public final boolean shown;
-        public final String channelType; // "NOTIFICATION" | "ACCESSIBILITY_BANNER" | "NONE"
+        public final String channelType; // "NOTIFICATION" | "NONE"
+        public final String channelId;
         public final String noticeText;
         public final int notificationId;
         public final String errorCode;
 
-        private NoticeResult(boolean shown, String channelType, String noticeText, int notificationId, String errorCode) {
+        private NoticeResult(boolean shown, String channelType, String channelId, String noticeText, int notificationId, String errorCode) {
             this.shown = shown;
             this.channelType = channelType;
+            this.channelId = channelId;
             this.noticeText = noticeText;
             this.notificationId = notificationId;
             this.errorCode = errorCode;
         }
 
-        public static NoticeResult ok(String channelType, String noticeText, int notificationId) {
-            return new NoticeResult(true, channelType, noticeText, notificationId, null);
+        public static NoticeResult ok(String channelType, String channelId, String noticeText, int notificationId) {
+            return new NoticeResult(true, channelType, channelId, noticeText, notificationId, null);
         }
 
         public static NoticeResult unavailable(String errorCode) {
-            return new NoticeResult(false, "NONE", "", 0, errorCode);
+            return new NoticeResult(false, "NONE", NOTICE_CHANNEL_ID, "", 0, errorCode);
         }
     }
 
@@ -104,15 +107,30 @@ public final class ScreenViewNoticeManager {
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-                if (nm != null) {
-                    ensureChannels(nm);
-                    NotificationChannel ch = nm.getNotificationChannel(NOTICE_CHANNEL_ID);
-                    if (ch != null && ch.getImportance() == NotificationManager.IMPORTANCE_NONE) {
-                        return false;
-                    }
+                if (nm == null) {
+                    return false;
+                }
+                ensureChannels(nm);
+                NotificationChannel ch = nm.getNotificationChannel(NOTICE_CHANNEL_ID);
+                if (ch == null || ch.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+                    return false;
                 }
             }
             return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static boolean isNoticeChannelHighOrAbove(Context context) {
+        if (!areOsNotificationsAvailable(context)) return false;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true;
+        try {
+            NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return false;
+            ensureChannels(nm);
+            NotificationChannel ch = nm.getNotificationChannel(NOTICE_CHANNEL_ID);
+            return ch != null && ch.getImportance() >= NotificationManager.IMPORTANCE_DEFAULT;
         } catch (Throwable t) {
             return false;
         }
@@ -128,10 +146,10 @@ public final class ScreenViewNoticeManager {
                 NOTICE_CHANNEL_NAME,
                 NotificationManager.IMPORTANCE_HIGH
             );
-            noticeChannel.setDescription("当获得权限的 AI 查看当前屏幕单帧内容时显示短暂可见提醒");
+            noticeChannel.setDescription("当获得权限的 AI 单次查看当前屏幕内容时弹出系统横幅提醒");
             noticeChannel.setSound(null, null);
             noticeChannel.enableVibration(false);
-            noticeChannel.setShowBadge(false);
+            noticeChannel.setShowBadge(true);
             noticeChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
             nm.createNotificationChannel(noticeChannel);
         }
@@ -162,9 +180,9 @@ public final class ScreenViewNoticeManager {
     }
 
     /**
-     * Show the dynamic visible notice "{AI名} 正在偷看你 👀" for ~4000ms (auto-cancels).
-     * Never silently captures: falls back to Accessibility overlay only if OS notifications are disabled;
-     * if neither can render, returns SCREEN_VIEW_NOTICE_UNAVAILABLE.
+     * Show the mandatory real Android OS notification "{AI名} 正在偷看你 👀" via channel ai_screen_view_notice_v2.
+     * Strictly aborts with NOTICE_PERMISSION_DENIED if OS notifications or channel v2 are blocked.
+     * NEVER substitutes Accessibility overlay, Toast, or Web banner.
      */
     public static NoticeResult showViewingNotice(
         Context context,
@@ -177,76 +195,88 @@ public final class ScreenViewNoticeManager {
             return NoticeResult.unavailable(ScreenViewErrorCodes.SERVICE_UNAVAILABLE);
         }
 
+        if (!areOsNotificationsAvailable(context)) {
+            return NoticeResult.unavailable(ScreenViewErrorCodes.NOTICE_PERMISSION_DENIED);
+        }
+
         String displayAi = (aiName != null && !aiName.trim().isEmpty()) ? aiName.trim() : "AI好友";
         String safeAiId = (aiId != null && !aiId.trim().isEmpty()) ? aiId.trim() : "default";
         String noticeTitle = displayAi + " 正在偷看你 👀";
-        long safeDuration = Math.max(2_500L, Math.min(6_000L, durationMs > 0L ? durationMs : 4_000L));
+        long safeDuration = Math.max(1_500L, Math.min(6_000L, durationMs > 0L ? durationMs : 3_200L));
         int notificationId = stableNoticeIdForAi(safeAiId);
 
-        if (areOsNotificationsAvailable(context)) {
-            Bitmap avatarBmp = null;
-            try {
-                NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-                if (nm != null) {
-                    ensureChannels(nm);
-
-                    Intent tapIntent = new Intent(context, MainActivity.class);
-                    tapIntent.setAction(AndroidPermissionBridge.ACTION_OPEN_AI_CHAT);
-                    tapIntent.putExtra("action", AndroidPermissionBridge.ACTION_OPEN_AI_CHAT);
-                    tapIntent.putExtra("aiId", safeAiId);
-                    tapIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-
-                    int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        piFlags |= PendingIntent.FLAG_IMMUTABLE;
-                    }
-                    PendingIntent tapPendingIntent = PendingIntent.getActivity(
-                        context,
-                        notificationId,
-                        tapIntent,
-                        piFlags
-                    );
-
-                    NotificationCompat.Builder builder = new NotificationCompat.Builder(context, NOTICE_CHANNEL_ID)
-                        .setSmallIcon(context.getApplicationInfo().icon)
-                        .setContentTitle(noticeTitle)
-                        .setContentText("单次查看当前画面中 · 不保存原始截图")
-                        .setPriority(NotificationCompat.PRIORITY_HIGH)
-                        .setCategory(NotificationCompat.CATEGORY_STATUS)
-                        .setAutoCancel(true)
-                        .setOngoing(false)
-                        .setSilent(true)
-                        .setTimeoutAfter(safeDuration)
-                        .setContentIntent(tapPendingIntent);
-
-                    avatarBmp = decodeAvatarThumbnail(avatarDataUrl);
-                    if (avatarBmp != null) {
-                        builder.setLargeIcon(avatarBmp);
-                    }
-
-                    nm.notify(notificationId, builder.build());
-                    scheduleAutoCancel(context.getApplicationContext(), notificationId, safeDuration);
-                    return NoticeResult.ok("NOTIFICATION", noticeTitle, notificationId);
+        Bitmap avatarBmp = null;
+        try {
+            NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) {
+                return NoticeResult.unavailable(ScreenViewErrorCodes.NOTICE_PERMISSION_DENIED);
+            }
+            ensureChannels(nm);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel ch = nm.getNotificationChannel(NOTICE_CHANNEL_ID);
+                if (ch == null || ch.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+                    return NoticeResult.unavailable(ScreenViewErrorCodes.NOTICE_PERMISSION_DENIED);
                 }
-            } catch (Throwable t) {
-                Log.w(TAG, "showViewingNotice OS notification failed: " + t.getClass().getSimpleName());
-            } finally {
-                if (avatarBmp != null && !avatarBmp.isRecycled()) {
-                    try {
-                        avatarBmp.recycle();
-                    } catch (Throwable ignored) {
-                    }
+            }
+
+            Intent tapIntent = new Intent(context, MainActivity.class);
+            tapIntent.setAction(AndroidPermissionBridge.ACTION_OPEN_AI_CHAT);
+            tapIntent.putExtra("action", AndroidPermissionBridge.ACTION_OPEN_AI_CHAT);
+            tapIntent.putExtra("aiId", safeAiId);
+            tapIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                piFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent tapPendingIntent = PendingIntent.getActivity(
+                context,
+                notificationId,
+                tapIntent,
+                piFlags
+            );
+
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(context, NOTICE_CHANNEL_ID)
+                .setSmallIcon(context.getApplicationInfo().icon)
+                .setContentTitle(noticeTitle)
+                .setContentText(NOTICE_BODY_TEXT)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_STATUS)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setAutoCancel(true)
+                .setOngoing(false)
+                .setSilent(true)
+                .setTimeoutAfter(safeDuration)
+                .setContentIntent(tapPendingIntent);
+
+            avatarBmp = decodeAvatarThumbnail(avatarDataUrl);
+            if (avatarBmp != null) {
+                builder.setLargeIcon(avatarBmp);
+            }
+
+            nm.notify(notificationId, builder.build());
+            scheduleAutoCancel(context.getApplicationContext(), notificationId, safeDuration);
+            return NoticeResult.ok("NOTIFICATION", NOTICE_CHANNEL_ID, noticeTitle, notificationId);
+        } catch (Throwable t) {
+            Log.w(TAG, "showViewingNotice OS notification failed: " + t.getClass().getSimpleName());
+            return NoticeResult.unavailable(ScreenViewErrorCodes.SCREEN_VIEW_NOTICE_UNAVAILABLE);
+        } finally {
+            if (avatarBmp != null && !avatarBmp.isRecycled()) {
+                try {
+                    avatarBmp.recycle();
+                } catch (Throwable ignored) {
                 }
             }
         }
+    }
 
-        // Strict fallback: compact non-blocking Accessibility overlay banner
-        if (AiAccessibilityService.isRunning()
-            && AiAccessibilityService.showAccessibilityFallbackNotice(noticeTitle, safeDuration)) {
-            return NoticeResult.ok("ACCESSIBILITY_BANNER", noticeTitle, notificationId);
-        }
-
-        return NoticeResult.unavailable(ScreenViewErrorCodes.SCREEN_VIEW_NOTICE_UNAVAILABLE);
+    /**
+     * Dismisses the transient viewing heads-up notification right before takeScreenshot()
+     * so the notification banner itself is NOT captured into the single-frame screenshot.
+     */
+    public static void retractHeadsUpBeforeCapture(Context context, String aiId) {
+        if (context == null) return;
+        cancelViewingNotice(context, aiId);
     }
 
     public static void cancelViewingNotice(Context context, String aiId) {

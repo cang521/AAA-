@@ -1,155 +1,179 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Lock,
   Unlock,
-  Plus,
-  Trash2,
   RefreshCw,
   ShieldCheck,
   AlertTriangle,
   Play,
   ExternalLink,
-  Smartphone,
   Clock,
+  Activity,
+  Sliders,
+  ListChecks,
+  Terminal,
+  Sparkles,
 } from 'lucide-react';
 import {
   appTimeLimitStore,
   AppTimeLimitConfig,
   ActiveAppLock,
+  subscribeAppUsageMonitoringConfig,
+  getAppUsageMonitoringConfig,
 } from '../../../lib/agent/AppTimeLimitStore';
 import { appLockManager } from '../../../lib/agent/AppLockManager';
 import {
   androidPermissionBridgeClient,
-  InstalledAppInfo,
   NativeAppLockDiagnostics,
 } from '../../../lib/agent/AndroidPermissionBridgeClient';
+import { permissionManager } from '../../../lib/agent/PermissionManager';
 import { loadCharacters } from '../../../lib/storage';
-import { AiCharacter } from '../../../types';
+import { AiCharacter, AppUsageMonitoringConfig } from '../../../types';
 import { PressableButton, ElasticToggle } from '../../ui/interaction';
 import { StableTextInput } from '../../common/StableTextInput';
 
 interface AppLockSettingsViewProps {
   onBack: () => void;
+  onOpenUsageStats?: () => void;
 }
 
-export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({ onBack }) => {
+function formatTimeShort(ts?: number): string {
+  if (!ts || ts <= 0) return '--';
+  try {
+    const d = new Date(ts);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(
+      d.getSeconds()
+    ).padStart(2, '0')}`;
+  } catch {
+    return '--';
+  }
+}
+
+export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
+  onBack,
+  onOpenUsageStats,
+}) => {
   const [config, setConfig] = useState<AppTimeLimitConfig>(() => appTimeLimitStore.getConfig());
-  const [activeLocks, setActiveLocks] = useState<ActiveAppLock[]>(() => appTimeLimitStore.getActiveLocks());
+  const [usageConfig, setUsageConfig] = useState<AppUsageMonitoringConfig>(() =>
+    getAppUsageMonitoringConfig()
+  );
+  const [activeLocks, setActiveLocks] = useState<ActiveAppLock[]>(() =>
+    appTimeLimitStore.getActiveLocks()
+  );
   const [nativeDiag, setNativeDiag] = useState<NativeAppLockDiagnostics | null>(null);
-  const [installedApps, setInstalledApps] = useState<InstalledAppInfo[]>([]);
   const [characters, setCharacters] = useState<AiCharacter[]>(() => loadCharacters());
   const [toastMsg, setToastMsg] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [isTestingLock, setIsTestingLock] = useState(false);
+  const [isTestingVisual, setIsTestingVisual] = useState(false);
+  const [isSimulatingThreshold, setIsSimulatingThreshold] = useState(false);
 
-  // Rule form state
-  const [packageName, setPackageName] = useState('');
-  const [appName, setAppName] = useState('');
-  const [thresholdMinutes, setThresholdMinutes] = useState('30');
-  const [graceSeconds, setGraceSeconds] = useState('45');
-  const [lockDurationMinutes, setLockDurationMinutes] = useState('15');
-  const [earlyUnlockAllowed, setEarlyUnlockAllowed] = useState(true);
-  const [emergencyExitEnabled, setEmergencyExitEnabled] = useState(true);
-  const [emergencyPin, setEmergencyPin] = useState('');
+  // Global rule form state
+  const [thresholdMinutes, setThresholdMinutes] = useState(() =>
+    String(appTimeLimitStore.getGlobalRule().thresholdMinutes)
+  );
+  const [graceSeconds, setGraceSeconds] = useState(() =>
+    String(appTimeLimitStore.getGlobalRule().graceSeconds)
+  );
+  const [lockDurationMinutes, setLockDurationMinutes] = useState(() =>
+    String(appTimeLimitStore.getGlobalRule().lockDurationMinutes)
+  );
+  const [earlyUnlockAllowed, setEarlyUnlockAllowed] = useState(
+    () => appTimeLimitStore.getGlobalRule().earlyUnlockAllowed
+  );
+  const [emergencyExitEnabled, setEmergencyExitEnabled] = useState(
+    () => appTimeLimitStore.getGlobalRule().emergencyExitEnabled
+  );
+  const [emergencyPin, setEmergencyPin] = useState(
+    () => appTimeLimitStore.getGlobalRule().emergencyPin || ''
+  );
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
-    setTimeout(() => setToastMsg(''), 3200);
+    setTimeout(() => setToastMsg(''), 3600);
   };
 
-  const refreshAll = async () => {
+  const refreshDiagnostics = async () => {
     setIsRefreshing(true);
     try {
-      const [diag, appsRes] = await Promise.all([
-        androidPermissionBridgeClient.getNativeAppLockStatus(),
-        androidPermissionBridgeClient.getInstalledLaunchableApps(),
-      ]);
+      const diag = await androidPermissionBridgeClient.getNativeAppLockStatus();
       setNativeDiag(diag);
-      if (appsRes.success && Array.isArray(appsRes.apps)) {
-        setInstalledApps(appsRes.apps);
-      }
     } finally {
       setIsRefreshing(false);
     }
   };
 
+  const lastGlobalRuleJsonRef = React.useRef<string>('');
+
   useEffect(() => {
     setCharacters(loadCharacters());
-    const unsub = appTimeLimitStore.subscribe((snap) => {
+    const unsubStore = appTimeLimitStore.subscribe((snap) => {
       setConfig(snap.config);
       setActiveLocks(snap.activeLocks);
+      const serialized = JSON.stringify(snap.config.globalRule);
+      if (serialized !== lastGlobalRuleJsonRef.current) {
+        lastGlobalRuleJsonRef.current = serialized;
+        setThresholdMinutes(String(snap.config.globalRule.thresholdMinutes));
+        setGraceSeconds(String(snap.config.globalRule.graceSeconds));
+        setLockDurationMinutes(String(snap.config.globalRule.lockDurationMinutes));
+        setEarlyUnlockAllowed(snap.config.globalRule.earlyUnlockAllowed);
+        setEmergencyExitEnabled(snap.config.globalRule.emergencyExitEnabled);
+        setEmergencyPin(snap.config.globalRule.emergencyPin || '');
+      }
     });
-    void refreshAll();
+    const unsubUsage = subscribeAppUsageMonitoringConfig((cfg) => {
+      setUsageConfig(cfg);
+    });
+    void refreshDiagnostics();
+
     const timer = setInterval(() => {
       setActiveLocks(appTimeLimitStore.getActiveLocks());
-    }, 1000);
+      if (androidPermissionBridgeClient.isNativeAndroid()) {
+        void androidPermissionBridgeClient.getNativeAppLockStatus().then(setNativeDiag);
+      }
+    }, 2500);
+
     return () => {
-      unsub();
+      unsubStore();
+      unsubUsage();
       clearInterval(timer);
     };
   }, []);
 
-  const handleSaveRule = async () => {
-    const pkg = packageName.trim();
-    const name = appName.trim() || pkg;
-    if (!pkg || !name) {
-      showToast('请选择或填写目标应用包名与应用名称');
-      return;
-    }
-    const matchedIcon = installedApps.find((a) => a.packageName === pkg)?.iconDataUrl;
-    await appTimeLimitStore.createOrUpdateRule({
-      packageName: pkg,
-      appName: name,
-      iconDataUrl: matchedIcon,
+  const handleSaveGlobalRule = async () => {
+    const saved = await appTimeLimitStore.updateGlobalRule({
       thresholdMinutes: Math.max(1, parseInt(thresholdMinutes, 10) || 30),
       graceSeconds: Math.max(10, parseInt(graceSeconds, 10) || 45),
       lockDurationMinutes: Math.max(1, parseInt(lockDurationMinutes, 10) || 15),
       earlyUnlockAllowed,
       emergencyExitEnabled,
-      emergencyPin,
-      enabled: true,
+      emergencyPin: emergencyPin.trim(),
     });
-    setPackageName('');
-    setAppName('');
-    showToast(`已保存并同步【${name}】限时锁定规则`);
+    showToast(
+      `已保存全局规则：阈值 ${saved.thresholdMinutes} 分钟 / 宽限 ${saved.graceSeconds} 秒 / 锁定 ${saved.lockDurationMinutes} 分钟`
+    );
+    void refreshDiagnostics();
   };
 
-  const handleTriggerPreviewLock = async (ruleId?: string) => {
-    setIsTestingLock(true);
+  const handleVisualTest = async () => {
+    setIsTestingVisual(true);
     try {
-      const rule = ruleId
-        ? config.rules.find((r) => r.id === ruleId)
-        : config.rules[0] || {
-            id: 'preview_rule',
-            packageName: packageName.trim() || 'com.ss.android.ugc.aweme',
-            appName: appName.trim() || '测试短视频应用',
-            thresholdMinutes: Math.max(1, parseInt(thresholdMinutes, 10) || 30),
-            graceSeconds: 45,
-            lockDurationMinutes: Math.max(1, parseInt(lockDurationMinutes, 10) || 10),
-            earlyUnlockAllowed: true,
-            emergencyExitEnabled: true,
-            emergencyPin: emergencyPin.trim(),
-            enabled: true,
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-          };
-
-      if (!rule) return;
-      const ai =
-        characters.find((c) => config.allowedAiIds.includes(c.id)) ||
-        characters[0] || {
-          id: 'default_ai',
-          name: 'AI 管理员',
-          avatar: '',
-          wxid: 'ai_admin',
-          persona: '细心关心用户休息的好友',
-        };
-
-      await appLockManager.activateLockNow(rule, ai as AiCharacter, rule.thresholdMinutes, true);
-      showToast(`已触发【${rule.appName}】锁定卡片与约 4 秒入场动画`);
+      const res = await appLockManager.triggerVisualTestOverlay();
+      showToast(res.message);
+      void refreshDiagnostics();
     } finally {
-      setIsTestingLock(false);
+      setIsTestingVisual(false);
+    }
+  };
+
+  const handleSimulateThreshold = async () => {
+    setIsSimulatingThreshold(true);
+    try {
+      const res = await appLockManager.simulateThresholdFlow();
+      showToast(res.message || (res.success ? '已触发模拟达到使用阈值流程' : '模拟触发未通过前置检查'));
+      void refreshDiagnostics();
+    } finally {
+      setIsSimulatingThreshold(false);
     }
   };
 
@@ -159,6 +183,24 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({ onBack
     const s = sec % 60;
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
+
+  const formatElapsed = (secs?: number) => {
+    const total = Math.max(0, Math.floor(secs || 0));
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `${m}分${String(s).padStart(2, '0')}秒`;
+  };
+
+  const getPermLabel = (aiId: string) => {
+    const lv = permissionManager.getAiConfig(aiId)?.permissions?.app_time_limit || 'ASK';
+    if (lv === 'ALLOW') return '允许';
+    if (lv === 'DENY') return '禁止';
+    return '询问';
+  };
+
+  const logsNewestFirst = Array.isArray(nativeDiag?.logs)
+    ? [...nativeDiag.logs].reverse().slice(0, 40)
+    : [];
 
   return (
     <div className="relative w-full h-full flex flex-col bg-white dark:bg-zinc-950 text-[#243040] dark:text-white font-sans overflow-hidden select-none">
@@ -186,13 +228,13 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({ onBack
           <div>
             <h2 className="text-sm font-bold leading-tight">AI 限时锁屏与防沉迷</h2>
             <p className="text-[10px] text-[#5B6B7C] dark:text-zinc-400 leading-tight">
-              独立于悬浮气泡 · 超时提醒后锁屏
+              Android 原生后台监测 · 全屏锁层与矢量锁扣
             </p>
           </div>
         </div>
 
         <PressableButton
-          onClick={refreshAll}
+          onClick={() => void refreshDiagnostics()}
           expandHitArea
           className="p-1.5 rounded-xl text-[#5B6B7C] dark:text-zinc-400 hover:bg-[#F3FAFF] dark:hover:bg-zinc-800 cursor-pointer"
         >
@@ -207,7 +249,7 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({ onBack
             <div>
               <h3 className="font-bold">启用 AI 指定应用限时锁定</h3>
               <p className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">
-                达到阈值后先发聊天警告并倒数宽限期，继续使用则锁定指定时长。
+                完全由 Android 原生后台监测并触发提醒、宽限倒数与全屏锁定，不依赖小手机常驻前台。
               </p>
             </div>
             <ElasticToggle
@@ -227,9 +269,9 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({ onBack
               )}
               {nativeDiag?.isNativeAndroid
                 ? nativeDiag.canDisplayOverlay
-                  ? `原生锁屏遮罩已就绪 (${nativeDiag.accessibilityRunning ? '无障碍覆盖' : '悬浮窗覆盖'})`
-                  : '原生锁屏遮罩未就绪：需开启无障碍服务或悬浮窗权限'
-                : 'Web 预览环境：支持在应用内完整体验锁屏卡片与约 4 秒动画'}
+                  ? `原生全屏锁层已就绪 (${nativeDiag.accessibilityRunning ? '无障碍全屏覆盖' : '悬浮窗全屏覆盖'})`
+                  : '原生全屏锁层未就绪：请先开启无障碍服务或悬浮窗权限'
+                : 'Web 预览环境：已启用全屏矢量锁层预览与流程仿真'}
             </span>
             {nativeDiag?.isNativeAndroid && !nativeDiag.canDisplayOverlay && (
               <div className="flex gap-1.5">
@@ -251,138 +293,66 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({ onBack
           </div>
         </div>
 
-        {/* Allowed AI Managers */}
-        <div className="p-3 rounded-2xl bg-white dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800 space-y-2 text-xs">
-          <div className="flex items-center justify-between">
-            <span className="font-bold">允许执行限时锁定的 AI 管理员</span>
-            <span className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">
-              {config.allowedAiIds.length === 0 ? '未限定（按角色独立权限匹配）' : `已选 ${config.allowedAiIds.length} 位`}
-            </span>
-          </div>
-          <div className="flex gap-1.5 flex-wrap">
-            {characters.map((c) => {
-              const selected = config.allowedAiIds.includes(c.id);
-              return (
-                <button
-                  key={c.id}
-                  onClick={() => void appTimeLimitStore.toggleAllowedAi(c.id, !selected)}
-                  className={`px-2.5 py-1 rounded-xl border text-[11px] cursor-pointer transition ${
-                    selected
-                      ? 'bg-[#EAF7FF] dark:bg-indigo-600/25 border-[#59B6E8] dark:border-indigo-500 text-[#0369A1] dark:text-indigo-200 font-bold'
-                      : 'bg-[#F3FAFF] dark:bg-zinc-800 border-[#D9EAF7] dark:border-zinc-700 text-[#5B6B7C] dark:text-zinc-300'
-                  }`}
-                >
-                  {c.name}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Active Locks Section */}
-        {activeLocks.length > 0 && (
-          <div className="space-y-2">
-            <h3 className="px-1 text-[11px] font-bold text-[#5B6B7C] dark:text-zinc-400">
-              正在生效中的限时锁定 ({activeLocks.length})
-            </h3>
-            {activeLocks.map((lock) => (
-              <div
-                key={lock.lockId}
-                className="p-3 rounded-2xl bg-[#FEF3C7]/40 dark:bg-amber-500/10 border border-[#FDE68A] dark:border-amber-500/30 space-y-2 text-xs"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <div className="font-bold">
-                      {lock.targetAppName} · 管理员 {lock.aiName}
-                    </div>
-                    <div className="text-[10px] font-mono text-[#B45309] dark:text-amber-300 flex items-center gap-1 mt-0.5">
-                      <Clock className="w-3 h-3" />
-                      剩余 {formatRemaining(lock.lockEndTime)}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <PressableButton
-                      onClick={() => appLockManager.showInAppLockPreview(lock)}
-                      className="px-2.5 py-1 rounded-xl bg-white dark:bg-zinc-800 border border-[#D9EAF7] dark:border-zinc-700 text-[11px] font-bold cursor-pointer"
-                    >
-                      查看卡片
-                    </PressableButton>
-                    <PressableButton
-                      onClick={() => void appLockManager.handleLockExpiredOrEarlyUnlock(lock.lockId, '管理员已手动提前解除锁定...')}
-                      className="px-2.5 py-1 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                    >
-                      <Unlock className="w-3 h-3" />
-                      <span>提前解锁</span>
-                    </PressableButton>
-                  </div>
-                </div>
-                <p className="text-[11px] text-[#5B6B7C] dark:text-zinc-300">{lock.reason}</p>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* Add New App Time Limit Rule */}
+        {/* Single Unified Monitored App List Card (No duplicate picker!) */}
         <div className="p-3.5 rounded-2xl bg-white dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800 space-y-2.5 text-xs">
-          <div className="flex items-center justify-between">
-            <h3 className="font-bold flex items-center gap-1.5">
-              <Plus className="w-4 h-4 text-[#59B6E8] dark:text-indigo-400" />
-              <span>添加 / 更新应用限时规则</span>
-            </h3>
-            <PressableButton
-              onClick={() => void handleTriggerPreviewLock()}
-              disabled={isTestingLock}
-              className="px-2.5 py-1 rounded-xl bg-[#EAF7FF] dark:bg-indigo-500/20 text-[#0369A1] dark:text-indigo-300 border border-[#9DD8F5] dark:border-indigo-500/30 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
-            >
-              <Play className="w-3 h-3" />
-              <span>{isTestingLock ? '生成理由中...' : '测试锁屏与4秒动画'}</span>
-            </PressableButton>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ListChecks className="w-4 h-4 text-[#59B6E8] dark:text-sky-400 shrink-0" />
+              <div>
+                <div className="font-bold">
+                  当前受管控APP：{usageConfig.monitoredPackages.length}个
+                </div>
+                <div className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">
+                  名单来源：应用使用监测
+                </div>
+              </div>
+            </div>
+            {onOpenUsageStats && (
+              <PressableButton
+                onClick={onOpenUsageStats}
+                className="px-3 py-1.5 rounded-xl bg-[#EAF7FF] hover:bg-[#D8F0FF] dark:bg-sky-500/20 dark:hover:bg-sky-500/30 text-[#0369A1] dark:text-sky-300 border border-[#9DD8F5] dark:border-sky-500/35 text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+              >
+                <span>前往管理监测名单</span>
+                <ExternalLink className="w-3 h-3" />
+              </PressableButton>
+            )}
           </div>
 
-          {installedApps.length > 0 && (
-            <div className="space-y-1">
-              <label className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">快速选择手机已安装应用：</label>
-              <div className="flex gap-1.5 overflow-x-auto pb-1 scrollbar-none">
-                {installedApps.slice(0, 20).map((app) => (
-                  <button
-                    key={app.packageName}
-                    onClick={() => {
-                      setPackageName(app.packageName);
-                      setAppName(app.appName);
-                    }}
-                    className={`px-2 py-1 rounded-xl border text-[10px] shrink-0 flex items-center gap-1 cursor-pointer ${
-                      packageName === app.packageName
-                        ? 'bg-[#EAF7FF] dark:bg-indigo-600/30 border-[#59B6E8] font-bold'
-                        : 'bg-[#F7FBFF] dark:bg-zinc-800 border-[#D9EAF7] dark:border-zinc-700'
-                    }`}
-                  >
-                    <Smartphone className="w-3 h-3" />
-                    <span>{app.appName}</span>
-                  </button>
-                ))}
-              </div>
+          {!usageConfig.enabled && (
+            <div className="px-2.5 py-2 rounded-xl bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/30 text-[11px] text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>「应用使用监测」总开关已关闭，请前往监测页面开启后再使用后台限时锁定。</span>
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-2">
-            <div className="space-y-1">
-              <label className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">应用名称</label>
-              <StableTextInput
-                value={appName}
-                onValueChange={setAppName}
-                placeholder="例如：抖音 / 哔哩哔哩"
-                className="w-full px-2.5 py-1.5 rounded-xl bg-[#F7FBFF] dark:bg-zinc-950 border border-[#D9EAF7] dark:border-zinc-800 text-xs"
-              />
+          {usageConfig.monitoredPackages.length === 0 ? (
+            <div className="px-3 py-2.5 rounded-xl bg-[#F7FBFF] dark:bg-zinc-950 border border-[#D9EAF7] dark:border-zinc-800 text-[11px] text-[#5B6B7C] dark:text-zinc-400">
+              尚未勾选任何受管控 APP，所有规则复用「应用使用监测」中勾选的监测名单。
             </div>
-            <div className="space-y-1">
-              <label className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">Android 包名</label>
-              <StableTextInput
-                value={packageName}
-                onValueChange={setPackageName}
-                placeholder="com.ss.android.ugc.aweme"
-                className="w-full px-2.5 py-1.5 rounded-xl bg-[#F7FBFF] dark:bg-zinc-950 border border-[#D9EAF7] dark:border-zinc-800 text-xs font-mono"
-              />
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {usageConfig.monitoredPackages.map((pkg) => (
+                <span
+                  key={pkg}
+                  className="px-2 py-1 rounded-lg bg-[#F3FAFF] dark:bg-zinc-800 border border-[#D9EAF7] dark:border-zinc-700 text-[10px] font-mono text-[#334155] dark:text-zinc-300"
+                >
+                  {pkg}
+                </span>
+              ))}
             </div>
+          )}
+        </div>
+
+        {/* Global Threshold & Lock Parameters */}
+        <div className="p-3.5 rounded-2xl bg-white dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800 space-y-2.5 text-xs">
+          <div className="flex items-center justify-between">
+            <h3 className="font-bold flex items-center gap-1.5">
+              <Sliders className="w-4 h-4 text-[#59B6E8] dark:text-sky-400" />
+              <span>全局限时触发与锁定参数</span>
+            </h3>
+            <span className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">
+              适用于所有受管控 APP
+            </span>
           </div>
 
           <div className="grid grid-cols-3 gap-2">
@@ -422,7 +392,7 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({ onBack
                 onChange={setEarlyUnlockAllowed}
                 accent="sky"
                 size="sm"
-                ariaLabel="允许AI或管理员提前解锁"
+                ariaLabel="允许提前解锁"
               />
               <span>允许提前解锁</span>
             </label>
@@ -440,7 +410,9 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({ onBack
 
           {emergencyExitEnabled && (
             <div className="space-y-1">
-              <label className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">紧急退出 PIN（留空则仅二次确认）</label>
+              <label className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">
+                紧急退出 PIN（留空则仅二次确认）
+              </label>
               <StableTextInput
                 value={emergencyPin}
                 onValueChange={setEmergencyPin}
@@ -451,66 +423,235 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({ onBack
           )}
 
           <PressableButton
-            onClick={() => void handleSaveRule()}
+            onClick={() => void handleSaveGlobalRule()}
             withRipple
             rippleTone="light"
-            className="w-full py-2 rounded-xl bg-[#59B6E8] hover:bg-[#40A4DC] dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white font-bold text-xs cursor-pointer"
+            className="w-full py-2 rounded-xl bg-[#59B6E8] hover:bg-[#40A4DC] dark:bg-sky-600 dark:hover:bg-sky-500 text-white font-bold text-xs cursor-pointer"
           >
-            保存并同步应用限时规则
+            保存并同步全局限时规则
           </PressableButton>
         </div>
 
-        {/* Saved Rules List */}
-        <div className="space-y-2">
-          <div className="px-1 text-[11px] font-bold text-[#5B6B7C] dark:text-zinc-400">
-            已配置的指定应用限时规则 ({config.rules.length})
+        {/* Allowed AI Managers */}
+        <div className="p-3 rounded-2xl bg-white dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800 space-y-2 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-bold">允许执行限时锁定的 AI 管理员</span>
+            <span className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">
+              {config.allowedAiIds.length === 0
+                ? '未限定（按角色独立权限匹配）'
+                : `已选 ${config.allowedAiIds.length} 位`}
+            </span>
           </div>
-          {config.rules.length === 0 ? (
-            <div className="p-5 rounded-2xl bg-[#F7FBFF] dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800 text-center text-xs text-[#5B6B7C] dark:text-zinc-400">
-              尚未添加限制应用，请在上方选择已安装应用或输入包名添加。
-            </div>
-          ) : (
-            config.rules.map((rule) => (
+          <div className="flex gap-1.5 flex-wrap">
+            {characters.map((c) => {
+              const selected = config.allowedAiIds.includes(c.id);
+              const permLabel = getPermLabel(c.id);
+              return (
+                <button
+                  key={c.id}
+                  onClick={() => void appTimeLimitStore.toggleAllowedAi(c.id, !selected)}
+                  className={`px-2.5 py-1 rounded-xl border text-[11px] cursor-pointer transition flex items-center gap-1 ${
+                    selected
+                      ? 'bg-[#EAF7FF] dark:bg-sky-600/25 border-[#59B6E8] dark:border-sky-500 text-[#0369A1] dark:text-sky-200 font-bold'
+                      : 'bg-[#F3FAFF] dark:bg-zinc-800 border-[#D9EAF7] dark:border-zinc-700 text-[#5B6B7C] dark:text-zinc-300'
+                  }`}
+                >
+                  <span>{c.name}</span>
+                  <span className="text-[9px] opacity-75">({permLabel})</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Split Manual Testing Section (Visual Test vs Real Threshold Simulation) */}
+        <div className="p-3.5 rounded-2xl bg-[#F7FBFF] dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800 space-y-2.5 text-xs">
+          <h3 className="font-bold flex items-center gap-1.5">
+            <Sparkles className="w-4 h-4 text-[#59B6E8] dark:text-sky-400" />
+            <span>分项手动测试工具</span>
+          </h3>
+          <p className="text-[10px] text-[#5B6B7C] dark:text-zinc-400 leading-relaxed">
+            两项测试互不干扰：「测试全屏锁层与动画」仅演示矢量锁扣闭合/解锁动画与不透明遮罩；「模拟达到使用阈值」完整走真实监测名单、AI权限与ASK、提醒文案、宽限期倒数与锁屏链路。
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            <PressableButton
+              onClick={() => void handleVisualTest()}
+              disabled={isTestingVisual}
+              className="py-2.5 px-2.5 rounded-xl bg-white dark:bg-zinc-800 border border-[#9DD8F5] dark:border-sky-500/35 text-[#0369A1] dark:text-sky-300 font-bold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>{isTestingVisual ? '展示中...' : '测试全屏锁层与动画'}</span>
+            </PressableButton>
+
+            <PressableButton
+              onClick={() => void handleSimulateThreshold()}
+              disabled={isSimulatingThreshold}
+              withRipple
+              rippleTone="light"
+              className="py-2.5 px-2.5 rounded-xl bg-[#0EA5E9] hover:bg-[#0284C7] dark:bg-sky-600 dark:hover:bg-sky-500 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5 shrink-0" />
+              <span>{isSimulatingThreshold ? '触发中...' : '模拟达到使用阈值'}</span>
+            </PressableButton>
+          </div>
+        </div>
+
+        {/* Active Locks Section */}
+        {activeLocks.length > 0 && (
+          <div className="space-y-2">
+            <h3 className="px-1 text-[11px] font-bold text-[#5B6B7C] dark:text-zinc-400">
+              正在生效中的限时锁定 ({activeLocks.length})
+            </h3>
+            {activeLocks.map((lock) => (
               <div
-                key={rule.id}
-                className="p-3 rounded-2xl bg-white dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800 space-y-2 shadow-2xs"
+                key={lock.lockId}
+                className="p-3 rounded-2xl bg-[#FEF3C7]/40 dark:bg-amber-500/10 border border-[#FDE68A] dark:border-amber-500/30 space-y-2 text-xs"
               >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-bold">{rule.appName}</div>
-                    <div className="text-[10px] font-mono text-[#5B6B7C] dark:text-zinc-400 truncate">
-                      {rule.packageName}
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold">
+                      {lock.targetAppName} · 管理员 {lock.aiName}
+                    </div>
+                    <div className="text-[10px] font-mono text-[#B45309] dark:text-amber-300 flex items-center gap-1 mt-0.5">
+                      <Clock className="w-3 h-3" />
+                      剩余 {formatRemaining(lock.lockEndTime)}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      onClick={() => void handleTriggerPreviewLock(rule.id)}
-                      className="px-2 py-1 rounded-lg bg-[#EAF7FF] dark:bg-indigo-500/20 text-[#0369A1] dark:text-indigo-300 text-[10px] font-bold cursor-pointer"
+                  <div className="flex items-center gap-1.5">
+                    <PressableButton
+                      onClick={() => appLockManager.showInAppLockPreview(lock)}
+                      className="px-2.5 py-1 rounded-xl bg-white dark:bg-zinc-800 border border-[#D9EAF7] dark:border-zinc-700 text-[11px] font-bold cursor-pointer"
                     >
-                      立即测试锁定
-                    </button>
-                    <ElasticToggle
-                      checked={rule.enabled}
-                      onChange={(v) => void appTimeLimitStore.toggleRule(rule.id, v)}
-                      accent="sky"
-                      size="sm"
-                      ariaLabel="启用该应用限时规则"
-                    />
-                    <button
-                      onClick={() => void appTimeLimitStore.deleteRule(rule.id)}
-                      className="p-1 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/15 cursor-pointer"
+                      查看锁层
+                    </PressableButton>
+                    <PressableButton
+                      onClick={() =>
+                        void appLockManager.handleLockExpiredOrEarlyUnlock(
+                          lock.lockId,
+                          '管理员已手动提前解除锁定...'
+                        )
+                      }
+                      className="px-2.5 py-1 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                      <Unlock className="w-3 h-3" />
+                      <span>提前解锁</span>
+                    </PressableButton>
                   </div>
                 </div>
-                <div className="text-[10px] text-[#5B6B7C] dark:text-zinc-400 flex items-center gap-3 font-mono">
-                  <span>阈值 {rule.thresholdMinutes}m</span>
-                  <span>宽限 {rule.graceSeconds}s</span>
-                  <span>锁定 {rule.lockDurationMinutes}m</span>
-                </div>
+                <p className="text-[11px] text-[#5B6B7C] dark:text-zinc-300">{lock.reason}</p>
               </div>
-            ))
+            ))}
+          </div>
+        )}
+
+        {/* Real-Time Native Diagnostics Panel */}
+        <div className="p-3.5 rounded-2xl bg-white dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800 space-y-2.5 text-xs">
+          <div className="flex items-center justify-between">
+            <h3 className="font-bold flex items-center gap-1.5">
+              <Activity className="w-4 h-4 text-[#59B6E8] dark:text-sky-400" />
+              <span>原生监测状态与诊断面板</span>
+            </h3>
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded-lg bg-[#EAF7FF] dark:bg-zinc-800 text-[#0369A1] dark:text-sky-300">
+              {nativeDiag?.monitorState || 'IDLE'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px] bg-[#F7FBFF] dark:bg-zinc-950 p-2.5 rounded-xl border border-[#D9EAF7] dark:border-zinc-800">
+            <div>
+              <span className="text-[#5B6B7C] dark:text-zinc-400">当前前台：</span>
+              <span className="font-mono font-semibold">
+                {nativeDiag?.foregroundAppName || nativeDiag?.foregroundPackage || '--'}
+              </span>
+            </div>
+            <div>
+              <span className="text-[#5B6B7C] dark:text-zinc-400">在监测名单内：</span>
+              <span className="font-semibold">
+                {nativeDiag?.foregroundInMonitoredPackages ? '是' : '否'}
+              </span>
+            </div>
+            <div>
+              <span className="text-[#5B6B7C] dark:text-zinc-400">连续已用：</span>
+              <span className="font-mono font-semibold">
+                {formatElapsed(nativeDiag?.continuousElapsedSeconds)} / {config.globalRule.thresholdMinutes}m
+              </span>
+            </div>
+            <div>
+              <span className="text-[#5B6B7C] dark:text-zinc-400">锁层状态：</span>
+              <span className="font-mono font-semibold">
+                {nativeDiag?.overlayLifecycleState || 'IDLE'} ({nativeDiag?.activeWindowType || 'NONE'})
+              </span>
+            </div>
+            <div>
+              <span className="text-[#5B6B7C] dark:text-zinc-400">待锁定宽限：</span>
+              <span className="font-mono">
+                {nativeDiag?.pendingGracePackage
+                  ? `${nativeDiag.pendingGracePackage} (止于 ${formatTimeShort(nativeDiag.pendingGraceEndsAt)})`
+                  : '无'}
+              </span>
+            </div>
+            <div>
+              <span className="text-[#5B6B7C] dark:text-zinc-400">上次提醒/锁定：</span>
+              <span className="font-mono">
+                {formatTimeShort(nativeDiag?.lastWarningAt)} / {formatTimeShort(nativeDiag?.lastLockAt)}
+              </span>
+            </div>
+          </div>
+
+          {nativeDiag?.lastEventDetail && (
+            <div className="text-[11px] text-[#334155] dark:text-zinc-300 px-1">
+              最新状态说明：{nativeDiag.lastEventDetail}
+            </div>
+          )}
+
+          {nativeDiag?.lastFailureReason && (
+            <div className="px-2.5 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-500/30 text-[11px] text-rose-700 dark:text-rose-300">
+              最近拦截/失败原因：{nativeDiag.lastFailureReason}
+            </div>
+          )}
+        </div>
+
+        {/* Native Monitor Logs */}
+        <div className="p-3.5 rounded-2xl bg-white dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800 space-y-2 text-xs">
+          <div className="flex items-center justify-between">
+            <h3 className="font-bold flex items-center gap-1.5">
+              <Terminal className="w-4 h-4 text-[#59B6E8] dark:text-sky-400" />
+              <span>原生监测流水日志</span>
+            </h3>
+            <span className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">
+              最近 {logsNewestFirst.length} 条
+            </span>
+          </div>
+
+          {logsNewestFirst.length === 0 ? (
+            <div className="p-3 rounded-xl bg-[#F7FBFF] dark:bg-zinc-950 border border-[#D9EAF7] dark:border-zinc-800 text-[11px] text-[#5B6B7C] dark:text-zinc-400 text-center">
+              {nativeDiag?.isNativeAndroid
+                ? '暂无原生监测触发日志'
+                : '原生监测流水日志将在 Android APK 真机运行时自动记录'}
+            </div>
+          ) : (
+            <div className="max-h-56 overflow-y-auto space-y-1.5 pr-0.5">
+              {logsNewestFirst.map((entry, idx) => (
+                <div
+                  key={`${entry.timestamp}_${idx}`}
+                  className="p-2 rounded-xl bg-[#F7FBFF] dark:bg-zinc-950 border border-[#D9EAF7] dark:border-zinc-800 text-[10px] space-y-0.5"
+                >
+                  <div className="flex items-center justify-between font-mono text-[#5B6B7C] dark:text-zinc-400">
+                    <span>
+                      {formatTimeShort(entry.timestamp)} · {entry.state} · {entry.event}
+                    </span>
+                    {entry.errorCode && (
+                      <span className="text-rose-600 dark:text-rose-400 font-bold">
+                        {entry.errorCode}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[#243040] dark:text-zinc-200">
+                    {entry.appName || entry.packageName ? `[${entry.appName || entry.packageName}] ` : ''}
+                    {entry.detail}
+                  </div>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       </div>

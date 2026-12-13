@@ -24,11 +24,16 @@ import {
 import { AppUsageDetail, AppUsageMonitoringConfig } from '../../../types';
 import { androidPermissionBridgeClient } from '../../../lib/agent/AndroidPermissionBridgeClient';
 import { deviceContextManager, DeviceDiagnosticsSnapshot } from '../../../lib/agent/DeviceContextManager';
-import { loadFromStorage, saveToStorage } from '../../../lib/storage';
+import { loadFromStorage } from '../../../lib/storage';
+import {
+  APP_USAGE_MONITORING_STORAGE_KEY,
+  getAppUsageMonitoringConfig,
+  updateAppUsageMonitoringConfig,
+} from '../../../lib/agent/AppTimeLimitStore';
 import { PressableButton, ElasticToggle } from '../../ui/interaction';
 import { StableTextInput } from '../../common/StableTextInput';
 
-const CONFIG_STORAGE_KEY = 'phone_app_usage_monitoring_config_v1';
+const CONFIG_STORAGE_KEY = APP_USAGE_MONITORING_STORAGE_KEY;
 
 interface AppUsageStatsViewProps {
   onBack: () => void;
@@ -42,13 +47,14 @@ export const AppUsageStatsView: React.FC<AppUsageStatsViewProps> = ({ onBack }) 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(null);
 
-  // Config State
+  // Config State (shared single monitoredPackages list for UsageStats & App Time Limit)
   const [config, setConfig] = useState<AppUsageMonitoringConfig>(() => {
-    return loadFromStorage<AppUsageMonitoringConfig>(CONFIG_STORAGE_KEY, {
-      enabled: true,
-      monitoredPackages: [],
-      autoRefreshIntervalSeconds: 30,
-    });
+    const loaded = loadFromStorage<AppUsageMonitoringConfig>(CONFIG_STORAGE_KEY, getAppUsageMonitoringConfig());
+    return {
+      enabled: loaded?.enabled !== false,
+      monitoredPackages: Array.isArray(loaded?.monitoredPackages) ? loaded.monitoredPackages : [],
+      autoRefreshIntervalSeconds: loaded?.autoRefreshIntervalSeconds || 30,
+    };
   });
 
   // UI Filters
@@ -104,9 +110,8 @@ export const AppUsageStatsView: React.FC<AppUsageStatsViewProps> = ({ onBack }) 
 
   // Handle toggle global monitoring
   const handleToggleGlobalMonitoring = (enabled: boolean) => {
-    const updated = { ...config, enabled };
+    const updated = updateAppUsageMonitoringConfig({ enabled });
     setConfig(updated);
-    saveToStorage(CONFIG_STORAGE_KEY, updated);
   };
 
   // Handle toggle single app monitoring whitelist
@@ -116,9 +121,8 @@ export const AppUsageStatsView: React.FC<AppUsageStatsViewProps> = ({ onBack }) 
       ? config.monitoredPackages.filter((p) => p !== packageName)
       : [...config.monitoredPackages, packageName];
 
-    const updated = { ...config, monitoredPackages: nextPackages };
+    const updated = updateAppUsageMonitoringConfig({ monitoredPackages: nextPackages });
     setConfig(updated);
-    saveToStorage(CONFIG_STORAGE_KEY, updated);
 
     setAppList((prev) =>
       prev.map((app) =>

@@ -4223,6 +4223,9 @@ app.post('/api/gemini/analyze-image', async (req, res) => {
   const {
     imageUrl,
     prompt,
+    mode,
+    focusHint,
+    foregroundPackageHint,
     apiConfig,
     recognitionConfig,
     provider: directProvider,
@@ -4443,11 +4446,55 @@ app.post('/api/gemini/analyze-image', async (req, res) => {
       };
     }
 
-    const structuredVisionPrompt = `${
-      prompt && typeof prompt === 'string' && prompt.trim()
-        ? prompt.trim()
-        : '请仔细观察这张图片，识别画面中的人物、物体、场景、主要细节以及清晰可见的文字。'
-    }
+    const effectiveVisionMode =
+      mode === 'screen_view' || (typeof source === 'string' && source.includes('屏幕'))
+        ? 'screen_view'
+        : 'chat_image';
+
+    const safeFocusHint =
+      typeof focusHint === 'string' && focusHint.trim()
+        ? focusHint.trim().slice(0, 200)
+        : typeof prompt === 'string' && prompt.trim() && effectiveVisionMode === 'screen_view'
+        ? prompt.trim().slice(0, 200)
+        : '';
+
+    const safePkgHint =
+      typeof foregroundPackageHint === 'string' && foregroundPackageHint.trim()
+        ? foregroundPackageHint.trim().slice(0, 120)
+        : '';
+
+    const structuredVisionPrompt =
+      effectiveVisionMode === 'screen_view'
+        ? `你是一个严格忠于当前手机屏幕截图像素事实的视觉观察器。请仔细分析当前单帧手机屏幕截图，并严格遵守以下规则：
+1. 只描述图像中真实、清晰可见的界面元素、文字和人物物体；绝不脑补、绝不猜测未出现的内容，看不清或被遮挡的部分直接列入 uncertainty。
+2. 如发现界面是“小手机/AI Phone Simulator”自身应用界面（例如微信聊天列表、AI权限页、锁定遮罩），将 ownAppVisible 设为 true；如发现系统弹窗、权限框或系统通知栏遮挡，将 systemDialogVisible 设为 true 并在 obstruction 说明。
+3. 如发现黑屏、纯白过渡页、锁屏、或明显动效模糊，必须降低 confidence（0~1）并诚实写出原因。
+4. 自动忽略并脱敏处理密码框、银行卡号、验证码、私钥等隐私敏感数字。${
+            safeFocusHint ? `\n5. 额外关注线索（focusHint，仅辅助注意，不可违反真实原则）：${safeFocusHint}` : ''
+          }${safePkgHint ? `\n6. 系统前台包名参考（foregroundPackageHint）：${safePkgHint}` : ''}
+
+请严格只返回一个合法 JSON 对象（不要输出 markdown 代码块，不要输出额外解释）：
+{
+  "appName": "当前最可能是哪个应用或界面名称，未知填 unknown",
+  "packageName": "${safePkgHint || ''}",
+  "primaryContent": "用客观凝练中文概括屏幕当前主画面内容（至少12字）",
+  "visibleText": ["清晰可读的关键屏幕文字1", "关键文字2"],
+  "peopleOrObjects": ["画面中的人物/商品/图标/主体1", "主体2"],
+  "obstruction": "none | partial_dialog | own_app_overlay | lockscreen | dark_or_blank | motion_blur",
+  "ownAppVisible": false,
+  "systemDialogVisible": false,
+  "confidence": 0.85,
+  "uncertainty": ["若有模糊或不确定点写在这里，否则为空数组"],
+  "description": "与 primaryContent 一致但细节更完整的客观中文屏幕画面描述",
+  "detectedText": "关键文字拼接字符串",
+  "objects": ["核心物体或界面模块"],
+  "scene": "简短屏幕场景类别，如：短视频播放页、购物详情页、聊天窗口、手机桌面、系统设置"
+}`
+        : `${
+            prompt && typeof prompt === 'string' && prompt.trim()
+              ? prompt.trim()
+              : '请仔细观察这张图片，识别画面中的人物、物体、场景、主要细节以及清晰可见的文字。'
+          }
 
 请严格返回如下 JSON 格式（不要输出 markdown 代码块包裹，直接输出 JSON）：
 {
@@ -4658,6 +4705,16 @@ app.post('/api/gemini/analyze-image', async (req, res) => {
     }
 
     // Parse structured JSON response gracefully (with clean plain-text fallback if provider didn't obey JSON)
+    let appName = '';
+    let packageName = safePkgHint || '';
+    let primaryContent = '';
+    let visibleText: string[] = [];
+    let peopleOrObjects: string[] = [];
+    let obstruction = 'none';
+    let ownAppVisible = false;
+    let systemDialogVisible = false;
+    let confidence = 0.78;
+    let uncertainty: string[] = [];
     let description = '';
     let detectedText = '';
     let objects: string[] = [];
@@ -4672,6 +4729,27 @@ app.post('/api/gemini/analyze-image', async (req, res) => {
       const jsonEnd = cleanedJson.lastIndexOf('}');
       if (jsonStart !== -1 && jsonEnd > jsonStart) {
         const parsed = JSON.parse(cleanedJson.slice(jsonStart, jsonEnd + 1));
+        appName = typeof parsed.appName === 'string' ? parsed.appName.trim() : '';
+        packageName =
+          typeof parsed.packageName === 'string' && parsed.packageName.trim()
+            ? parsed.packageName.trim()
+            : safePkgHint || '';
+        primaryContent = typeof parsed.primaryContent === 'string' ? parsed.primaryContent.trim() : '';
+        visibleText = Array.isArray(parsed.visibleText)
+          ? parsed.visibleText.map((v: any) => String(v || '').trim()).filter(Boolean).slice(0, 20)
+          : [];
+        peopleOrObjects = Array.isArray(parsed.peopleOrObjects)
+          ? parsed.peopleOrObjects.map((o: any) => String(o || '').trim()).filter(Boolean).slice(0, 12)
+          : [];
+        obstruction = typeof parsed.obstruction === 'string' && parsed.obstruction.trim() ? parsed.obstruction.trim() : 'none';
+        ownAppVisible = parsed.ownAppVisible === true;
+        systemDialogVisible = parsed.systemDialogVisible === true;
+        if (typeof parsed.confidence === 'number' && Number.isFinite(parsed.confidence)) {
+          confidence = Math.max(0, Math.min(1, parsed.confidence));
+        }
+        uncertainty = Array.isArray(parsed.uncertainty)
+          ? parsed.uncertainty.map((u: any) => String(u || '').trim()).filter(Boolean).slice(0, 8)
+          : [];
         description = typeof parsed.description === 'string' ? parsed.description.trim() : '';
         detectedText = typeof parsed.detectedText === 'string' ? parsed.detectedText.trim() : '';
         objects = Array.isArray(parsed.objects)
@@ -4683,8 +4761,33 @@ app.post('/api/gemini/analyze-image', async (req, res) => {
       // Fallback to raw text description
     }
 
+    if (!description && primaryContent) {
+      description = primaryContent;
+    }
     if (!description) {
       description = sanitizeReplyText(rawModelText).trim();
+    }
+    if (!primaryContent && description) {
+      primaryContent = description;
+    }
+    if (!detectedText && visibleText.length > 0) {
+      detectedText = visibleText.join(' / ');
+    }
+    if (visibleText.length === 0 && detectedText) {
+      visibleText = detectedText
+        .split(/\r?\n|\/|｜/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 20);
+    }
+    if (objects.length === 0 && peopleOrObjects.length > 0) {
+      objects = peopleOrObjects;
+    }
+    if (peopleOrObjects.length === 0 && objects.length > 0) {
+      peopleOrObjects = objects;
+    }
+    if (!scene && appName && appName !== 'unknown') {
+      scene = appName;
     }
 
     if (!description) {
@@ -4704,6 +4807,16 @@ app.post('/api/gemini/analyze-image', async (req, res) => {
     return {
       success: true,
       statusCode: upstreamHttpStatus,
+      appName: appName || scene || 'unknown',
+      packageName,
+      primaryContent,
+      visibleText,
+      peopleOrObjects,
+      obstruction,
+      ownAppVisible,
+      systemDialogVisible,
+      confidence,
+      uncertainty,
       description,
       detectedText,
       objects,
@@ -5078,37 +5191,61 @@ ${devicesSummary}
         (screenViewToolResult && typeof screenViewToolResult === 'object'
           ? screenViewToolResult
           : screenViewObservation) || {};
-      const svSuccess = svRes.captureSuccess !== false && Boolean(svRes.screenDescription || svRes.description);
+      const svPrimary = String(svRes.primaryContent || svRes.screenDescription || svRes.description || '').slice(0, 800);
+      const svSuccess = svRes.captureSuccess !== false && Boolean(svPrimary);
       const svNoticeText = String(svRes.noticeText || `${character.name} 正在偷看你 👀`);
-      const svDescription = String(svRes.screenDescription || svRes.description || '').slice(0, 800);
-      const svDetectedText = String(svRes.detectedText || '').slice(0, 500);
-      const svScene = String(svRes.scene || '').slice(0, 80);
+      const svStructuredObs = {
+        appName: String(svRes.appName || svRes.scene || 'unknown').slice(0, 80),
+        packageName: String(svRes.packageName || svRes.foregroundPackage || '').slice(0, 120),
+        primaryContent: svPrimary,
+        visibleText: Array.isArray(svRes.visibleText)
+          ? svRes.visibleText.slice(0, 16)
+          : svRes.detectedText
+          ? [String(svRes.detectedText).slice(0, 400)]
+          : [],
+        peopleOrObjects: Array.isArray(svRes.peopleOrObjects)
+          ? svRes.peopleOrObjects.slice(0, 12)
+          : Array.isArray(svRes.objects)
+          ? svRes.objects.slice(0, 12)
+          : [],
+        obstruction: String(svRes.obstruction || 'none'),
+        ownAppVisible: svRes.ownAppVisible === true,
+        systemDialogVisible: svRes.systemDialogVisible === true,
+        confidence: typeof svRes.confidence === 'number' ? svRes.confidence : 0.78,
+        uncertainty: Array.isArray(svRes.uncertainty) ? svRes.uncertainty.slice(0, 8) : [],
+      };
 
-      contextPrompt += `\n【📱 阶段二·你主动查看用户当前屏幕的结果回传（原图已立即释放销毁，严禁再次调用看屏工具）】:
-- 核心认知澄清：这是你（${character.name}）刚才主动查看了用户当前的手机屏幕，系统在看屏前已向用户展示「${svNoticeText}」可见提醒。这既不是用户主动发给你的图片，也不是第三方角色发来的图片，请以“我刚刚主动看了你一眼屏幕”的自然视角接话！
+      contextPrompt += `\n【📱 阶段二·你主动查看用户当前屏幕的结果回传（原图已立即销毁，严禁再次调用看屏工具）】:
+- 核心认知澄清：这是你（${character.name}）刚才自己主动偷看了一眼用户当前的手机屏幕，系统在看屏前已向用户弹出「${svNoticeText}」真实系统通知。这绝不是用户主动发给你的图片，也不是第三方角色发来的图片，请用“我刚刚主动偷看了一眼你的屏幕”的自然第一人称视角接话！
 - 发起上下文：initiatedByAi=${svRes.initiatedByAi !== false ? 'true' : 'false'}，viewerAiName=${character.name}
-- 你当时的查看理由与意图：${svRes.reason || '主动关心/好奇用户正在看什么'} / ${svRes.intent || '了解用户当前动态'}
-- 你预设的互动风格：${svRes.reactionStyle || '自然贴合自身人设与当前关系'}
-- 偷看提示展示状态：${svRes.noticeShown ? `已展示 (${svNoticeText})` : '未展示'}
+- 查看原因与意图：${svRes.reason || '主动好奇/关心用户当前动态'} / ${svRes.intent || '了解用户正在看什么'}
+- 预期反应风格：${svRes.reactionStyle || '自然贴合自身人设与当前关系'}
+- 系统通知提醒状态：${svRes.noticeShown ? `已展示 (${svNoticeText})` : '未展示'}
 - 截图与识别结果：${svSuccess ? '成功' : '未成功'}
 ${
   svSuccess
-    ? `- 画面内容描述：${svDescription}
-${svDetectedText ? `- 画面可见文字：${svDetectedText}\n` : ''}${svScene ? `- 画面场景分类：${svScene}\n` : ''}请结合以上真实看到的屏幕画面与你的人设性格、心情和与用户的关系自然反应（如好奇接茬、关心提醒、轻声调侃、共鸣吐槽等）；本轮严禁再输出任何 view_current_screen_once 或 screen_view 工具调用。`
-    : `- 未成功错误码：${svRes.errorCode || 'CAPTURE_FAILED'}
-- 原因说明：${svRes.errorMessage || '未能获取到屏幕画面'}
-【严禁编造原则】：本次未能成功看到用户屏幕内容，绝不允许假装看到了或凭空编造屏幕画面！请结合现有对话上下文自然聊天，或在贴合语境时坦诚说明没看清/受限原因。本轮严禁再输出看屏工具调用。`
+    ? `- 结构化屏幕观察 JSON（内部参考，绝不能原样输出给用户）：
+${JSON.stringify(svStructuredObs, null, 2)}
+【说话风格与诚实要求】:
+1. 请以微信聊天口吻输出 1~3 条简短自然气泡，贴合你的性格、情绪和与用户的关系（好奇接茬、关心吐槽、共鸣提醒等）；绝不要说成“你发给我的图片”。
+2. 如 confidence < 0.55、ownAppVisible=true、systemDialogVisible=true 或 obstruction !== "none"，只说确实能确认的画面，看不清或被挡住就直接自然承认（例如“刚瞥了一眼你那儿好像切走/挡住了，没看真切”），严禁瞎猜或硬凑。
+3. 严禁输出任何机械词、报告腔或内部技术词，禁止出现：“识别无效”、“截图无效”、“图像分析失败”、“CAPTURED_TRANSIENT_UI”、“置信度不足”、“工具调用失败”、“图片显示……”、“根据识别结果……”、原始 JSON 或英文错误码。本轮严禁再输出看屏工具调用。`
+    : `- 未成功原因说明（内部参考）：${svRes.errorMessage || svRes.failureReason || '未能获取到清晰画面'}
+【未能看到屏幕时的处理规则】:
+1. 本次未能看到用户屏幕画面，绝不允许假装看到了或编造任何屏幕内容！
+2. 请按自己性格用 1~2 条自然微信口语顺畅回应当前聊天（可自然表示刚没瞥成/被系统挡住，或者顺着前面聊天继续关心），不要显露机械报错。
+3. 严禁把技术词、JSON 或错误码直接发给用户（禁止出现：识别无效、截图无效、图像分析失败、CAPTURED_TRANSIENT_UI、置信度不足、工具调用失败、NOTICE_PERMISSION_DENIED、ACCESSIBILITY_DISABLED、SCREEN_VIEW_NOTICE_UNAVAILABLE、CAPTURE_SOURCE_FORBIDDEN、UNMONITORED_APP 等）。本轮严禁再输出看屏工具调用。`
 }\n`;
     } else if (screenViewCapability && typeof screenViewCapability === 'object') {
       if (screenViewCapability.allowed) {
         contextPrompt += `\n【👁️ 单次自主查看屏幕工具 (view_current_screen_once)】：
-当前你已获授权，且全局开关、无障碍截图能力与场景规则均就绪（若角色权限为“每次询问”，系统会在截图前向用户发起一次性确认；截图前系统必定弹出「${character.name} 正在偷看你 👀」提醒，截图后原图立即销毁不落盘）。
+当前你已获授权，且全局开关、无障碍单次截图能力、系统通知渠道与场景规则均就绪（若角色权限为“每次询问”，系统会在截图前向用户发起一次性确认；截图前系统必定弹出「${character.name} 正在偷看你 👀」真实系统通知，截图后原图立即销毁不落盘）。
 - 自主决策原则（无固定关键词限制）：你可以完全依据自己当前的人设性格、情绪状态、与用户的关系亲疏以及当前聊天语境，**自主判断**是否需要顺手看一眼用户现在的手机屏幕（例如：你主动好奇用户在刷什么/玩什么/做什么、用户提到自己正在看什么、或用户直接让你看屏幕）。若当前话题不需要看屏，就正常回复文字即可。
 - 发起调用格式：当你决定发起一次查看时，请在统一 JSON 中设置：
-  "toolCall": { "name": "view_current_screen_once", "reason": "简短说明你为什么想看这一眼", "intent": "你想了解或互动的意图", "reactionStyle": "看完后预期口吻", "prompt": "希望重点识别什么画面细节" }
+  "toolCall": { "name": "view_current_screen_once", "reason": "简短说明你为什么想看这一眼", "intent": "你想了解或互动的意图", "reactionStyle": "看完后预期口吻", "prompt": "希望重点关注的画面细节（仅作 focusHint 线索，不会覆盖系统固定看屏规则）" }
   并把 "messages" 设为 []（留空，不要抢先输出“我先看看”的废话，也绝不允许在拿到阶段二真实识别结果前提前猜测屏幕内容！）。系统会立刻执行抓帧识图并将结果发回给你生成真正的一条完整回复。\n`;
       } else {
-        contextPrompt += `\n【👁️ 单次查看屏幕权限受限】：当前不可查看用户屏幕（原因：${screenViewCapability.blockedReason || '权限、冷却或场景规则不允许'}，errorCode=${screenViewCapability.errorCode || 'PERMISSION_DENIED'}）。若话题涉及看屏幕，请贴合人设自然应对或如实说明无法查看，绝不能输出 view_current_screen_once / screen_view，也绝不能编造屏幕内容。\n`;
+        contextPrompt += `\n【👁️ 单次查看屏幕权限受限】：当前不可查看用户屏幕（原因：${screenViewCapability.blockedReason || '权限、通知、冷却或场景规则不允许'}，errorCode=${screenViewCapability.errorCode || 'PERMISSION_DENIED'}）。若话题涉及看屏幕，请贴合人设自然应对或如实说明当前无法查看（勿输出任何英文错误码或机械报错），绝不能输出 view_current_screen_once / screen_view，也绝不能编造屏幕内容。\n`;
       }
     }
 
@@ -5816,6 +5953,46 @@ ${svDetectedText ? `- 画面可见文字：${svDetectedText}\n` : ''}${svScene ?
       }
       replyContent = finalReplyText;
       finalBubbles = replyContent ? [replyContent] : [];
+    }
+
+    if (isScreenViewFollowup) {
+      const BANNED_SV_PHRASES = [
+        '识别无效',
+        '截图无效',
+        '图像分析失败',
+        'CAPTURED_TRANSIENT_UI',
+        '置信度不足',
+        '工具调用失败',
+        'CAPTURE_SOURCE_FORBIDDEN',
+        'NOTICE_PERMISSION_DENIED',
+        'ACCESSIBILITY_DISABLED',
+        'SCREEN_VIEW_NOTICE_UNAVAILABLE',
+        'UNMONITORED_APP',
+        'SENSITIVE_CONTENT_BLOCKED',
+        'DEVICE_LOCKED',
+        'SCREEN_OFF',
+      ];
+      finalBubbles = finalBubbles
+        .map((b) =>
+          b
+            .replace(/^(?:根据识别结果|图片显示)[：:，,\s]*/g, '')
+            .trim()
+        )
+        .filter((b) => {
+          if (!b) return false;
+          if ((b.startsWith('{') && b.endsWith('}')) || (b.startsWith('[') && b.endsWith(']'))) return false;
+          return !BANNED_SV_PHRASES.some((term) => b.includes(term));
+        });
+      if (finalBubbles.length === 0) {
+        const svObj: any = screenViewToolResult || screenViewObservation || {};
+        const ok = svObj.captureSuccess !== false && Boolean(svObj.primaryContent || svObj.screenDescription || svObj.description);
+        finalBubbles = [
+          ok
+            ? '刚看你那边切得挺快的，先继续说说你刚刚聊的事吧~'
+            : '刚想探头看一眼你屏幕结果没看成，你那边刚刚在忙啥呢？',
+        ];
+      }
+      replyContent = finalBubbles.join('\n');
     }
 
     const requiresToolExecution = Boolean(stage1ToolCall && !isScreenViewFollowup);

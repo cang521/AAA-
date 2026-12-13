@@ -69,10 +69,12 @@ import java.net.URL;
 import android.content.IntentFilter;
 import android.content.pm.ResolveInfo;
 import android.os.BatteryManager;
+import android.os.SystemClock;
 import android.util.LruCache;
 import com.aistudio.aiphone.alarm.ScheduledAlarmManager;
 import com.aistudio.aiphone.applock.AppLockOverlayController;
 import com.aistudio.aiphone.applock.AppLockStore;
+import com.aistudio.aiphone.applock.NativeAppLimitMonitor;
 import com.aistudio.aiphone.media.ScreenCaptureActivity;
 import com.aistudio.aiphone.media.ScreenCaptureService;
 import com.aistudio.aiphone.screen.ScreenSensitivityDetector;
@@ -139,7 +141,27 @@ public class AndroidPermissionBridge extends Plugin {
     @Override
     public void load() {
         super.load();
-        ensureAiMessageNotificationChannel(getContext());
+        Context context = getContext();
+        ensureAiMessageNotificationChannel(context);
+        NativeAppLimitMonitor monitor = NativeAppLimitMonitor.getInstance(context);
+        monitor.attach(context);
+        NativeAppLimitMonitor.setInAppAskDispatcher(payload -> {
+            try {
+                if (getBridge() != null && hasListeners("appLimitAskRequest")) {
+                    notifyListeners("appLimitAskRequest", new JSObject(payload.toString()));
+                    return true;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "dispatchInAppAsk failed, falling back to notification", t);
+            }
+            return false;
+        });
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        NativeAppLimitMonitor.setInAppAskDispatcher(null);
+        super.handleOnDestroy();
     }
 
     public static void savePendingNotificationAiId(Context context, String aiId) {
@@ -1329,19 +1351,23 @@ public class AndroidPermissionBridge extends Plugin {
                 }
             }
 
+            long accElapsedStart = 0L;
             if (accessibilityRunning) {
                 String accPkg = AiAccessibilityService.getLatestForegroundPackage();
                 long accTs = AiAccessibilityService.getLatestForegroundChangedAt();
+                long accElapsed = AiAccessibilityService.getLatestForegroundChangedElapsedAt();
                 if (accPkg != null && !accPkg.isEmpty()) {
                     if (detectedPkg.isEmpty()) {
                         detectedPkg = accPkg;
                         sessionStartMs = accTs > 0L ? accTs : now;
                         lastSwitchAt = accTs > 0L ? accTs : now;
+                        accElapsedStart = accElapsed;
                         source = "accessibility";
                     } else if (accTs > lastSwitchAt && !accPkg.equals(detectedPkg)) {
                         detectedPkg = accPkg;
                         sessionStartMs = accTs;
                         lastSwitchAt = accTs;
+                        accElapsedStart = accElapsed;
                         source = "accessibility+usage_stats";
                     } else if (accPkg.equals(detectedPkg)) {
                         source = "accessibility+usage_stats";
@@ -1360,7 +1386,12 @@ public class AndroidPermissionBridge extends Plugin {
 
             String appName = resolveAppLabel(pm, detectedPkg);
             String iconDataUrl = getOrCacheAppIconBase64(pm, detectedPkg);
-            long contMs = sessionStartMs > 0L && now >= sessionStartMs ? (now - sessionStartMs) : 0L;
+            long contMs;
+            if (accElapsedStart > 0L && SystemClock.elapsedRealtime() >= accElapsedStart) {
+                contMs = SystemClock.elapsedRealtime() - accElapsedStart;
+            } else {
+                contMs = sessionStartMs > 0L && now >= sessionStartMs ? (now - sessionStartMs) : 0L;
+            }
             int contSecs = (int) Math.max(0L, contMs / 1000L);
             int contMins = contSecs / 60;
             int todayPkgMins = (int) Math.max(contMins, todayPkgTotalMs / 60_000L);
@@ -2309,10 +2340,13 @@ public class AndroidPermissionBridge extends Plugin {
     @PluginMethod
     public void captureScreenWithAccessibility(final PluginCall call) {
         final Context appCtx = getContext().getApplicationContext();
+        final String aiId = call.getString("aiId", "");
+        final boolean retractNotice = Boolean.TRUE.equals(call.getBoolean("retractNotice", true));
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             JSObject err = createResult(false, ScreenViewErrorCodes.describe(ScreenViewErrorCodes.UNSUPPORTED_ANDROID_VERSION));
             err.put("errorCode", ScreenViewErrorCodes.UNSUPPORTED_ANDROID_VERSION);
             err.put("source", "android_accessibility");
+            err.put("captureMethod", "AccessibilityService.takeScreenshot()");
             call.resolve(err);
             return;
         }
@@ -2320,13 +2354,24 @@ public class AndroidPermissionBridge extends Plugin {
             JSObject err = createResult(false, ScreenViewErrorCodes.describe(ScreenViewErrorCodes.ACCESSIBILITY_DISABLED));
             err.put("errorCode", ScreenViewErrorCodes.ACCESSIBILITY_DISABLED);
             err.put("source", "android_accessibility");
+            err.put("captureMethod", "AccessibilityService.takeScreenshot()");
             call.resolve(err);
             return;
         }
 
         SCREEN_VIEW_EXECUTOR.execute(() -> {
             byte[] rawBytes = null;
+            boolean suspendedOverlay = false;
             try {
+                if (retractNotice) {
+                    ScreenViewNoticeManager.retractHeadsUpBeforeCapture(appCtx, aiId);
+                    suspendedOverlay = AppLockOverlayController.getInstance(appCtx).temporarilySuspendForScreenCapture();
+                    try {
+                        Thread.sleep(420L);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
                 AiAccessibilityService.SingleCaptureResult res = AiAccessibilityService.captureSingleFrameBlocking(9_000L);
                 if (!res.success || res.jpegBytes == null || res.jpegBytes.length == 0) {
                     String code = res.errorCode != null && !res.errorCode.isEmpty()
@@ -2337,7 +2382,10 @@ public class AndroidPermissionBridge extends Plugin {
                         : ScreenViewErrorCodes.describe(code));
                     fail.put("errorCode", code);
                     fail.put("source", "android_accessibility");
+                    fail.put("captureMethod", "AccessibilityService.takeScreenshot()");
                     fail.put("foregroundPackage", res.foregroundPackage);
+                    fail.put("buildVersion", VisionConfigStore.resolveBuildVersion(appCtx));
+                    fail.put("commitSha", VisionConfigStore.getCommitSha(appCtx));
                     call.resolve(fail);
                     return;
                 }
@@ -2345,21 +2393,31 @@ public class AndroidPermissionBridge extends Plugin {
                 rawBytes = res.jpegBytes;
                 String b64 = Base64.encodeToString(rawBytes, Base64.NO_WRAP);
                 String dataUrl = "data:image/jpeg;base64," + b64;
+                String fgPkg = res.foregroundPackage != null ? res.foregroundPackage : "";
+                boolean inMonitored = AppLockStore.isPackageMonitored(appCtx, fgPkg);
                 JSObject ok = createResult(true, "已通过无障碍服务抓取单帧屏幕画面（未写入磁盘或相册）");
                 ok.put("dataUrl", dataUrl);
                 ok.put("width", res.width);
                 ok.put("height", res.height);
                 ok.put("source", "android_accessibility");
-                ok.put("foregroundPackage", res.foregroundPackage);
+                ok.put("captureMethod", "AccessibilityService.takeScreenshot()");
+                ok.put("foregroundPackage", fgPkg);
+                ok.put("foregroundInMonitoredPackages", inMonitored);
                 ok.put("isAppForeground", isAppProcessForeground(appCtx));
+                ok.put("buildVersion", VisionConfigStore.resolveBuildVersion(appCtx));
+                ok.put("commitSha", VisionConfigStore.getCommitSha(appCtx));
                 call.resolve(ok);
             } catch (Throwable t) {
                 Log.w(TAG, "captureScreenWithAccessibility error: " + t.getClass().getSimpleName());
                 JSObject fail = createResult(false, ScreenViewErrorCodes.describe(ScreenViewErrorCodes.CAPTURE_FAILED));
                 fail.put("errorCode", ScreenViewErrorCodes.CAPTURE_FAILED);
                 fail.put("source", "android_accessibility");
+                fail.put("captureMethod", "AccessibilityService.takeScreenshot()");
                 call.resolve(fail);
             } finally {
+                if (suspendedOverlay) {
+                    AppLockOverlayController.getInstance(appCtx).resumeAfterScreenCapture(true);
+                }
                 if (rawBytes != null) {
                     Arrays.fill(rawBytes, (byte) 0);
                 }
@@ -2380,6 +2438,7 @@ public class AndroidPermissionBridge extends Plugin {
         JSObject ret = new JSObject();
         ret.put("shown", res.shown);
         ret.put("noticeChannel", res.channelType);
+        ret.put("noticeChannelId", res.channelId);
         ret.put("noticeText", res.noticeText);
         if (res.errorCode != null) ret.put("errorCode", res.errorCode);
         ret.put("message", res.shown
@@ -2483,9 +2542,19 @@ public class AndroidPermissionBridge extends Plugin {
             int cooldownSeconds = call.getInt("cooldownSeconds", 30);
             String permissionsJson = call.getString("aiPermissionsJson", "{}");
             String avatarsJson = call.getString("aiAvatarsJson", "{}");
+            String buildVersion = call.getString("buildVersion", "");
+            String commitSha = call.getString("commitSha", "");
             JSONObject permsObj = new JSONObject(permissionsJson != null ? permissionsJson : "{}");
             JSONObject avatarsObj = new JSONObject(avatarsJson != null ? avatarsJson : "{}");
-            VisionConfigStore.savePolicyAndPermissions(ctx, globalAutonomousEnabled, cooldownSeconds, permsObj, avatarsObj);
+            VisionConfigStore.savePolicyAndPermissions(
+                ctx,
+                globalAutonomousEnabled,
+                cooldownSeconds,
+                permsObj,
+                avatarsObj,
+                buildVersion,
+                commitSha
+            );
             call.resolve(createResult(true, "已同步屏幕查看策略与权限到原生存储"));
         } catch (Throwable t) {
             Log.w(TAG, "syncScreenViewState error: " + t.getClass().getSimpleName());
@@ -2520,6 +2589,7 @@ public class AndroidPermissionBridge extends Plugin {
         boolean sdkSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R;
         boolean notificationsAvailable = ScreenViewNoticeManager.areOsNotificationsAvailable(ctx);
         boolean noticeChannelEnabled = notificationsAvailable;
+        boolean noticeChannelHighOrAbove = ScreenViewNoticeManager.isNoticeChannelHighOrAbove(ctx);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
                 NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -2531,10 +2601,10 @@ public class AndroidPermissionBridge extends Plugin {
             } catch (Throwable ignored) {
             }
         }
-        ScreenSensitivityDetector.CheckResult devState = ScreenSensitivityDetector.checkDeviceScreenAndLockState(
-            ctx, AiAccessibilityService.getLatestForegroundPackage()
-        );
+        String fgPkg = AiAccessibilityService.getLatestForegroundPackage();
+        ScreenSensitivityDetector.CheckResult devState = ScreenSensitivityDetector.checkDeviceScreenAndLockState(ctx, fgPkg);
         JSONObject lastMeta = VisionConfigStore.getLastCaptureMeta(ctx);
+        Set<String> monitoredSet = AppLockStore.getMonitoredPackagesSet(ctx);
         JSObject ret = new JSObject();
         ret.put("isNativeAndroid", true);
         ret.put("sdkVersion", Build.VERSION.SDK_INT);
@@ -2543,13 +2613,20 @@ public class AndroidPermissionBridge extends Plugin {
         ret.put("accessibilityServiceRunning", serviceRunning);
         ret.put("notificationsAvailable", notificationsAvailable);
         ret.put("noticeChannelEnabled", noticeChannelEnabled);
+        ret.put("noticeChannelHighOrAbove", noticeChannelHighOrAbove);
+        ret.put("noticeChannelId", ScreenViewNoticeManager.NOTICE_CHANNEL_ID);
         ret.put("visionApiConfigured", VisionConfigStore.isVisionApiConfigured(ctx));
         ret.put("globalAutonomousEnabled", VisionConfigStore.isGlobalAutonomousEnabled(ctx));
         ret.put("cooldownSeconds", VisionConfigStore.getCooldownSeconds(ctx));
         ret.put("appInForeground", isAppProcessForeground(ctx));
         ret.put("deviceScreenInteractive", !ScreenViewErrorCodes.SCREEN_OFF.equals(devState.errorCode));
         ret.put("deviceLocked", ScreenViewErrorCodes.DEVICE_LOCKED.equals(devState.errorCode));
-        ret.put("foregroundPackage", AiAccessibilityService.getLatestForegroundPackage());
+        ret.put("foregroundPackage", fgPkg);
+        ret.put("monitoredPackagesCount", monitoredSet.size());
+        ret.put("foregroundInMonitoredPackages", AppLockStore.isPackageMonitored(ctx, fgPkg));
+        ret.put("buildVersion", VisionConfigStore.resolveBuildVersion(ctx));
+        ret.put("versionCode", VisionConfigStore.resolveVersionCode(ctx));
+        ret.put("commitSha", VisionConfigStore.getCommitSha(ctx));
         try {
             ret.put("lastCaptureMeta", new JSObject(lastMeta.toString()));
         } catch (Throwable ignored) {
@@ -2558,12 +2635,24 @@ public class AndroidPermissionBridge extends Plugin {
     }
 
     // ==========================================
-    // Manual Fallback Only: Single-Frame Screen Capture (MediaProjection)
+    // Manual Diagnostic Only: Single-Frame Screen Capture (MediaProjection)
+    // Hard-blocked unless manualUserConfirmation == true AND triggerSource == "manual_diagnostic_button".
     // NEVER called automatically by AI autonomous screen viewing.
     // ==========================================
 
     @PluginMethod
     public void captureScreenOnce(final PluginCall call) {
+        boolean manualUserConfirmation = Boolean.TRUE.equals(call.getBoolean("manualUserConfirmation", false));
+        String triggerSource = call.getString("triggerSource", "");
+        if (!manualUserConfirmation || !"manual_diagnostic_button".equals(triggerSource)) {
+            Log.w(TAG, "Blocked unauthorized MediaProjection captureScreenOnce call. triggerSource=" + triggerSource);
+            JSObject blocked = createResult(false, "AI 自主/后台链路严格禁止调用 MediaProjection 录屏或共享屏幕");
+            blocked.put("cancelled", false);
+            blocked.put("errorCode", ScreenViewErrorCodes.CAPTURE_SOURCE_FORBIDDEN);
+            blocked.put("source", "android_media_projection_blocked");
+            call.resolve(blocked);
+            return;
+        }
         if (screenCaptureInFlight) {
             JSObject busy = createResult(false, "上一次单次屏幕查看尚未结束，请稍候");
             busy.put("cancelled", false);
@@ -2579,7 +2668,7 @@ public class AndroidPermissionBridge extends Plugin {
                 @Override
                 public void onSuccess(String dataUrl, int width, int height) {
                     screenCaptureInFlight = false;
-                    JSObject ok = createResult(true, "已获取单帧屏幕画面（手动备用 MediaProjection）");
+                    JSObject ok = createResult(true, "已获取单帧屏幕画面（手动诊断 MediaProjection）");
                     ok.put("cancelled", false);
                     ok.put("dataUrl", dataUrl);
                     ok.put("width", width);
@@ -2802,12 +2891,18 @@ public class AndroidPermissionBridge extends Plugin {
         String activeLocksJson = call.getString("activeLocksJson", "[]");
         AppLockStore.saveConfigJson(context, configJson);
         AppLockStore.syncActiveLocksJson(context, activeLocksJson);
-        AppLockOverlayController.getInstance(context).attach(context);
-        AppLockOverlayController.getInstance(context).recheckNow();
+
+        AppLockOverlayController ctrl = AppLockOverlayController.getInstance(context);
+        ctrl.attach(context);
+        ctrl.recheckNow();
+
+        NativeAppLimitMonitor monitor = NativeAppLimitMonitor.getInstance(context);
+        monitor.attach(context);
+        monitor.notifyConfigSynced();
 
         JSObject ret = createResult(true, "已同步应用限时锁定状态到原生存储");
         ret.put("activeCount", AppLockStore.getActiveLocks(context).length());
-        ret.put("canOverlay", AppLockOverlayController.getInstance(context).canDisplayOverlayNow());
+        ret.put("canOverlay", ctrl.canDisplayOverlayNow());
         call.resolve(ret);
     }
 
@@ -2820,7 +2915,8 @@ public class AndroidPermissionBridge extends Plugin {
             lockObj.put("targetPackage", call.getString("targetPackage", ""));
             lockObj.put("targetAppName", call.getString("targetAppName", ""));
             lockObj.put("aiId", call.getString("aiId", "default_ai"));
-            lockObj.put("aiName", call.getString("aiName", "AI 助手"));
+            lockObj.put("aiName", call.getString("aiName", "AI 管理员"));
+            lockObj.put("aiAvatar", call.getString("aiAvatar", ""));
             lockObj.put("reason", call.getString("reason", "连续使用时间已超出设定阈值，休息一下吧。"));
             Long startMs = call.getLong("lockStartTime", System.currentTimeMillis());
             Long endMs = call.getLong("lockEndTime", System.currentTimeMillis() + 60_000L);
@@ -2848,6 +2944,74 @@ public class AndroidPermissionBridge extends Plugin {
     }
 
     @PluginMethod
+    public void showVisualTestAppLock(PluginCall call) {
+        try {
+            Context context = getContext();
+            AppLockOverlayController ctrl = AppLockOverlayController.getInstance(context);
+            ctrl.attach(context);
+            if (!ctrl.canDisplayOverlayNow()) {
+                JSObject fail = createResult(false, "原生锁屏遮罩未就绪：请先开启无障碍服务或悬浮窗权限");
+                fail.put("canOverlay", false);
+                call.resolve(fail);
+                return;
+            }
+            long now = System.currentTimeMillis();
+            JSONObject testLockObj = new JSONObject();
+            testLockObj.put("lockId", call.getString("lockId", "visual_test_" + now));
+            testLockObj.put("targetPackage", call.getString("targetPackage", context.getPackageName()));
+            testLockObj.put("targetAppName", call.getString("targetAppName", "测试目标应用"));
+            testLockObj.put("aiId", call.getString("aiId", "default_ai"));
+            testLockObj.put("aiName", call.getString("aiName", "AI 管理员"));
+            testLockObj.put("aiAvatar", call.getString("aiAvatar", ""));
+            testLockObj.put("reason", call.getString("reason", "这是一次全屏锁层与矢量锁扣闭合/解锁动画视觉测试，不会写入永久锁定规则。"));
+            Long startMs = call.getLong("lockStartTime", now);
+            Long endMs = call.getLong("lockEndTime", now + 60_000L);
+            testLockObj.put("lockStartTime", startMs != null ? startMs : now);
+            testLockObj.put("lockEndTime", endMs != null ? endMs : now + 60_000L);
+            testLockObj.put("introPlayed", false);
+            testLockObj.put("earlyUnlockAllowed", true);
+            testLockObj.put("emergencyExitEnabled", false);
+            testLockObj.put("isVisualTest", true);
+
+            ctrl.showVisualTestOverlay(testLockObj);
+
+            JSObject ret = createResult(true, "已拉起原生全屏锁层与约 4 秒矢量锁扣动画");
+            ret.put("canOverlay", true);
+            ret.put("showing", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            JSObject fail = createResult(false, "展示全屏锁层视觉测试失败: " + e.getMessage());
+            fail.put("canOverlay", false);
+            call.resolve(fail);
+        }
+    }
+
+    @PluginMethod
+    public void simulateNativeAppLimitThreshold(PluginCall call) {
+        try {
+            Context context = getContext();
+            String preferredPackage = call.getString("preferredPackage", "");
+            String preferredAppName = call.getString("preferredAppName", "");
+            NativeAppLimitMonitor monitor = NativeAppLimitMonitor.getInstance(context);
+            monitor.attach(context);
+            JSONObject res = monitor.simulateThresholdReached(preferredPackage, preferredAppName);
+            call.resolve(new JSObject(res.toString()));
+        } catch (Exception e) {
+            JSObject fail = createResult(false, "模拟达到使用阈值失败: " + e.getMessage());
+            fail.put("errorCode", "SIMULATE_BRIDGE_ERROR");
+            call.resolve(fail);
+        }
+    }
+
+    @PluginMethod
+    public void respondToNativeAppLockAsk(PluginCall call) {
+        String askId = call.getString("askId", "");
+        String decision = call.getString("decision", "DENY");
+        NativeAppLimitMonitor.getInstance(getContext()).completeBackgroundAsk(askId, decision);
+        call.resolve(createResult(true, "已反馈用户授权结果: " + decision));
+    }
+
+    @PluginMethod
     public void clearNativeAppLock(PluginCall call) {
         Context context = getContext();
         String lockId = call.getString("lockId", "");
@@ -2868,6 +3032,9 @@ public class AndroidPermissionBridge extends Plugin {
     public void getNativeAppLockStatus(PluginCall call) {
         Context context = getContext();
         AppLockOverlayController ctrl = AppLockOverlayController.getInstance(context);
+        NativeAppLimitMonitor monitor = NativeAppLimitMonitor.getInstance(context);
+        JSONObject monSnap = monitor.getDiagnosticsSnapshot();
+
         JSObject ret = new JSObject();
         ret.put("isNativeAndroid", true);
         ret.put("canDisplayOverlay", ctrl.canDisplayOverlayNow());
@@ -2876,6 +3043,41 @@ public class AndroidPermissionBridge extends Plugin {
         ret.put("isShowingOverlay", ctrl.isShowingOverlay());
         ret.put("currentLockedPackage", ctrl.getCurrentLockedPackage());
         ret.put("activeCount", AppLockStore.getActiveLocks(context).length());
+
+        // Overlay anti-flicker & animation diagnostics
+        ret.put("overlayLifecycleState", ctrl.getOverlayLifecycleState());
+        ret.put("activeWindowType", ctrl.getActiveWindowTypeLabel());
+        ret.put("lockAnimationRunning", ctrl.isLockAnimationRunning());
+        ret.put("unlockAnimationRunning", ctrl.isUnlockAnimationRunning());
+        ret.put("lastRealForegroundPackage", ctrl.getLastRealForegroundPackage());
+        ret.put("mainActivityActuallyForeground", ctrl.isMainActivityActuallyForeground());
+
+        // NativeAppLimitMonitor state & logs
+        try {
+            ret.put("monitorState", monSnap.optString("monitorState", "IDLE"));
+            ret.put("foregroundPackage", monSnap.optString("foregroundPackage", ""));
+            ret.put("foregroundAppName", monSnap.optString("foregroundAppName", ""));
+            ret.put("foregroundInMonitoredPackages", monSnap.optBoolean("foregroundInMonitoredPackages", false));
+            ret.put("currentMonitoredPackage", monSnap.optString("currentMonitoredPackage", ""));
+            ret.put("currentMonitoredAppName", monSnap.optString("currentMonitoredAppName", ""));
+            ret.put("continuousStartAt", monSnap.optLong("continuousStartAt", 0L));
+            ret.put("continuousElapsedSeconds", monSnap.optLong("continuousElapsedSeconds", 0L));
+            ret.put("thresholdMinutes", monSnap.optInt("thresholdMinutes", 30));
+            ret.put("graceSeconds", monSnap.optInt("graceSeconds", 45));
+            ret.put("lockDurationMinutes", monSnap.optInt("lockDurationMinutes", 15));
+            ret.put("monitoredPackagesCount", monSnap.optInt("monitoredPackagesCount", 0));
+            ret.put("pendingGracePackage", monSnap.optString("pendingGracePackage", ""));
+            ret.put("pendingGraceEndsAt", monSnap.optLong("pendingGraceEndsAt", 0L));
+            ret.put("lastWarningAt", monSnap.optLong("lastWarningAt", 0L));
+            ret.put("lastLockAt", monSnap.optLong("lastLockAt", 0L));
+            ret.put("lastFailureReason", monSnap.optString("lastFailureReason", ""));
+            ret.put("lastEventDetail", monSnap.optString("lastEventDetail", ""));
+            JSONArray logsArr = monSnap.optJSONArray("logs");
+            ret.put("logs", logsArr != null ? new JSArray(logsArr.toString()) : new JSArray());
+        } catch (Exception e) {
+            ret.put("logs", new JSArray());
+        }
+
         call.resolve(ret);
     }
 

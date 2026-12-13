@@ -391,6 +391,9 @@ export function saveApiSettings(input: Partial<ApiSettings>): void {
 
     localStorage.setItem(STORAGE_KEY_API_SETTINGS_V1, JSON.stringify(sanitized));
     syncVisionConfigToNative(nextRecImage);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('app_lock_sync_requested'));
+    }
   } catch (e) {
     console.error('[apiConfigStore] Failed to save api settings:', e);
   }
@@ -554,6 +557,9 @@ export function clearApiSettings(): void {
     if (typeof localStorage === 'undefined') return;
     localStorage.removeItem(STORAGE_KEY_API_SETTINGS_V1);
     void androidPermissionBridgeClient.clearVisionApiConfig();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('app_lock_sync_requested'));
+    }
   } catch (e) {
     console.error('[apiConfigStore] Failed to clear api settings:', e);
   }

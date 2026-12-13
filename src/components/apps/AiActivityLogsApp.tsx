@@ -861,6 +861,46 @@ export const AiActivityLogsApp: React.FC<AiActivityLogsAppProps> = ({
                     {selectedLog.permissionResult} / {selectedLog.executionResult}
                   </span>
                 </div>
+                {(selectedLog.callSite || selectedLog.metadata?.callSite) && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-zinc-400 shrink-0">callSite:</span>
+                    <span className="font-mono text-zinc-200 break-all text-right">
+                      {selectedLog.callSite || selectedLog.metadata?.callSite}
+                    </span>
+                  </div>
+                )}
+                {(selectedLog.captureSource || selectedLog.metadata?.captureSource) && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-zinc-400 shrink-0">captureSource:</span>
+                    <span className="font-mono text-emerald-300 break-all text-right">
+                      {selectedLog.captureSource || selectedLog.metadata?.captureSource}
+                    </span>
+                  </div>
+                )}
+                {(selectedLog.captureMethod || selectedLog.metadata?.captureMethod) && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-zinc-400 shrink-0">captureMethod:</span>
+                    <span className="font-mono text-zinc-300 break-all text-right">
+                      {selectedLog.captureMethod || selectedLog.metadata?.captureMethod}
+                    </span>
+                  </div>
+                )}
+                {(typeof selectedLog.isAutonomous === 'boolean' || typeof selectedLog.metadata?.isAutonomous === 'boolean') && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-zinc-400 shrink-0">isAutonomous:</span>
+                    <span className="font-mono text-zinc-200">
+                      {String(selectedLog.isAutonomous ?? selectedLog.metadata?.isAutonomous)}
+                    </span>
+                  </div>
+                )}
+                {(selectedLog.buildVersion || selectedLog.metadata?.buildVersion) && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-zinc-400 shrink-0">buildVersion / SHA:</span>
+                    <span className="font-mono text-zinc-400 break-all text-right">
+                      {selectedLog.buildVersion || selectedLog.metadata?.buildVersion} · {selectedLog.commitSha || selectedLog.metadata?.commitSha || '-'}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {selectedLog.metadata && Object.keys(selectedLog.metadata).length > 0 && (

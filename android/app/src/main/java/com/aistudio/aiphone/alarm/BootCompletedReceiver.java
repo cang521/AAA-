@@ -23,6 +23,7 @@ public class BootCompletedReceiver extends BroadcastReceiver {
         if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             try {
                 int count = ScheduledAlarmManager.rescheduleAllOnBoot(context);
+                AppLockStore.clearContinuousSessionOnBoot(context);
                 int remainingLocks = AppLockStore.pruneExpiredLocks(context);
                 if (remainingLocks > 0 && AiAccessibilityService.isRunning()) {
                     AppLockOverlayController.getInstance(context).recheckNow();

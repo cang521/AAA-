@@ -7,6 +7,8 @@ import android.content.SharedPreferences;
 import android.os.PowerManager;
 import android.util.Log;
 
+import com.aistudio.aiphone.applock.AppLockOverlayController;
+import com.aistudio.aiphone.applock.AppLockStore;
 import com.aistudio.aiphone.plugins.AndroidPermissionBridge;
 
 import org.json.JSONObject;
@@ -55,7 +57,21 @@ public class ScheduledAlarmReceiver extends BroadcastReceiver {
                 blockedByDnd = isGloballyPausedOrDnd(context, now);
             }
 
-            if (!blockedByDnd && ("send_notification".equals(actionType)
+            if ("unlock_app_lock".equals(actionType)) {
+                String lockId = "";
+                try {
+                    JSONObject p = new JSONObject(payloadJson != null && !payloadJson.isEmpty() ? payloadJson : "{}");
+                    lockId = p.optString("lockId", "");
+                } catch (Throwable ignored) {}
+                AppLockOverlayController ctrl = AppLockOverlayController.getInstance(context);
+                if (ctrl.isShowingOverlay()) {
+                    ctrl.triggerEarlyUnlockWithAnimation(lockId);
+                } else if (!lockId.isEmpty()) {
+                    AppLockStore.removeActiveLockById(context, lockId);
+                } else {
+                    AppLockStore.pruneExpiredLocks(context);
+                }
+            } else if (!blockedByDnd && ("send_notification".equals(actionType)
                 || "send_chat_message".equals(actionType)
                 || "run_background_care".equals(actionType)
                 || "open_applet_page".equals(actionType))) {

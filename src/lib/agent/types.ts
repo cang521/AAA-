@@ -221,6 +221,12 @@ export interface AiActivityLog {
   executionResult: ActivityExecutionResult;
   failureReason?: string;
   relatedMessageId?: string;
+  callSite?: string;
+  captureSource?: string;
+  captureMethod?: string;
+  isAutonomous?: boolean;
+  buildVersion?: string;
+  commitSha?: string;
   metadata?: Record<string, any>;
 }
 

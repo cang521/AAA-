@@ -25,6 +25,7 @@ import android.widget.TextView;
 import androidx.annotation.NonNull;
 
 import com.aistudio.aiphone.applock.AppLockOverlayController;
+import com.aistudio.aiphone.applock.NativeAppLimitMonitor;
 import com.aistudio.aiphone.screen.ScreenSensitivityDetector;
 import com.aistudio.aiphone.screen.ScreenViewErrorCodes;
 
@@ -107,6 +108,7 @@ public class AiAccessibilityService extends AccessibilityService {
     private static volatile AiAccessibilityService activeInstance = null;
     private static volatile String latestForegroundPackage = "";
     private static volatile long latestForegroundChangedAt = 0L;
+    private static volatile long latestForegroundChangedElapsedAt = 0L;
     private static volatile long lastRawEventAt = 0L;
 
     private static final AtomicBoolean screenshotInFlight = new AtomicBoolean(false);
@@ -135,6 +137,10 @@ public class AiAccessibilityService extends AccessibilityService {
 
     public static long getLatestForegroundChangedAt() {
         return latestForegroundChangedAt;
+    }
+
+    public static long getLatestForegroundChangedElapsedAt() {
+        return latestForegroundChangedElapsedAt;
     }
 
     public static void addForegroundChangeListener(ForegroundChangeListener listener) {
@@ -483,32 +489,11 @@ public class AiAccessibilityService extends AccessibilityService {
     }
 
     /**
-     * Compact non-blocking fallback banner rendered via TYPE_ACCESSIBILITY_OVERLAY
-     * strictly when OS notification channels / POST_NOTIFICATIONS are unavailable.
+     * Deprecated/disabled: AI screen view MUST use real Android OS Notification (ai_screen_view_notice_v2).
+     * Never substitute an Accessibility overlay banner. Always returns false.
      */
     public static boolean showAccessibilityFallbackNotice(final String noticeText, final long durationMs) {
-        final AiAccessibilityService svc = activeInstance;
-        if (svc == null || !isServiceRunning) {
-            return false;
-        }
-        final CountDownLatch latch = new CountDownLatch(1);
-        final AtomicBoolean shown = new AtomicBoolean(false);
-        mainHandler.post(() -> {
-            try {
-                shown.set(svc.showNoticeOverlayInternal(noticeText, durationMs));
-            } catch (Throwable t) {
-                Log.w(TAG, "showAccessibilityFallbackNotice failed: " + t.getClass().getSimpleName());
-                shown.set(false);
-            } finally {
-                latch.countDown();
-            }
-        });
-        try {
-            latch.await(1_500L, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-        return shown.get();
+        return false;
     }
 
     public static void cancelAccessibilityFallbackNotice() {
@@ -592,6 +577,7 @@ public class AiAccessibilityService extends AccessibilityService {
         cleanupEphemeralScreenCache(this);
         refreshImePackagesIfNeeded(true);
         AppLockOverlayController.getInstance(this).attach(this);
+        NativeAppLimitMonitor.getInstance(this).attach();
         Log.i(TAG, "AiAccessibilityService successfully connected");
     }
 
@@ -614,6 +600,12 @@ public class AiAccessibilityService extends AccessibilityService {
             return;
         }
 
+        // Prevent flicker loop: ignore self-package window events caused by our own Accessibility overlay
+        if (getPackageName().equals(pkg)
+            && AppLockOverlayController.getInstance(this).shouldIgnoreOwnPackageWindowEvent()) {
+            return;
+        }
+
         long nowElapsed = SystemClock.elapsedRealtime();
         if (pkg.equals(latestForegroundPackage) && (nowElapsed - lastRawEventAt) < 1500L) {
             return;
@@ -625,6 +617,7 @@ public class AiAccessibilityService extends AccessibilityService {
         latestForegroundPackage = pkg;
         if (changed || latestForegroundChangedAt <= 0L) {
             latestForegroundChangedAt = nowWall;
+            latestForegroundChangedElapsedAt = nowElapsed;
         }
 
         for (ForegroundChangeListener listener : listeners) {
@@ -676,6 +669,7 @@ public class AiAccessibilityService extends AccessibilityService {
         activeInstance = null;
         screenshotInFlight.set(false);
         removeNoticeOverlayInternal();
+        NativeAppLimitMonitor.getInstance(this).detach();
         AppLockOverlayController.getInstance(this).detach();
         Log.w(TAG, "AiAccessibilityService interrupted");
     }
@@ -688,6 +682,7 @@ public class AiAccessibilityService extends AccessibilityService {
         screenshotInFlight.set(false);
         removeNoticeOverlayInternal();
         cleanupEphemeralScreenCache(this);
+        NativeAppLimitMonitor.getInstance(this).detach();
         AppLockOverlayController.getInstance(this).detach();
         Log.i(TAG, "AiAccessibilityService destroyed");
     }

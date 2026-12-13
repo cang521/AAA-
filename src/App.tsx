@@ -272,11 +272,6 @@ export function App() {
   const [activeAskPrompt, setActiveAskPrompt] = useState<AgentAskPrompt | null>(null);
   const [activeNotification, setActiveNotification] = useState<InPhoneNotification | null>(null);
   const [activeAppLockOverlay, setActiveAppLockOverlay] = useState<OverlayViewState | null>(null);
-  const [screenViewBanner, setScreenViewBanner] = useState<{
-    aiName: string;
-    avatarDataUrl?: string;
-    noticeText: string;
-  } | null>(null);
 
   const navigateToWechatChat = useCallback((aiId: string) => {
     const targetId = (aiId || '').trim();
@@ -437,31 +432,6 @@ export function App() {
         if (logs.length > 0) permissionManager.importNativeScreenViewLogs(logs);
       })
       .catch(() => {});
-
-    let bannerTimer: ReturnType<typeof setTimeout> | null = null;
-    const handleWebScreenViewNotice = (e: Event) => {
-      const detail = (e as CustomEvent<{
-        aiName?: string;
-        avatarDataUrl?: string;
-        noticeText?: string;
-        durationMs?: number;
-      }>).detail;
-      if (!detail?.noticeText) return;
-      setScreenViewBanner({
-        aiName: detail.aiName || 'AI好友',
-        avatarDataUrl: detail.avatarDataUrl,
-        noticeText: detail.noticeText,
-      });
-      if (bannerTimer) clearTimeout(bannerTimer);
-      bannerTimer = setTimeout(() => {
-        setScreenViewBanner(null);
-      }, detail.durationMs || 4000);
-    };
-    window.addEventListener('ai_screen_view_notice_banner', handleWebScreenViewNotice);
-    return () => {
-      window.removeEventListener('ai_screen_view_notice_banner', handleWebScreenViewNotice);
-      if (bannerTimer) clearTimeout(bannerTimer);
-    };
   }, []);
 
   // Automatically ensure independent local memory vaults exist for each AI character
@@ -1093,24 +1063,6 @@ export function App() {
         {/* In-Phone Native Style ASK Handshake Dialog */}
         {activeAskPrompt && (
           <InPhoneAskDialog prompt={activeAskPrompt} />
-        )}
-
-        {/* In-Phone Web Preview Screen-View Notice Pill */}
-        {screenViewBanner && (
-          <div className="pointer-events-none absolute top-11 left-1/2 -translate-x-1/2 z-[95] px-3 py-1.5 rounded-full bg-zinc-900/90 text-white shadow-lg border border-white/15 flex items-center gap-2 backdrop-blur-md">
-            {screenViewBanner.avatarDataUrl ? (
-              <img
-                src={screenViewBanner.avatarDataUrl}
-                alt=""
-                className="w-4 h-4 rounded-full object-cover shrink-0"
-              />
-            ) : (
-              <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse shrink-0" />
-            )}
-            <span className="text-[11px] font-medium whitespace-nowrap">
-              {screenViewBanner.noticeText}
-            </span>
-          </div>
         )}
 
         {/* Timed App Lock Overlay Modal (separate from floating_bubble) */}

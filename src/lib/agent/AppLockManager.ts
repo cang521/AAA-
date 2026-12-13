@@ -1,22 +1,28 @@
 /**
  * AppLockManager.ts
  *
- * Orchestrates the complete AI Timed App Lock pipeline:
- * 1. Monitors real foreground app + continuous usage minutes from Android native / DeviceContextManager.
- * 2. Enforces DND_TODAY, allowedAiIds, Tier 2 `app_time_limit` (DENY / ASK / ALLOW), and SceneRules.
- * 3. Sends an in-persona warning message via `/api/gemini/app-lock-reason` (`stage: 'warning'`)
- *    and enters a grace period countdown (`rule.graceSeconds`).
- * 4. When grace expires, re-checks foreground app; if user is still on the target app,
- *    generates AI lock reason (`stage: 'lock'`), persists ActiveAppLock, schedules backup
- *    `unlock_app_lock` alarm, and activates Android native overlay (+ Web preview overlay).
+ * Coordinates Web-side reconciliation, visual full-screen overlay testing,
+ * threshold simulation, and Android native ASK forwarding.
+ *
+ * IMPORTANT:
+ * - On native Android, automatic timed monitoring (`NativeAppLimitMonitor.java`),
+ *   grace countdowns, LLM copy generation, and full-screen overlays (`AppLockOverlayController.java`)
+ *   run independently in Android Java without relying on WebView/JS timers.
  */
 
-import { appTimeLimitStore, ActiveAppLock, AppTimeLimitRule } from './AppTimeLimitStore';
+import {
+  appTimeLimitStore,
+  ActiveAppLock,
+  AppTimeLimitRule,
+  getAppUsageMonitoringConfig,
+} from './AppTimeLimitStore';
 import { permissionManager } from './PermissionManager';
 import { activityLogger } from './ActivityLogger';
 import { askPromptBridge } from './askPromptBridge';
-import { deviceContextManager } from './DeviceContextManager';
-import { androidPermissionBridgeClient } from './AndroidPermissionBridgeClient';
+import {
+  androidPermissionBridgeClient,
+  SimulateAppLimitResult,
+} from './AndroidPermissionBridgeClient';
 import { scheduledWakeupStore } from './ScheduledWakeupStore';
 import { apiFetch, ensureBackendReady } from '../localBackend';
 import { getApiConfigForEngine } from '../apiConfigStore';
@@ -37,13 +43,13 @@ type OverlayListener = (overlay: OverlayViewState | null) => void;
 
 class AppLockManager {
   private static instance: AppLockManager;
-  private monitorTimer: ReturnType<typeof setInterval> | null = null;
+  private reconcileTimer: ReturnType<typeof setInterval> | null = null;
   private isTicking = false;
   private activeGraceTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
-  private sessionCooldowns: Map<string, number> = new Map();
   private currentOverlay: OverlayViewState | null = null;
   private overlayListeners: Set<OverlayListener> = new Set();
   private unsubCharacters: (() => void) | null = null;
+  private unsubNativeAsk: (() => void) | null = null;
 
   private constructor() {}
 
@@ -74,7 +80,7 @@ class AppLockManager {
   }
 
   public startMonitoring(): () => void {
-    if (this.monitorTimer) {
+    if (this.reconcileTimer) {
       return () => this.stopMonitoring();
     }
 
@@ -85,6 +91,35 @@ class AppLockManager {
       this.unsubCharacters = subscribeCharactersChange((chars) => {
         appTimeLimitStore.syncWithCharacters(chars);
       });
+    }
+
+    if (androidPermissionBridgeClient.isNativeAndroid() && !this.unsubNativeAsk) {
+      void androidPermissionBridgeClient
+        .addAppLimitAskListener((payload) => {
+          const currentScene = permissionManager.getCurrentScene();
+          const sceneRule = permissionManager.getSceneRule(currentScene);
+          void askPromptBridge
+            .requestUserConfirmation({
+              aiId: payload.aiId,
+              aiName: payload.aiName,
+              actionType: 'app_time_limit',
+              permissionId: 'app_time_limit',
+              actionTitle: `限时提醒并锁定【${payload.targetAppName}】`,
+              sceneName: sceneRule.sceneName,
+              description: `你已连续使用【${payload.targetAppName}】达到预设阈值（${payload.thresholdMinutes} 分钟），允许【${payload.aiName}】发送提醒并在宽限期后锁定 ${payload.lockDurationMinutes} 分钟吗？`,
+            })
+            .then((decision) =>
+              androidPermissionBridgeClient.respondToNativeAppLockAsk(
+                payload.askId,
+                decision.allowed ? 'ALLOW' : 'DENY'
+              )
+            );
+        })
+        .then((unsub) => {
+          if (unsub) {
+            this.unsubNativeAsk = unsub;
+          }
+        });
     }
 
     const handleExpiredAlarm = (e: Event) => {
@@ -105,8 +140,9 @@ class AppLockManager {
       window.addEventListener('app_lock_expired_alarm', handleExpiredAlarm);
     }
 
-    this.monitorTimer = setInterval(() => {
-      void this.tick();
+    // Lightweight lock-expiration reconciliation ONLY (no JS foreground polling)
+    this.reconcileTimer = setInterval(() => {
+      void this.reconcileExpiredLocks();
     }, 5000);
 
     return () => {
@@ -118,9 +154,9 @@ class AppLockManager {
   }
 
   public stopMonitoring(): void {
-    if (this.monitorTimer) {
-      clearInterval(this.monitorTimer);
-      this.monitorTimer = null;
+    if (this.reconcileTimer) {
+      clearInterval(this.reconcileTimer);
+      this.reconcileTimer = null;
     }
     this.activeGraceTimers.forEach((t) => clearTimeout(t));
     this.activeGraceTimers.clear();
@@ -128,13 +164,16 @@ class AppLockManager {
       this.unsubCharacters();
       this.unsubCharacters = null;
     }
+    if (this.unsubNativeAsk) {
+      this.unsubNativeAsk();
+      this.unsubNativeAsk = null;
+    }
   }
 
-  public async tick(): Promise<void> {
+  public async reconcileExpiredLocks(): Promise<void> {
     if (this.isTicking) return;
     this.isTicking = true;
     try {
-      // 1. Reconcile expired locks first (always runs even under DND)
       const expired = appTimeLimitStore.pruneExpiredLocks(true);
       for (const exp of expired) {
         if (this.currentOverlay?.lock.lockId === exp.lockId && this.currentOverlay.mode === 'active') {
@@ -152,46 +191,18 @@ class AppLockManager {
         });
       }
 
-      // Check current preview overlay expiration
       if (
         this.currentOverlay &&
         this.currentOverlay.mode === 'active' &&
         Date.now() >= this.currentOverlay.lock.lockEndTime
       ) {
-        this.beginUnlockOverlayAnimation(this.currentOverlay.lock, '定时锁定时间已到，正在恢复访问...');
+        this.beginUnlockOverlayAnimation(
+          this.currentOverlay.lock,
+          this.currentOverlay.lock.isVisualTest
+            ? '视觉测试预览已自动结束'
+            : '定时锁定时间已到，正在恢复访问...'
+        );
       }
-
-      // 2. Check master enabled + DND
-      const config = appTimeLimitStore.getConfig();
-      if (!config.enabled || config.rules.length === 0) return;
-      if (permissionManager.isDoNotDisturbToday()) return;
-
-      // 3. Check real foreground app status
-      const diag = await deviceContextManager.getDiagnosticsSnapshot(false);
-      const fg = diag.foregroundApp;
-      if (!fg.available || !fg.packageName) return;
-
-      const rule = config.rules.find(
-        (r) => r.enabled && r.packageName.toLowerCase() === fg.packageName!.toLowerCase()
-      );
-      if (!rule) return;
-
-      // Already locked?
-      if (appTimeLimitStore.getActiveLockByPackage(rule.packageName)) return;
-
-      // Already in grace countdown or cooldown?
-      if (this.activeGraceTimers.has(rule.packageName)) return;
-      const lastAttempt = this.sessionCooldowns.get(rule.packageName) || 0;
-      if (Date.now() - lastAttempt < 2 * 60_000) return;
-
-      const continuousMinutes = Number(fg.continuousUsageMinutes || 0);
-      if (continuousMinutes < rule.thresholdMinutes) return;
-
-      const managingAi = this.selectManagingAi(config.allowedAiIds);
-      if (!managingAi) return;
-
-      this.sessionCooldowns.set(rule.packageName, Date.now());
-      await this.startWarningAndGraceSequence(rule, managingAi, continuousMinutes);
     } finally {
       this.isTicking = false;
     }
@@ -201,9 +212,8 @@ class AppLockManager {
     const characters = loadCharacters();
     if (characters.length === 0) return null;
 
-    const candidates = allowedAiIds.length > 0
-      ? characters.filter((c) => allowedAiIds.includes(c.id))
-      : characters;
+    const candidates =
+      allowedAiIds.length > 0 ? characters.filter((c) => allowedAiIds.includes(c.id)) : characters;
 
     for (const char of candidates) {
       const cfg = permissionManager.getAiConfig(char.id);
@@ -213,6 +223,173 @@ class AppLockManager {
       }
     }
     return null;
+  }
+
+  private buildCompactAvatar(rawAvatar?: string): string {
+    if (!rawAvatar || typeof rawAvatar !== 'string') return '';
+    const trimmed = rawAvatar.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('data:')) {
+      return trimmed.length <= 42000 ? trimmed : '';
+    }
+    return trimmed.length <= 2048 ? trimmed : '';
+  }
+
+  /**
+   * 1) Pure visual overlay & ~4s vector shackle animation test.
+   * Never mutates monitoredPackages, never writes persistent third-party lock rules.
+   */
+  public async triggerVisualTestOverlay(preferredAi?: AiCharacter): Promise<{
+    success: boolean;
+    message: string;
+  }> {
+    const config = appTimeLimitStore.getConfig();
+    const characters = loadCharacters();
+    const ai =
+      preferredAi ||
+      characters.find((c) => config.allowedAiIds.includes(c.id)) ||
+      characters[0] ||
+      ({
+        id: 'default_ai',
+        name: 'AI 管理员',
+        avatar: '',
+        wxid: 'ai_admin',
+        persona: '细心关心用户休息的好友',
+      } as AiCharacter);
+
+    const now = Date.now();
+    const lockDurationMinutes = Math.max(1, config.globalRule.lockDurationMinutes || 15);
+    const visualLock: ActiveAppLock = {
+      lockId: `visual_test_${now}`,
+      targetPackage: 'com.aistudio.aiphone.visualtest',
+      targetAppName: '全屏锁层视觉测试',
+      aiId: ai.id,
+      aiName: ai.name,
+      aiAvatar: this.buildCompactAvatar(ai.avatar),
+      reason: '这是一次全屏锁层与约 4 秒矢量锁扣动画的视觉效果测试，不会保存为永久锁定规则。',
+      lockStartTime: now,
+      lockEndTime: now + lockDurationMinutes * 60_000,
+      introPlayed: false,
+      earlyUnlockAllowed: true,
+      emergencyExitEnabled: false,
+      isVisualTest: true,
+    };
+
+    if (androidPermissionBridgeClient.isNativeAndroid()) {
+      const res = await androidPermissionBridgeClient.showVisualTestAppLock(visualLock);
+      if (res.success) {
+        return {
+          success: true,
+          message: res.message || '已拉起 Android 原生全屏锁层与约 4 秒矢量锁扣动画',
+        };
+      }
+      // Fallback to in-app visual overlay preview if native overlay permission is not yet granted
+      this.setOverlay({ lock: visualLock, mode: 'active' });
+      return {
+        success: false,
+        message: `${res.message || '原生悬浮锁层未就绪'}，已在应用内展示全屏矢量锁扣动画预览`,
+      };
+    }
+
+    this.setOverlay({ lock: visualLock, mode: 'active' });
+    return {
+      success: true,
+      message: '已拉起全屏锁层与约 4 秒矢量锁扣动画预览',
+    };
+  }
+
+  /**
+   * 2) Real threshold simulation: validates unified `monitoredPackages`, master switches,
+   * AI selection, Tier-2 `app_time_limit` permission (including ASK), AI warning copy,
+   * grace countdown, and final foreground re-check -> lock.
+   */
+  public async simulateThresholdFlow(preferredPkg?: string): Promise<SimulateAppLimitResult> {
+    const usageCfg = getAppUsageMonitoringConfig();
+    const config = appTimeLimitStore.getConfig();
+
+    if (!usageCfg.enabled) {
+      return {
+        success: false,
+        errorCode: 'MONITORING_DISABLED',
+        message: '「应用使用监测」总开关未开启，请先前往开启监测。',
+      };
+    }
+    if (!config.enabled) {
+      return {
+        success: false,
+        errorCode: 'APP_LIMIT_DISABLED',
+        message: '「AI 限时锁定」开关已关闭，请先开启后再模拟。',
+      };
+    }
+    if (permissionManager.isDoNotDisturbToday()) {
+      return {
+        success: false,
+        errorCode: 'DND_TODAY',
+        message: '「今天别管我」免打扰模式已开启，已拦截限时提醒与锁定。',
+      };
+    }
+    if (usageCfg.monitoredPackages.length === 0) {
+      return {
+        success: false,
+        errorCode: 'NO_MONITORED_APPS',
+        message: '当前「应用使用监测」尚未勾选任何受管控 APP，请前往勾选后再测试。',
+      };
+    }
+
+    if (androidPermissionBridgeClient.isNativeAndroid()) {
+      await appTimeLimitStore.syncToNative();
+      return await androidPermissionBridgeClient.simulateNativeAppLimitThreshold({
+        preferredPackage: preferredPkg,
+      });
+    }
+
+    // Web preview fallback executing the same unified rule -> permission -> warning -> grace -> lock steps
+    const targetPkg =
+      preferredPkg && usageCfg.monitoredPackages.includes(preferredPkg)
+        ? preferredPkg
+        : usageCfg.monitoredPackages[0];
+    const rule = appTimeLimitStore.buildRuntimeRule(targetPkg, targetPkg);
+    const managingAi = this.selectManagingAi(config.allowedAiIds);
+    if (!managingAi) {
+      const reason = '没有可用且未被禁止(app_time_limit != DENY)的 AI 管理员';
+      activityLogger.log({
+        aiId: 'system',
+        aiName: '系统主控',
+        eventType: 'ACTION_REQUEST',
+        requestedAction: `模拟阈值检查【${rule.appName}】`,
+        trigger: `连续使用达 ${rule.thresholdMinutes} 分钟`,
+        permissionResult: 'DENY',
+        executionResult: 'REJECTED',
+        failureReason: reason,
+        metadata: { actionId: 'app_time_limit', packageName: targetPkg },
+      });
+      return {
+        success: false,
+        errorCode: 'NO_PERMITTED_AI',
+        message: reason,
+      };
+    }
+
+    const started = await this.startWarningAndGraceSequence(
+      rule,
+      managingAi,
+      rule.thresholdMinutes,
+      true
+    );
+    if (!started) {
+      return {
+        success: false,
+        errorCode: 'PERMISSION_REJECTED',
+        message: '权限检查未通过或用户拒绝授权，未进入宽限期倒计时。',
+      };
+    }
+    return {
+      success: true,
+      targetPackage: rule.packageName,
+      targetAppName: rule.appName,
+      graceSeconds: rule.graceSeconds,
+      message: `已通过【${managingAi.name}】发送提醒，正在倒计时 ${rule.graceSeconds} 秒宽限期...`,
+    };
   }
 
   private async verifyAppLimitPermission(ai: AiCharacter, rule: AppTimeLimitRule): Promise<boolean> {
@@ -283,12 +460,12 @@ class AppLockManager {
   private async startWarningAndGraceSequence(
     rule: AppTimeLimitRule,
     ai: AiCharacter,
-    continuousMinutes: number
-  ): Promise<void> {
+    continuousMinutes: number,
+    isWebSimulation = false
+  ): Promise<boolean> {
     const allowed = await this.verifyAppLimitPermission(ai, rule);
-    if (!allowed) return;
+    if (!allowed) return false;
 
-    // 1. Generate AI Warning copy and send WeChat message + notification
     const warningText = await this.generateAiLimitCopy({
       character: ai,
       targetAppName: rule.appName,
@@ -323,39 +500,47 @@ class AppLockManager {
       metadata: { actionId: 'app_time_limit', graceSeconds: rule.graceSeconds, warningText },
     });
 
-    // 2. Grace countdown timer; when finished, re-check foreground app before locking
+    const existing = this.activeGraceTimers.get(rule.packageName);
+    if (existing) {
+      clearTimeout(existing);
+    }
+
     const timer = setTimeout(() => {
       this.activeGraceTimers.delete(rule.packageName);
-      void this.completeLockAfterGrace(rule, ai, continuousMinutes);
+      void this.completeLockAfterGrace(rule, ai, continuousMinutes, isWebSimulation);
     }, Math.max(5, rule.graceSeconds) * 1000);
 
     this.activeGraceTimers.set(rule.packageName, timer);
+    return true;
   }
 
   private async completeLockAfterGrace(
     rule: AppTimeLimitRule,
     ai: AiCharacter,
-    continuousMinutes: number
+    continuousMinutes: number,
+    isWebSimulation = false
   ): Promise<void> {
     if (permissionManager.isDoNotDisturbToday()) return;
 
-    const fg = await androidPermissionBridgeClient.getForegroundAppStatus();
-    if (!fg.available || !fg.packageName) return;
-    if (fg.packageName.toLowerCase() !== rule.packageName.toLowerCase()) {
-      activityLogger.log({
-        aiId: ai.id,
-        aiName: ai.name,
-        eventType: 'ACTION_REQUEST',
-        requestedAction: `结束限时宽限期检查【${rule.appName}】`,
-        trigger: '宽限倒计时结束',
-        permissionResult: 'ALLOW',
-        executionResult: 'SUCCESS',
-        metadata: { actionId: 'app_time_limit', outcome: 'user_exited_app' },
-      });
-      return;
+    if (!isWebSimulation || androidPermissionBridgeClient.isNativeAndroid()) {
+      const fg = await androidPermissionBridgeClient.getForegroundAppStatus();
+      if (!fg.available || !fg.packageName) return;
+      if (fg.packageName.toLowerCase() !== rule.packageName.toLowerCase()) {
+        activityLogger.log({
+          aiId: ai.id,
+          aiName: ai.name,
+          eventType: 'ACTION_REQUEST',
+          requestedAction: `结束限时宽限期检查【${rule.appName}】`,
+          trigger: '宽限倒计时结束',
+          permissionResult: 'ALLOW',
+          executionResult: 'SUCCESS',
+          metadata: { actionId: 'app_time_limit', outcome: 'user_exited_app' },
+        });
+        return;
+      }
     }
 
-    await this.activateLockNow(rule, ai, continuousMinutes, false);
+    await this.activateLockNow(rule, ai, continuousMinutes, true);
   }
 
   /**
@@ -370,8 +555,15 @@ class AppLockManager {
     lockDurationMinutes: number;
     stage: 'warning' | 'lock';
   }): Promise<string> {
-    const { character, targetAppName, targetPackageName, thresholdMinutes, continuousMinutes, lockDurationMinutes, stage } =
-      params;
+    const {
+      character,
+      targetAppName,
+      targetPackageName,
+      thresholdMinutes,
+      continuousMinutes,
+      lockDurationMinutes,
+      stage,
+    } = params;
 
     try {
       await ensureBackendReady();
@@ -403,7 +595,6 @@ class AppLockManager {
       console.warn('[AppLockManager] generateAiLimitCopy fallback:', e);
     }
 
-    // Minimal honest fallback only if AI API is unconfigured/unreachable
     if (stage === 'warning') {
       return `你已经连续刷了 ${continuousMinutes} 分钟【${targetAppName}】啦，再不停下来休息的话，过一会儿我就要帮你暂时锁上 ${lockDurationMinutes} 分钟咯。`;
     }
@@ -411,7 +602,7 @@ class AppLockManager {
   }
 
   /**
-   * Activate a timed lock immediately (called after grace period or by test/preview trigger).
+   * Activate a timed lock (used by ActionExecutor `app_time_limit` and Web simulation).
    */
   public async activateLockNow(
     rule: AppTimeLimitRule,
@@ -437,6 +628,7 @@ class AppLockManager {
       targetAppName: rule.appName,
       aiId: ai.id,
       aiName: ai.name,
+      aiAvatar: this.buildCompactAvatar(ai.avatar),
       reason,
       lockStartTime: now,
       lockEndTime,
@@ -448,7 +640,6 @@ class AppLockManager {
 
     await appTimeLimitStore.upsertActiveLock(lock);
 
-    // Register backup OS alarm for guaranteed expiration cleanup
     await scheduledWakeupStore.createTask({
       aiId: ai.id,
       aiName: ai.name,
@@ -461,7 +652,6 @@ class AppLockManager {
       lockId: lock.lockId,
     });
 
-    // Notify user cleanly
     void nativeNotificationService.notifyAiMessage(
       { id: ai.id, name: ai.name, avatar: ai.avatar },
       `已为你暂时锁定【${rule.appName}】${rule.lockDurationMinutes} 分钟：${reason}`,
@@ -478,7 +668,7 @@ class AppLockManager {
       aiName: ai.name,
       eventType: 'ACTION_REQUEST',
       requestedAction: `限时锁定【${rule.appName}】${rule.lockDurationMinutes} 分钟`,
-      trigger: showInAppModal ? '权限中心锁屏测试 / 即时锁定' : `连续使用达 ${continuousMinutes} 分钟`,
+      trigger: showInAppModal ? '手动/模拟达到限时阈值' : `连续使用达 ${continuousMinutes} 分钟`,
       permissionResult: 'ALLOW',
       executionResult: 'SUCCESS',
       metadata: {
@@ -504,11 +694,12 @@ class AppLockManager {
     lockId: string,
     unlockReason = '已解除应用限时锁定，正在恢复访问...'
   ): Promise<void> {
-    const active = appTimeLimitStore.getActiveLocks().find((l) => l.lockId === lockId);
     if (this.currentOverlay?.lock.lockId === lockId) {
+      if (this.currentOverlay.mode === 'unlocking') return;
       this.beginUnlockOverlayAnimation(this.currentOverlay.lock, unlockReason);
       return;
     }
+    const active = appTimeLimitStore.getActiveLocks().find((l) => l.lockId === lockId);
     await appTimeLimitStore.removeActiveLock(lockId, true);
     if (active) {
       activityLogger.log({
@@ -527,20 +718,22 @@ class AppLockManager {
   private beginUnlockOverlayAnimation(lock: ActiveAppLock, unlockReason: string): void {
     this.setOverlay({ lock, mode: 'unlocking', unlockReason });
     setTimeout(() => {
-      void appTimeLimitStore.removeActiveLock(lock.lockId, false);
+      if (!lock.isVisualTest) {
+        void appTimeLimitStore.removeActiveLock(lock.lockId, false);
+        activityLogger.log({
+          aiId: lock.aiId,
+          aiName: lock.aiName,
+          eventType: 'ACTION_REQUEST',
+          requestedAction: `解除锁定【${lock.targetAppName}】`,
+          trigger: unlockReason,
+          permissionResult: 'ALLOW',
+          executionResult: 'SUCCESS',
+          metadata: { actionId: 'app_time_limit', lockId: lock.lockId },
+        });
+      }
       if (this.currentOverlay?.lock.lockId === lock.lockId) {
         this.setOverlay(null);
       }
-      activityLogger.log({
-        aiId: lock.aiId,
-        aiName: lock.aiName,
-        eventType: 'ACTION_REQUEST',
-        requestedAction: `解除锁定【${lock.targetAppName}】`,
-        trigger: unlockReason,
-        permissionResult: 'ALLOW',
-        executionResult: 'SUCCESS',
-        metadata: { actionId: 'app_time_limit', lockId: lock.lockId },
-      });
     }, 4000);
   }
 

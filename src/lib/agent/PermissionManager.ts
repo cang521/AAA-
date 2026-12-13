@@ -42,10 +42,18 @@ export interface ScreenViewAccessLog {
   permission: string;
   noticeShown: boolean;
   noticeChannel?: string;
+  noticeChannelId?: string;
   captureMethod?: string;
+  captureSource?: string;
+  triggerType?: string;
+  callSite?: string;
+  isAutonomous?: boolean;
+  buildVersion?: string;
+  commitSha?: string;
   success: boolean;
   errorCode?: string;
   errorMessage?: string;
+  failureReason?: string;
   latencyMs?: number;
   tempDataReleased: true;
   source?: string;
@@ -663,6 +671,9 @@ class PermissionManager {
     if (permissionId === 'screen_view') {
       void this.syncScreenViewStateToNative();
     }
+    if (permissionId === 'app_time_limit' && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('app_lock_sync_requested'));
+    }
   }
 
   /**
@@ -875,6 +886,9 @@ class PermissionManager {
       executionResult: 'SUCCESS',
       metadata: { enabled, date: todayStr },
     });
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('app_lock_sync_requested'));
+    }
   }
 
   // ==========================================
@@ -945,10 +959,18 @@ class PermissionManager {
       permission: entry.permission,
       noticeShown: Boolean(entry.noticeShown),
       noticeChannel: entry.noticeChannel,
+      noticeChannelId: entry.noticeChannelId,
       captureMethod: entry.captureMethod,
+      captureSource: entry.captureSource,
+      triggerType: entry.triggerType,
+      callSite: entry.callSite,
+      isAutonomous: entry.isAutonomous,
+      buildVersion: entry.buildVersion,
+      commitSha: entry.commitSha,
       success: Boolean(entry.success),
       errorCode: entry.errorCode,
       errorMessage: cleanError,
+      failureReason: entry.failureReason ? String(entry.failureReason).slice(0, 200) : cleanError,
       latencyMs: entry.latencyMs,
       tempDataReleased: true,
       source: entry.source,
@@ -978,10 +1000,18 @@ class PermissionManager {
         permission: String(raw.permission || 'ALLOW'),
         noticeShown: Boolean(raw.noticeShown),
         noticeChannel: raw.noticeChannel,
+        noticeChannelId: raw.noticeChannelId,
         captureMethod: raw.captureMethod,
+        captureSource: raw.captureSource || raw.source,
+        triggerType: raw.triggerType,
+        callSite: raw.callSite,
+        isAutonomous: typeof raw.isAutonomous === 'boolean' ? raw.isAutonomous : undefined,
+        buildVersion: raw.buildVersion,
+        commitSha: raw.commitSha,
         success: Boolean(raw.success),
         errorCode: raw.errorCode,
         errorMessage: raw.errorMessage,
+        failureReason: raw.failureReason || raw.errorMessage,
         latencyMs: typeof raw.latencyMs === 'number' ? raw.latencyMs : undefined,
         source: raw.source || 'native_background',
       });
@@ -1029,11 +1059,19 @@ class PermissionManager {
         // ignore avatar read failure
       }
 
+      const env = (import.meta as any)?.env || {};
+      const verName = String(env.VITE_APP_VERSION_NAME || '1.1.1');
+      const verCode = String(env.VITE_APP_VERSION_CODE || '3');
+      const buildVersion = `${verName} (${verCode})`;
+      const commitSha = String(env.VITE_GIT_COMMIT_SHA || 'local-workspace');
+
       await androidPermissionBridgeClient.syncScreenViewState({
         globalAutonomousEnabled: this.screenViewPolicy.globalAutonomousEnabled,
         cooldownSeconds: this.screenViewPolicy.cooldownSeconds,
         aiPermissions,
         aiAvatars,
+        buildVersion,
+        commitSha,
       });
     } catch {
       // non-fatal outside Android

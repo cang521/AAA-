@@ -23,6 +23,8 @@ public final class ScreenViewErrorCodes {
     public static final String DND_ACTIVE = "DND_ACTIVE";
     public static final String COOLDOWN_ACTIVE = "COOLDOWN_ACTIVE";
     public static final String AUTONOMOUS_DISABLED = "AUTONOMOUS_DISABLED";
+    public static final String CAPTURE_SOURCE_FORBIDDEN = "CAPTURE_SOURCE_FORBIDDEN";
+    public static final String UNMONITORED_APP = "UNMONITORED_APP";
 
     public static String describe(String code) {
         if (code == null) return "未知错误";
@@ -44,9 +46,9 @@ public final class ScreenViewErrorCodes {
             case RECOGNITION_FAILED:
                 return "图像识别 API 未配置或识别请求失败";
             case NOTICE_PERMISSION_DENIED:
-                return "通知权限或渠道被禁用";
+                return "系统通知权限或 ai_screen_view_notice_v2 渠道未开启，已中止查看屏幕";
             case SCREEN_VIEW_NOTICE_UNAVAILABLE:
-                return "无法展示“正在偷看你”可见提示（通知与无障碍横幅均不可用），已中止静默截图";
+                return "无法发送系统通知提示（未启用真实通知渠道），已中止静默截图";
             case SERVICE_UNAVAILABLE:
                 return "无障碍截图服务当前不可用";
             case UNSUPPORTED_ANDROID_VERSION:
@@ -61,6 +63,10 @@ public final class ScreenViewErrorCodes {
                 return "屏幕查看处于冷却时间内，暂不能再次查看";
             case AUTONOMOUS_DISABLED:
                 return "全局 AI 自主查看屏幕开关已关闭";
+            case CAPTURE_SOURCE_FORBIDDEN:
+                return "AI 自主查看屏幕禁止使用录屏或 MediaProjection 方式";
+            case UNMONITORED_APP:
+                return "当前前台外部应用不在已授权监控名单内，已跳过查看屏幕";
             default:
                 return code;
         }

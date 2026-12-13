@@ -14,6 +14,8 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
+import com.aistudio.aiphone.applock.AppLockOverlayController;
+import com.aistudio.aiphone.applock.NativeAppLimitMonitor;
 import com.aistudio.aiphone.plugins.AndroidPermissionBridge;
 import com.aistudio.aiphone.plugins.LauncherAppearanceManager;
 import com.aistudio.aiphone.plugins.NativeFileExportPlugin;
@@ -198,6 +200,20 @@ public class MainActivity extends BridgeActivity {
         super.onResume();
         applyInsetsIconStyles();
         configureWebViewBackground();
+        AppLockOverlayController.getInstance(this).onMainActivityResumed();
+        NativeAppLimitMonitor.getInstance(this).recheckNow();
+    }
+
+    @Override
+    public void onPause() {
+        AppLockOverlayController.getInstance(this).onMainActivityPaused();
+        super.onPause();
+    }
+
+    @Override
+    public void onDestroy() {
+        AppLockOverlayController.getInstance(this).onMainActivityDestroyed();
+        super.onDestroy();
     }
 }
 

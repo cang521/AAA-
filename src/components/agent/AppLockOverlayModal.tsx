@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Lock, Unlock, MessageCircle, Home, ShieldAlert } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { MessageCircle, Home, ShieldAlert, Unlock } from 'lucide-react';
 import { appTimeLimitStore } from '../../lib/agent/AppTimeLimitStore';
 import { appLockManager, OverlayViewState } from '../../lib/agent/AppLockManager';
 import { androidPermissionBridgeClient } from '../../lib/agent/AndroidPermissionBridgeClient';
@@ -13,6 +13,7 @@ interface AppLockOverlayModalProps {
 }
 
 const ANIMATION_DURATION_MS = 4000;
+const QUICK_RESTORE_DURATION_MS = 250;
 
 function formatMmSs(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -21,82 +22,535 @@ function formatMmSs(ms: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function easeOutCubic(x: number): number {
+  const t = Math.max(0, Math.min(1, x));
+  return 1 - Math.pow(1 - t, 3);
+}
+
+function easeInOutQuad(x: number): number {
+  const t = Math.max(0, Math.min(1, x));
+  return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+}
+
+function overshootInterp(x: number, tension = 2.0): number {
+  const t = Math.max(0, Math.min(1, x)) - 1;
+  return t * t * ((tension + 1) * t + tension) + 1;
+}
+
+interface LockFrameState {
+  bgAlpha: number;
+  shackleOpenFraction: number;
+  lockScale: number;
+  lockAlpha: number;
+  dipOffsetPx: number;
+  glowFraction: number;
+  halo1Progress: number;
+  halo1Alpha: number;
+  halo2Progress: number;
+  halo2Alpha: number;
+  contentReveal: number;
+  lockSettleFraction: number;
+  phaseLabel: string;
+}
+
+interface VectorPadlockSvgProps {
+  frame: LockFrameState;
+  isUnlockMode: boolean;
+}
+
+const VectorPadlockSvg: React.FC<VectorPadlockSvgProps> = ({ frame, isUnlockMode }) => {
+  const angleDeg = -18 * frame.shackleOpenFraction;
+  const liftY = -20 * frame.shackleOpenFraction;
+  const scaleFactor = 1 - 0.34 * frame.lockSettleFraction;
+  const halo1R = 44 + 62 * frame.halo1Progress;
+  const halo2R = 44 + 78 * frame.halo2Progress;
+
+  const shackleColor = isUnlockMode ? '#10B981' : '#38BDF8';
+  const accentColor = isUnlockMode ? '#34D399' : '#0284C7';
+
+  return (
+    <div
+      className="relative flex items-center justify-center transition-none select-none pointer-events-none"
+      style={{
+        height: `${Math.round(196 - 88 * frame.lockSettleFraction)}px`,
+      }}
+    >
+      <svg
+        viewBox="0 0 220 220"
+        className="w-[196px] h-[196px] overflow-visible"
+        style={{
+          transform: `translateY(${frame.dipOffsetPx.toFixed(2)}px) scale(${(
+            frame.lockScale * scaleFactor
+          ).toFixed(4)})`,
+          opacity: frame.lockAlpha,
+        }}
+        aria-hidden="true"
+      >
+        <defs>
+          <linearGradient id="appLockBodyGradLight" x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stopColor="#FFFFFF" />
+            <stop offset="55%" stopColor="#EFF7FF" />
+            <stop offset="100%" stopColor="#D7ECFA" />
+          </linearGradient>
+          <linearGradient id="appLockShackleGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stopColor={shackleColor} />
+            <stop offset="100%" stopColor={accentColor} />
+          </linearGradient>
+          <radialGradient id="appLockKeyholeGlow" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stopColor={shackleColor} stopOpacity={0.8 * frame.glowFraction} />
+            <stop offset="60%" stopColor={shackleColor} stopOpacity={0.28 * frame.glowFraction} />
+            <stop offset="100%" stopColor={shackleColor} stopOpacity="0" />
+          </radialGradient>
+        </defs>
+
+        {/* Concentric expansion halos */}
+        {frame.halo1Alpha > 0.01 && (
+          <circle
+            cx="110"
+            cy="132"
+            r={halo1R}
+            fill="none"
+            stroke={shackleColor}
+            strokeWidth="2.6"
+            strokeOpacity={frame.halo1Alpha}
+          />
+        )}
+        {frame.halo2Alpha > 0.01 && (
+          <circle
+            cx="110"
+            cy="132"
+            r={halo2R}
+            fill="none"
+            stroke={accentColor}
+            strokeWidth="1.8"
+            strokeOpacity={frame.halo2Alpha}
+          />
+        )}
+
+        {/* Inverted-U Shackle (rotates & lifts around left base anchor 86,108; seats cleanly at 0px gap) */}
+        <g
+          transform={`translate(0, ${liftY.toFixed(2)}) rotate(${angleDeg.toFixed(2)}, 86, 108)`}
+        >
+          <path
+            d="M 86 108 L 86 78 A 24 24 0 0 1 134 78 L 134 108"
+            fill="none"
+            stroke="url(#appLockShackleGrad)"
+            strokeWidth="10"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M 89 96 L 89 78 A 21 21 0 0 1 118 59"
+            fill="none"
+            stroke="#FFFFFF"
+            strokeOpacity="0.45"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+          />
+        </g>
+
+        {/* Lock Body */}
+        <rect
+          x="69"
+          y="104"
+          width="82"
+          height="70"
+          rx="16"
+          fill="url(#appLockBodyGradLight)"
+          stroke="#9CD5F6"
+          strokeWidth="2"
+        />
+
+        {/* Top bevel highlight on lock body */}
+        <path
+          d="M 83 107 L 137 107"
+          stroke="#FFFFFF"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeOpacity="0.85"
+        />
+
+        {/* Keyhole Glow */}
+        {frame.glowFraction > 0.02 && (
+          <circle cx="110" cy="138" r="24" fill="url(#appLockKeyholeGlow)" />
+        )}
+
+        {/* Vector Keyhole (circle + tapered slot) */}
+        <circle cx="110" cy="133" r="6.5" fill={isUnlockMode ? '#047857' : '#0F3D5E'} />
+        <path
+          d="M 106.5 137 L 113.5 137 L 115.2 153 C 115.3 154.2 114.4 155 113.2 155 L 106.8 155 C 105.6 155 104.7 154.2 104.8 153 Z"
+          fill={isUnlockMode ? '#047857' : '#0F3D5E'}
+        />
+      </svg>
+    </div>
+  );
+};
+
 export const AppLockOverlayModal: React.FC<AppLockOverlayModalProps> = ({
   overlayState,
   onGoToChat,
   onGoHome,
 }) => {
   const { lock, mode, unlockReason } = overlayState;
+  const isUnlocking = mode === 'unlocking';
+
   const [remainingMs, setRemainingMs] = useState<number>(() => Math.max(0, lock.lockEndTime - Date.now()));
-  const [phaseProgress, setPhaseProgress] = useState<number>(lock.introPlayed ? 100 : 0);
-  const [showIntroBanner, setShowIntroBanner] = useState<boolean>(!lock.introPlayed && mode === 'active');
   const [showEmergencyBox, setShowEmergencyBox] = useState(false);
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState('');
+  const hapticFiredRef = useRef(false);
 
-  // 1-second real countdown synced against epoch lockEndTime
+  const [frame, setFrame] = useState<LockFrameState>(() => {
+    if (mode === 'active' && lock.introPlayed) {
+      return {
+        bgAlpha: 0,
+        shackleOpenFraction: 0,
+        lockScale: 1,
+        lockAlpha: 1,
+        dipOffsetPx: 0,
+        glowFraction: 0.72,
+        halo1Progress: 0,
+        halo1Alpha: 0,
+        halo2Progress: 0,
+        halo2Alpha: 0,
+        contentReveal: 1,
+        lockSettleFraction: 1,
+        phaseLabel: '应用限时锁定已生效',
+      };
+    }
+    return {
+      bgAlpha: isUnlocking ? 1 : 0,
+      shackleOpenFraction: isUnlocking ? 0 : 1,
+      lockScale: isUnlocking ? 1 : 0.78,
+      lockAlpha: isUnlocking ? 1 : 0,
+      dipOffsetPx: 0,
+      glowFraction: isUnlocking ? 0.72 : 0,
+      halo1Progress: 0,
+      halo1Alpha: 0,
+      halo2Progress: 0,
+      halo2Alpha: 0,
+      contentReveal: isUnlocking ? 1 : 0,
+      lockSettleFraction: isUnlocking ? 1 : 0,
+      phaseLabel: isUnlocking ? '正在验证解锁...' : '正在开启专注防护...',
+    };
+  });
+
+  // Real countdown synced to lockEndTime
   useEffect(() => {
     const update = () => {
       const rem = Math.max(0, lock.lockEndTime - Date.now());
       setRemainingMs(rem);
       if (rem <= 0 && mode === 'active') {
-        void appLockManager.handleLockExpiredOrEarlyUnlock(lock.lockId, '定时锁定时间已到，正在恢复访问...');
+        void appLockManager.handleLockExpiredOrEarlyUnlock(
+          lock.lockId,
+          lock.isVisualTest ? '视觉测试预览已自动结束' : '定时锁定时间已到，正在恢复访问...'
+        );
       }
     };
     update();
     const timer = setInterval(update, 1000);
     return () => clearInterval(timer);
-  }, [lock.lockId, lock.lockEndTime, mode]);
+  }, [lock.lockId, lock.lockEndTime, lock.isVisualTest, mode]);
 
-  // ~4 second Intro Animation on first lock entry (skipped if introPlayed === true)
+  // Trigger single short vibration cleanly
+  const fireSingleHaptic = () => {
+    if (hapticFiredRef.current) return;
+    hapticFiredRef.current = true;
+    try {
+      if (androidPermissionBridgeClient.isNativeAndroid()) {
+        void androidPermissionBridgeClient.vibrateDevice(32);
+      } else if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(32);
+      }
+    } catch {
+      // ignore haptic failure
+    }
+  };
+
+  // Active Mode Timeline: either ~4000ms first-entry shackle lock animation OR ~250ms quick restore
   useEffect(() => {
     if (mode !== 'active') return;
+    hapticFiredRef.current = false;
+    let rafId = 0;
+    let cancelled = false;
+
     if (lock.introPlayed) {
-      setShowIntroBanner(false);
-      setPhaseProgress(100);
-      return;
+      const startTs = performance.now();
+      const stepQuick = (now: number) => {
+        if (cancelled) return;
+        const p = easeOutCubic((now - startTs) / QUICK_RESTORE_DURATION_MS);
+        setFrame({
+          bgAlpha: p,
+          shackleOpenFraction: 0,
+          lockScale: 1,
+          lockAlpha: 1,
+          dipOffsetPx: 0,
+          glowFraction: 0.72,
+          halo1Progress: 0,
+          halo1Alpha: 0,
+          halo2Progress: 0,
+          halo2Alpha: 0,
+          contentReveal: 1,
+          lockSettleFraction: 1,
+          phaseLabel: '应用限时锁定已生效',
+        });
+        if (now - startTs < QUICK_RESTORE_DURATION_MS) {
+          rafId = requestAnimationFrame(stepQuick);
+        }
+      };
+      rafId = requestAnimationFrame(stepQuick);
+      return () => {
+        cancelled = true;
+        cancelAnimationFrame(rafId);
+      };
     }
 
-    appTimeLimitStore.markLockIntroPlayed(lock.lockId);
-    setShowIntroBanner(true);
-    setPhaseProgress(0);
+    const startTs = performance.now();
+    const stepIntro = (now: number) => {
+      if (cancelled) return;
+      const t = now - startTs;
 
-    const startedAt = performance.now();
-    let rafId = 0;
-
-    const step = (now: number) => {
-      const elapsed = now - startedAt;
-      const pct = Math.min(100, (elapsed / ANIMATION_DURATION_MS) * 100);
-      setPhaseProgress(pct);
-      if (elapsed < ANIMATION_DURATION_MS) {
-        rafId = requestAnimationFrame(step);
+      if (t <= 600) {
+        const p = easeOutCubic(t / 600);
+        setFrame({
+          bgAlpha: p,
+          shackleOpenFraction: 1,
+          lockScale: 0.78 + 0.22 * p,
+          lockAlpha: p,
+          dipOffsetPx: 0,
+          glowFraction: 0,
+          halo1Progress: 0,
+          halo1Alpha: 0,
+          halo2Progress: 0,
+          halo2Alpha: 0,
+          contentReveal: 0,
+          lockSettleFraction: 0,
+          phaseLabel: '正在开启专注防护...',
+        });
+      } else if (t <= 1800) {
+        const p = easeInOutQuad((t - 600) / 1200);
+        setFrame({
+          bgAlpha: 1,
+          shackleOpenFraction: 1 - p,
+          lockScale: 1,
+          lockAlpha: 1,
+          dipOffsetPx: 0,
+          glowFraction: 0,
+          halo1Progress: 0,
+          halo1Alpha: 0,
+          halo2Progress: 0,
+          halo2Alpha: 0,
+          contentReveal: 0,
+          lockSettleFraction: 0,
+          phaseLabel: '锁扣正在闭合...',
+        });
+      } else if (t <= 2300) {
+        const p = (t - 1800) / 500;
+        fireSingleHaptic();
+        const scale =
+          p < 0.28
+            ? 1 - 0.06 * (p / 0.28)
+            : 0.94 + 0.06 * overshootInterp((p - 0.28) / 0.72, 2.2);
+        const h2 = Math.max(0, (p - 0.18) / 0.82);
+        setFrame({
+          bgAlpha: 1,
+          shackleOpenFraction: 0,
+          lockScale: scale,
+          lockAlpha: 1,
+          dipOffsetPx: 0,
+          glowFraction: Math.min(1, p * 1.4),
+          halo1Progress: p,
+          halo1Alpha: (1 - p) * 0.75,
+          halo2Progress: h2,
+          halo2Alpha: p > 0.18 ? (1 - h2) * 0.55 : 0,
+          contentReveal: 0,
+          lockSettleFraction: 0,
+          phaseLabel: '锁扣已扣紧',
+        });
+      } else if (t <= 3000) {
+        const p = (t - 2300) / 700;
+        setFrame({
+          bgAlpha: 1,
+          shackleOpenFraction: 0,
+          lockScale: 1,
+          lockAlpha: 1,
+          dipOffsetPx: 0,
+          glowFraction: 0.85 + 0.15 * Math.sin(p * Math.PI),
+          halo1Progress: 0,
+          halo1Alpha: 0,
+          halo2Progress: 0,
+          halo2Alpha: 0,
+          contentReveal: 0,
+          lockSettleFraction: 0,
+          phaseLabel: '已锁定',
+        });
+      } else if (t < ANIMATION_DURATION_MS) {
+        const p = easeOutCubic((t - 3000) / 1000);
+        setFrame({
+          bgAlpha: 1,
+          shackleOpenFraction: 0,
+          lockScale: 1,
+          lockAlpha: 1,
+          dipOffsetPx: 0,
+          glowFraction: 0.72,
+          halo1Progress: 0,
+          halo1Alpha: 0,
+          halo2Progress: 0,
+          halo2Alpha: 0,
+          contentReveal: p,
+          lockSettleFraction: p,
+          phaseLabel: '应用限时锁定已生效',
+        });
       } else {
-        setTimeout(() => setShowIntroBanner(false), 260);
+        setFrame({
+          bgAlpha: 1,
+          shackleOpenFraction: 0,
+          lockScale: 1,
+          lockAlpha: 1,
+          dipOffsetPx: 0,
+          glowFraction: 0.72,
+          halo1Progress: 0,
+          halo1Alpha: 0,
+          halo2Progress: 0,
+          halo2Alpha: 0,
+          contentReveal: 1,
+          lockSettleFraction: 1,
+          phaseLabel: '应用限时锁定已生效',
+        });
+        // Persist introPlayed ONLY when the full animation completes without cancellation
+        if (!lock.isVisualTest) {
+          appTimeLimitStore.markLockIntroPlayed(lock.lockId);
+        }
+        return;
       }
-    };
-    rafId = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(rafId);
-  }, [lock.lockId, lock.introPlayed, mode]);
 
-  // ~4 second Unlock Animation when unlocking / expiring
+      rafId = requestAnimationFrame(stepIntro);
+    };
+
+    rafId = requestAnimationFrame(stepIntro);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+    };
+  }, [lock.lockId, lock.introPlayed, lock.isVisualTest, mode]);
+
+  // Unlock Sequence (~4000ms)
   useEffect(() => {
     if (mode !== 'unlocking') return;
-    setShowIntroBanner(true);
-    setPhaseProgress(0);
-    const startedAt = performance.now();
+    hapticFiredRef.current = false;
     let rafId = 0;
+    let cancelled = false;
+    const startTs = performance.now();
 
-    const step = (now: number) => {
-      const elapsed = now - startedAt;
-      const pct = Math.min(100, (elapsed / ANIMATION_DURATION_MS) * 100);
-      setPhaseProgress(pct);
-      if (elapsed < ANIMATION_DURATION_MS) {
-        rafId = requestAnimationFrame(step);
+    const stepUnlock = (now: number) => {
+      if (cancelled) return;
+      const t = now - startTs;
+
+      if (t <= 700) {
+        const p = easeOutCubic(t / 700);
+        setFrame({
+          bgAlpha: 1,
+          shackleOpenFraction: 0,
+          lockScale: 1,
+          lockAlpha: 1,
+          dipOffsetPx: 0,
+          glowFraction: 0.72,
+          halo1Progress: 0,
+          halo1Alpha: 0,
+          halo2Progress: 0,
+          halo2Alpha: 0,
+          contentReveal: 1 - p,
+          lockSettleFraction: 1 - p,
+          phaseLabel: '正在验证解锁...',
+        });
+      } else if (t <= 1800) {
+        const p = (t - 700) / 1100;
+        const dip = Math.sin(p * Math.PI);
+        setFrame({
+          bgAlpha: 1,
+          shackleOpenFraction: 0,
+          lockScale: 1 - 0.04 * dip,
+          lockAlpha: 1,
+          dipOffsetPx: 4 * dip,
+          glowFraction: 0.78,
+          halo1Progress: 0,
+          halo1Alpha: 0,
+          halo2Progress: 0,
+          halo2Alpha: 0,
+          contentReveal: 0,
+          lockSettleFraction: 0,
+          phaseLabel: '正在松开机械锁扣...',
+        });
+      } else if (t <= 2400) {
+        const p = (t - 1800) / 600;
+        fireSingleHaptic();
+        const h2 = Math.max(0, (p - 0.15) / 0.85);
+        setFrame({
+          bgAlpha: 1,
+          shackleOpenFraction: overshootInterp(p, 2.0),
+          lockScale: 1,
+          lockAlpha: 1,
+          dipOffsetPx: 0,
+          glowFraction: Math.max(0.2, 1 - 0.6 * p),
+          halo1Progress: p,
+          halo1Alpha: (1 - p) * 0.8,
+          halo2Progress: h2,
+          halo2Alpha: p > 0.15 ? (1 - h2) * 0.55 : 0,
+          contentReveal: 0,
+          lockSettleFraction: 0,
+          phaseLabel: '锁扣已弹开',
+        });
+      } else if (t <= 3200) {
+        setFrame({
+          bgAlpha: 1,
+          shackleOpenFraction: 1,
+          lockScale: 1,
+          lockAlpha: 1,
+          dipOffsetPx: 0,
+          glowFraction: 0.2,
+          halo1Progress: 0,
+          halo1Alpha: 0,
+          halo2Progress: 0,
+          halo2Alpha: 0,
+          contentReveal: 0,
+          lockSettleFraction: 0,
+          phaseLabel: unlockReason || '锁定已解除',
+        });
+      } else if (t < ANIMATION_DURATION_MS) {
+        const p = easeOutCubic((t - 3200) / 800);
+        setFrame({
+          bgAlpha: 1 - p,
+          shackleOpenFraction: 1,
+          lockScale: 1 + 0.05 * p,
+          lockAlpha: 1 - p,
+          dipOffsetPx: 0,
+          glowFraction: 0.15 * (1 - p),
+          halo1Progress: 0,
+          halo1Alpha: 0,
+          halo2Progress: 0,
+          halo2Alpha: 0,
+          contentReveal: 0,
+          lockSettleFraction: 0,
+          phaseLabel: '正在恢复使用',
+        });
+      } else {
+        setFrame((prev) => ({
+          ...prev,
+          bgAlpha: 0,
+          lockAlpha: 0,
+        }));
+        return;
       }
+
+      rafId = requestAnimationFrame(stepUnlock);
     };
-    rafId = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(rafId);
-  }, [mode, lock.lockId]);
+
+    rafId = requestAnimationFrame(stepUnlock);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+    };
+  }, [mode, lock.lockId, unlockReason]);
 
   const handleEmergencySubmit = () => {
     const expected = (lock.emergencyPin || '').trim();
@@ -108,126 +562,152 @@ export const AppLockOverlayModal: React.FC<AppLockOverlayModalProps> = ({
     void appLockManager.handleLockExpiredOrEarlyUnlock(lock.lockId, '已通过紧急退出解除锁定，正在恢复...');
   };
 
-  const isUnlocking = mode === 'unlocking';
-
   return (
     <div
-      className={`fixed inset-0 z-[95] flex items-center justify-center p-5 transition-opacity duration-500 ${
-        isUnlocking && phaseProgress > 80 ? 'opacity-0' : 'opacity-100'
-      } bg-slate-950/80 backdrop-blur-md`}
+      onClick={(e) => e.stopPropagation()}
+      onPointerDown={(e) => e.stopPropagation()}
+      style={{ opacity: frame.bgAlpha }}
+      className="fixed inset-0 z-[95] flex flex-col justify-between overflow-y-auto px-6 pt-10 pb-8 select-none bg-gradient-to-b from-[#E6F4FF] via-[#F5FAFF] to-white dark:from-[#070B14] dark:via-[#0D1424] dark:to-[#111827] text-[#1E293B] dark:text-zinc-100"
     >
-      <div
-        className={`w-full max-w-[330px] rounded-[28px] bg-white dark:bg-[#141923] border border-[#D9EAF7] dark:border-zinc-800 p-5 shadow-2xl text-center space-y-3.5 transition-all duration-700 ${
-          !isUnlocking && showIntroBanner && phaseProgress < 18
-            ? 'scale-90 opacity-85'
-            : isUnlocking && phaseProgress > 78
-            ? 'scale-105'
-            : 'scale-100 opacity-100'
-        }`}
-      >
-        {/* Top Badge with subtle 4s halo pulse during intro/unlock */}
-        <div className="flex justify-center">
-          <div
-            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold border transition-all duration-500 ${
-              isUnlocking
-                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/20 dark:text-emerald-300 dark:border-emerald-500/30 animate-pulse'
-                : showIntroBanner
-                ? 'bg-[#EAF7FF] text-[#0369A1] border-[#9DD8F5] dark:bg-indigo-500/25 dark:text-indigo-200 dark:border-indigo-500/40 animate-pulse'
-                : 'bg-[#EAF7FF] text-[#0369A1] border-[#9DD8F5] dark:bg-zinc-800 dark:text-indigo-300 dark:border-zinc-700'
-            }`}
-          >
-            {isUnlocking ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
-            <span>{isUnlocking ? '🔓 锁定已解除' : '🔒 应用限时锁定中'}</span>
-          </div>
+      {/* Top Status & AI Manager Chip */}
+      <div className="flex flex-col items-center gap-2 shrink-0">
+        <div
+          className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-bold border shadow-2xs ${
+            isUnlocking
+              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/20 dark:text-emerald-300 dark:border-emerald-500/30'
+              : 'bg-white text-[#0369A1] border-[#C7E5F8] dark:bg-[#162238] dark:text-sky-300 dark:border-[#2A3D5E]'
+          }`}
+        >
+          {lock.aiAvatar && (
+            <img
+              src={lock.aiAvatar}
+              alt=""
+              className="w-4 h-4 rounded-full object-cover shrink-0"
+            />
+          )}
+          <span>{isUnlocking ? '应用锁解除中' : '应用限时锁定中'}</span>
         </div>
 
-        {/* Exact Required Header */}
-        <h3 className="text-[17px] font-bold text-[#1E293B] dark:text-zinc-100 leading-snug">
-          {lock.targetAppName} 被 {lock.aiName} 锁定
-        </h3>
+        {lock.isVisualTest && (
+          <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+            全屏锁层与动画视觉测试
+          </span>
+        )}
+      </div>
 
-        {/* Exact Required Countdown Pill */}
-        <div className="inline-flex items-center justify-center px-3.5 py-1.5 rounded-2xl bg-[#FEF3C7] dark:bg-amber-500/15 border border-[#FDE68A] dark:border-amber-500/30 text-[#B45309] dark:text-amber-300 font-mono text-sm font-bold">
-          {isUnlocking ? '🔓 剩余时间 00:00' : `🔒 剩余时间 ${formatMmSs(remainingMs)}`}
-        </div>
+      {/* Center Vector Padlock Hero & Settled Content */}
+      <div className="flex-1 flex flex-col items-center justify-center w-full max-w-[380px] mx-auto my-2">
+        <VectorPadlockSvg frame={frame} isUnlockMode={isUnlocking} />
 
-        {/* Exact Required Admin Line */}
-        <p className="text-xs text-[#5B6B7C] dark:text-zinc-400 font-medium">
-          管理员：{lock.aiName}
+        <p
+          className={`mt-2 text-xs font-bold tracking-wide text-center ${
+            isUnlocking
+              ? 'text-emerald-600 dark:text-emerald-300'
+              : 'text-[#0284C7] dark:text-sky-300'
+          }`}
+        >
+          {frame.phaseLabel}
         </p>
 
-        {/* Dynamic AI Lock Reason */}
-        <div className="p-3.5 rounded-2xl bg-[#F7FBFF] dark:bg-zinc-900/90 border border-[#D9EAF7] dark:border-zinc-800 text-xs text-[#334155] dark:text-zinc-200 leading-relaxed text-left">
-          {lock.reason}
-        </div>
+        {/* Fade-in lock details after shackle settles (~3000-4000ms) or immediately on quick restore */}
+        <div
+          style={{ opacity: frame.contentReveal }}
+          className={`w-full mt-5 space-y-4 text-center ${
+            frame.contentReveal < 0.05 ? 'pointer-events-none' : ''
+          }`}
+        >
+          <h2 className="text-[22px] font-extrabold tracking-tight leading-snug text-[#0F172A] dark:text-white">
+            {lock.targetAppName} 被 {lock.aiName} 锁定
+          </h2>
 
-        {/* ~4s Intro / Unlock Animation Progress */}
-        {showIntroBanner && (
-          <div className="space-y-1.5 pt-0.5">
-            <p className="text-[11px] text-[#0284C7] dark:text-indigo-300 font-medium">
-              {isUnlocking
-                ? unlockReason || '定时锁定已到期，正在恢复应用访问...'
-                : phaseProgress < 40
-                ? '正在启动限时专注锁屏保护...'
-                : phaseProgress < 80
-                ? '已接管当前应用访问权限，先歇息一下吧'
-                : '限时锁定已就绪'}
-            </p>
-            <div className="w-full h-1.5 rounded-full bg-[#EAF7FF] dark:bg-zinc-800 overflow-hidden">
-              <div
-                className={`h-full rounded-full transition-none ${
-                  isUnlocking ? 'bg-emerald-500' : 'bg-[#59B6E8] dark:bg-indigo-500'
-                }`}
-                style={{ width: `${Math.round(phaseProgress)}%` }}
-              />
-            </div>
+          <div className="inline-flex items-center justify-center px-5 py-2.5 rounded-2xl bg-[#FEF3C7] dark:bg-amber-500/15 border border-[#FCD34D] dark:border-amber-500/35 text-[#B45309] dark:text-amber-300 font-mono tabular-nums text-[22px] font-extrabold tracking-wider">
+            {isUnlocking ? '剩余时间 00:00' : `剩余时间 ${formatMmSs(remainingMs)}`}
           </div>
-        )}
 
-        {/* ONLY 2 Main Action Buttons: 「前往聊天」 & 「返回主屏幕」 */}
-        <div className="grid grid-cols-2 gap-2.5 pt-1">
+          <p className="text-[13px] font-semibold text-[#64748B] dark:text-zinc-400">
+            管理员：{lock.aiName}
+          </p>
+
+          <div className="p-4 rounded-2xl bg-white/95 dark:bg-[#141D2F] border border-[#D9EAF7] dark:border-[#243451] text-[13.5px] leading-relaxed text-[#334155] dark:text-zinc-200 text-left shadow-sm">
+            {lock.reason}
+          </div>
+        </div>
+      </div>
+
+      {/* Bottom Action Bar (Only 2 main actions + discreet emergency exit or test unlock) */}
+      <div
+        style={{ opacity: frame.contentReveal }}
+        className={`w-full max-w-[380px] mx-auto space-y-3 shrink-0 ${
+          frame.contentReveal < 0.05 ? 'pointer-events-none' : ''
+        }`}
+      >
+        <div className="grid grid-cols-2 gap-3">
           <PressableButton
             onClick={() => {
-              appLockManager.dismissInAppOverlayWithoutUnlock();
+              if (lock.isVisualTest) {
+                void appLockManager.handleLockExpiredOrEarlyUnlock(lock.lockId, '视觉测试已结束');
+              } else {
+                appLockManager.dismissInAppOverlayWithoutUnlock();
+              }
               onGoToChat(lock.aiId);
             }}
             withRipple
             rippleTone="light"
-            className="py-2.5 px-3 rounded-2xl bg-[#59B6E8] hover:bg-[#40A4DC] dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
+            className="py-3.5 px-4 rounded-2xl bg-[#0EA5E9] hover:bg-[#0284C7] dark:bg-sky-500 dark:hover:bg-sky-400 text-white text-[14px] font-bold flex items-center justify-center gap-2 shadow-sm cursor-pointer"
           >
-            <MessageCircle className="w-3.5 h-3.5" />
+            <MessageCircle className="w-4 h-4" />
             <span>前往聊天</span>
           </PressableButton>
 
           <PressableButton
             onClick={() => {
-              appLockManager.dismissInAppOverlayWithoutUnlock();
+              if (lock.isVisualTest) {
+                void appLockManager.handleLockExpiredOrEarlyUnlock(lock.lockId, '视觉测试已结束');
+              } else {
+                appLockManager.dismissInAppOverlayWithoutUnlock();
+              }
               onGoHome();
               if (androidPermissionBridgeClient.isNativeAndroid()) {
                 void androidPermissionBridgeClient.goToAndroidHomeScreen();
               }
             }}
-            className="py-2.5 px-3 rounded-2xl bg-[#F1F5F9] hover:bg-[#E2E8F0] dark:bg-zinc-800 dark:hover:bg-zinc-700 text-[#334155] dark:text-zinc-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+            className="py-3.5 px-4 rounded-2xl bg-[#E2E8F0] hover:bg-[#CBD5E1] dark:bg-zinc-800 dark:hover:bg-zinc-700 text-[#334155] dark:text-zinc-200 text-[14px] font-bold flex items-center justify-center gap-2 cursor-pointer"
           >
-            <Home className="w-3.5 h-3.5" />
+            <Home className="w-4 h-4" />
             <span>返回主屏幕</span>
           </PressableButton>
         </div>
 
-        {/* Discreet Optional Emergency Exit */}
-        {lock.emergencyExitEnabled && !isUnlocking && (
-          <div className="pt-1">
+        {lock.isVisualTest && !isUnlocking && (
+          <div className="flex justify-center">
+            <button
+              onClick={() =>
+                void appLockManager.handleLockExpiredOrEarlyUnlock(
+                  lock.lockId,
+                  '视觉测试：正在演示 4 秒解锁动画...'
+                )
+              }
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 underline cursor-pointer"
+            >
+              <Unlock className="w-3.5 h-3.5" />
+              <span>播放解锁动画并结束测试</span>
+            </button>
+          </div>
+        )}
+
+        {!lock.isVisualTest && lock.emergencyExitEnabled && !isUnlocking && (
+          <div className="pt-1 text-center">
             {!showEmergencyBox ? (
               <button
                 onClick={() => setShowEmergencyBox(true)}
-                className="text-[11px] text-[#94A3B8] hover:text-[#64748B] dark:text-zinc-500 dark:hover:text-zinc-300 underline cursor-pointer"
+                className="text-xs text-[#94A3B8] hover:text-[#64748B] dark:text-zinc-500 dark:hover:text-zinc-300 underline cursor-pointer"
               >
                 紧急情况退出
               </button>
             ) : (
-              <div className="p-2.5 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-500/30 space-y-2 text-left">
-                <div className="flex items-center gap-1.5 text-[11px] font-bold text-rose-700 dark:text-rose-300">
-                  <ShieldAlert className="w-3.5 h-3.5" />
+              <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/35 border border-rose-200 dark:border-rose-500/35 space-y-2 text-left">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-rose-700 dark:text-rose-300">
+                  <ShieldAlert className="w-4 h-4" />
                   <span>紧急解除本次锁定</span>
                 </div>
                 {lock.emergencyPin && lock.emergencyPin.trim().length > 0 && (
@@ -235,14 +715,14 @@ export const AppLockOverlayModal: React.FC<AppLockOverlayModalProps> = ({
                     value={pinInput}
                     onValueChange={setPinInput}
                     placeholder="输入紧急退出 PIN"
-                    className="w-full px-2.5 py-1.5 rounded-xl bg-white dark:bg-zinc-900 border border-rose-200 dark:border-zinc-700 text-xs"
+                    className="w-full px-3 py-2 rounded-xl bg-white dark:bg-zinc-900 border border-rose-200 dark:border-zinc-700 text-xs"
                   />
                 )}
-                {pinError && <p className="text-[10px] text-rose-600 font-bold">{pinError}</p>}
+                {pinError && <p className="text-[11px] text-rose-600 font-bold">{pinError}</p>}
                 <div className="flex gap-2">
                   <button
                     onClick={handleEmergencySubmit}
-                    className="flex-1 py-1.5 rounded-xl bg-rose-500 hover:bg-rose-600 text-white text-[11px] font-bold cursor-pointer"
+                    className="flex-1 py-2 rounded-xl bg-rose-500 hover:bg-rose-600 text-white text-xs font-bold cursor-pointer"
                   >
                     确认紧急解锁
                   </button>
@@ -251,7 +731,7 @@ export const AppLockOverlayModal: React.FC<AppLockOverlayModalProps> = ({
                       setShowEmergencyBox(false);
                       setPinError('');
                     }}
-                    className="px-3 py-1.5 rounded-xl bg-white dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 text-[11px] border border-zinc-200 dark:border-zinc-700 cursor-pointer"
+                    className="px-4 py-2 rounded-xl bg-white dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 text-xs border border-zinc-200 dark:border-zinc-700 cursor-pointer"
                   >
                     取消
                   </button>
