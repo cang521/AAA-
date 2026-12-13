@@ -58,6 +58,7 @@ export interface ActiveAppLock {
   emergencyExitEnabled: boolean;
   emergencyPin?: string;
   isVisualTest?: boolean;
+  visualTestMode?: 'lock' | 'unlock';
 }
 
 export interface AppTimeLimitConfig {

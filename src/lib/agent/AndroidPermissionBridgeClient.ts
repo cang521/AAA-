@@ -262,6 +262,7 @@ export interface NativeAppLockPayload {
   emergencyExitEnabled?: boolean;
   emergencyPin?: string;
   isVisualTest?: boolean;
+  visualTestMode?: 'lock' | 'unlock';
 }
 
 export interface NativeAppLimitLogEntry {
@@ -966,7 +967,7 @@ export class AndroidPermissionBridgeWeb extends WebPlugin implements AndroidPerm
       success: false,
       canOverlay: false,
       showing: false,
-      message: 'Web 预览环境使用应用内全屏测试遮罩。',
+      message: 'Web 预览环境使用应用内全屏锁层。',
     };
   }
 
@@ -1842,12 +1843,12 @@ export class AndroidPermissionBridgeClient {
     message?: string;
   }> {
     if (!this.isNativeAndroid()) {
-      return { success: false, canOverlay: false, message: 'Web 预览模式将直接展示应用内全屏锁层测试' };
+      return { success: false, canOverlay: false, message: 'Web 预览模式将直接展示应用内全屏锁层' };
     }
     try {
       return await AndroidPermissionBridge.showVisualTestAppLock(payload);
     } catch (e: any) {
-      return { success: false, message: e?.message || '拉起原生全屏锁层视觉测试失败' };
+      return { success: false, message: e?.message || '拉起原生全屏锁层失败' };
     }
   }
 

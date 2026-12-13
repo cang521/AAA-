@@ -198,9 +198,7 @@ class AppLockManager {
       ) {
         this.beginUnlockOverlayAnimation(
           this.currentOverlay.lock,
-          this.currentOverlay.lock.isVisualTest
-            ? '视觉测试预览已自动结束'
-            : '定时锁定时间已到，正在恢复访问...'
+          '定时锁定时间已到，正在恢复访问...'
         );
       }
     } finally {
@@ -235,15 +233,12 @@ class AppLockManager {
     return trimmed.length <= 2048 ? trimmed : '';
   }
 
-  /**
-   * 1) Pure visual overlay & ~4s vector shackle animation test.
-   * Never mutates monitoredPackages, never writes persistent third-party lock rules.
-   */
-  public async triggerVisualTestOverlay(preferredAi?: AiCharacter): Promise<{
-    success: boolean;
-    message: string;
-  }> {
+  private buildPreviewLockPayload(
+    mode: 'lock' | 'unlock',
+    preferredAi?: AiCharacter
+  ): ActiveAppLock {
     const config = appTimeLimitStore.getConfig();
+    const usageCfg = getAppUsageMonitoringConfig();
     const characters = loadCharacters();
     const ai =
       preferredAi ||
@@ -259,43 +254,96 @@ class AppLockManager {
 
     const now = Date.now();
     const lockDurationMinutes = Math.max(1, config.globalRule.lockDurationMinutes || 15);
-    const visualLock: ActiveAppLock = {
-      lockId: `visual_test_${now}`,
-      targetPackage: 'com.aistudio.aiphone.visualtest',
-      targetAppName: '全屏锁层视觉测试',
+    const firstMonitoredPkg = usageCfg.monitoredPackages[0] || 'com.aistudio.aiphone.preview';
+    const targetAppName = usageCfg.monitoredPackages[0] ? usageCfg.monitoredPackages[0] : '示例应用';
+
+    return {
+      lockId: `lock_preview_${mode}_${now}`,
+      targetPackage: firstMonitoredPkg,
+      targetAppName,
       aiId: ai.id,
       aiName: ai.name,
       aiAvatar: this.buildCompactAvatar(ai.avatar),
-      reason: '这是一次全屏锁层与约 4 秒矢量锁扣动画的视觉效果测试，不会保存为永久锁定规则。',
+      reason: '连续使用时间已达到预设上限，先放下手机休息片刻吧。',
       lockStartTime: now,
       lockEndTime: now + lockDurationMinutes * 60_000,
-      introPlayed: false,
+      introPlayed: mode === 'unlock',
       earlyUnlockAllowed: true,
       emergencyExitEnabled: false,
       isVisualTest: true,
+      visualTestMode: mode,
     };
+  }
+
+  /**
+   * Plays the ~4s lock animation directly on the production full-screen overlay
+   * and automatically exits once settled.
+   */
+  public async triggerLockAnimationTest(preferredAi?: AiCharacter): Promise<{
+    success: boolean;
+    message: string;
+  }> {
+    const payload = this.buildPreviewLockPayload('lock', preferredAi);
 
     if (androidPermissionBridgeClient.isNativeAndroid()) {
-      const res = await androidPermissionBridgeClient.showVisualTestAppLock(visualLock);
+      const res = await androidPermissionBridgeClient.showVisualTestAppLock(payload);
       if (res.success) {
         return {
           success: true,
-          message: res.message || '已拉起 Android 原生全屏锁层与约 4 秒矢量锁扣动画',
+          message: res.message || '正在真实全屏锁层上播放上锁动画',
         };
       }
-      // Fallback to in-app visual overlay preview if native overlay permission is not yet granted
-      this.setOverlay({ lock: visualLock, mode: 'active' });
+      this.setOverlay({ lock: payload, mode: 'active' });
       return {
         success: false,
-        message: `${res.message || '原生悬浮锁层未就绪'}，已在应用内展示全屏矢量锁扣动画预览`,
+        message: `${res.message || '原生锁层未就绪'}，已在应用内展示真实全屏锁层与上锁动画`,
       };
     }
 
-    this.setOverlay({ lock: visualLock, mode: 'active' });
+    this.setOverlay({ lock: payload, mode: 'active' });
     return {
       success: true,
-      message: '已拉起全屏锁层与约 4 秒矢量锁扣动画预览',
+      message: '正在真实全屏锁层上播放上锁动画',
     };
+  }
+
+  /**
+   * Plays the ~4s unlock animation directly on the production full-screen overlay
+   * and automatically exits back to the original screen.
+   */
+  public async triggerUnlockAnimationTest(preferredAi?: AiCharacter): Promise<{
+    success: boolean;
+    message: string;
+  }> {
+    const payload = this.buildPreviewLockPayload('unlock', preferredAi);
+
+    if (androidPermissionBridgeClient.isNativeAndroid()) {
+      const res = await androidPermissionBridgeClient.showVisualTestAppLock(payload);
+      if (res.success) {
+        return {
+          success: true,
+          message: res.message || '正在真实全屏锁层上播放解锁动画',
+        };
+      }
+      this.beginUnlockOverlayAnimation(payload, '');
+      return {
+        success: false,
+        message: `${res.message || '原生锁层未就绪'}，已在应用内展示真实全屏锁层与解锁动画`,
+      };
+    }
+
+    this.beginUnlockOverlayAnimation(payload, '');
+    return {
+      success: true,
+      message: '正在真实全屏锁层上播放解锁动画',
+    };
+  }
+
+  public async triggerVisualTestOverlay(preferredAi?: AiCharacter): Promise<{
+    success: boolean;
+    message: string;
+  }> {
+    return this.triggerLockAnimationTest(preferredAi);
   }
 
   /**
@@ -679,7 +727,7 @@ class AppLockManager {
       },
     });
 
-    if (showInAppModal || !androidPermissionBridgeClient.isNativeAndroid()) {
+    if (!androidPermissionBridgeClient.isNativeAndroid() && showInAppModal) {
       this.setOverlay({ lock, mode: 'active' });
     }
 
@@ -735,6 +783,12 @@ class AppLockManager {
         this.setOverlay(null);
       }
     }, 4000);
+  }
+
+  public dismissVisualTestLock(lockId: string): void {
+    if (this.currentOverlay?.lock.lockId === lockId && this.currentOverlay.lock.isVisualTest) {
+      this.setOverlay(null);
+    }
   }
 
   public dismissInAppOverlayWithoutUnlock(): void {

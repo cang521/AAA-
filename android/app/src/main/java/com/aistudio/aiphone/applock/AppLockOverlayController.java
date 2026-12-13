@@ -1,5 +1,7 @@
 package com.aistudio.aiphone.applock;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -23,7 +25,6 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.Base64;
-import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -52,16 +53,26 @@ import java.util.concurrent.TimeUnit;
  * AppLockOverlayController
  * Manages the 100% opaque full-screen Android timed app-lock overlay (strictly separate from desktop floating_bubble).
  *
- * Anti-flicker & Rendering Guarantees:
+ * Design & Anti-Flicker Guarantees:
+ * - Single production full-screen overlay shared by real enforcement and manual lock/unlock animation checks.
+ * - Real lock content layer (status badge, app title, countdown, admin, persona reason, chat/home actions) +
+ *   centered vector animation layer (LockAnimationView + final "已上锁"/"已解锁" text).
  * - TYPE_ACCESSIBILITY_OVERLAY primary (TYPE_APPLICATION_OVERLAY fallback), MATCH_PARENT x MATCH_PARENT.
- * - No FLAG_NOT_TOUCH_MODAL; absorbs all touches, swipes, and BACK keys across full screen.
- * - Full-screen solid day/night vertical gradient (100% opaque when settled; zero translucent preview of target app).
- * - Custom pure-vector LockAnimationView with ~4000ms 5-phase lock & unlock animations (zero GIF, zero Emoji lock, zero ProgressBar).
- * - introPlayed is persisted ONLY inside the non-cancelled animation end callback.
- * - Explicit self-package Accessibility window-event guard prevents addView -> self-event -> dismiss flicker loops.
+ * - Absorbs all touches and BACK/RECENTS keys across the full screen.
+ * - introPlayed persisted on completion so re-entering a locked app restores cleanly in ~250ms without replay.
  */
 public final class AppLockOverlayController implements AiAccessibilityService.ForegroundChangeListener {
     private static final String TAG = "AppLockOverlayCtrl";
+
+    private static final int RED_TEXT_LIGHT = Color.parseColor("#D94F4F");
+    private static final int RED_TEXT_DARK = Color.parseColor("#EF6464");
+    private static final int RED_PILL_BG_LIGHT = Color.parseColor("#FFF5F5");
+    private static final int RED_PILL_BG_DARK = Color.parseColor("#241216");
+    private static final int RED_PILL_STROKE_LIGHT = Color.parseColor("#F5C2C2");
+    private static final int RED_PILL_STROKE_DARK = Color.parseColor("#5C262A");
+
+    private static final int BLUE_TEXT_LIGHT = Color.parseColor("#399BD6");
+    private static final int BLUE_TEXT_DARK = Color.parseColor("#4DAFE8");
 
     private static volatile AppLockOverlayController instance;
 
@@ -70,24 +81,20 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
 
     private WindowManager activeWindowManager;
     private FrameLayout overlayRootView;
-    private LinearLayout mainColumn;
-    private LinearLayout headerSection;
-    private LinearLayout contentSection;
-    private LinearLayout bottomSection;
-    private LockAnimationView lockAnimView;
-    private TextView badgeView;
-    private TextView phaseStatusView;
-    private TextView headerView;
+    private LinearLayout realContentLayer;
+    private FrameLayout animOverlayLayer;
+    private LinearLayout animOverlayBox;
+    private LockAnimationView centerLockAnimView;
+    private TextView centerStatusView;
+    private TextView badgeTextView;
     private TextView countdownView;
-    private TextView adminView;
-    private TextView reasonView;
-    private LinearLayout emergencyPanel;
 
     private String currentLockId = "";
     private String currentLockedPackage = "";
     private String currentAiId = "";
     private long currentLockEndTime = 0L;
     private boolean currentIsVisualTest = false;
+    private boolean currentIsDark = false;
 
     // Explicit anti-flicker & state-machine flags
     private volatile boolean isLockOverlayShowing = false;
@@ -101,6 +108,28 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
     private volatile boolean isLockIntroAnimating = false;
     private volatile boolean isUnlockAnimating = false;
     private boolean isAttached = false;
+
+    private final Runnable testAutoDismissRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!currentIsVisualTest || overlayRootView == null || isUnlockAnimating) {
+                return;
+            }
+            final FrameLayout rootRef = overlayRootView;
+            rootRef.animate()
+                .alpha(0f)
+                .setDuration(300L)
+                .setListener(new AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(Animator animation) {
+                        if (overlayRootView == rootRef) {
+                            dismissOverlayImmediate(false);
+                        }
+                    }
+                })
+                .start();
+        }
+    };
 
     private final BroadcastReceiver screenOnReceiver = new BroadcastReceiver() {
         @Override
@@ -119,7 +148,7 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
             }
             long remainingMs = currentLockEndTime - System.currentTimeMillis();
             if (remainingMs <= 0L) {
-                startUnlockSequence(currentLockId, currentLockedPackage, "定时锁定时间已到，正在恢复访问...");
+                startUnlockSequence(currentLockId, currentLockedPackage);
                 return;
             }
             if (countdownView != null) {
@@ -257,7 +286,8 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
     }
 
     /**
-     * Dedicated visual test entry for native full-screen lock & 4s vector shackle animation.
+     * Runs a lock or unlock animation directly on the production full-screen overlay
+     * and auto-dismisses cleanly on completion without leaving any test UI.
      */
     public void showVisualTestOverlay(JSONObject testLockObj) {
         if (testLockObj == null) return;
@@ -272,7 +302,7 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
     public void triggerEarlyUnlockWithAnimation(String lockId) {
         mainHandler.post(() -> {
             if (overlayRootView != null && (lockId == null || lockId.isEmpty() || lockId.equals(currentLockId))) {
-                startUnlockSequence(currentLockId, currentLockedPackage, "已收到解锁指令，正在恢复访问...");
+                startUnlockSequence(currentLockId, currentLockedPackage);
             } else if (lockId != null && !lockId.isEmpty()) {
                 AppLockStore.removeActiveLockById(appContext, lockId);
             }
@@ -292,7 +322,6 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         }
         String trimmed = pkg.trim();
 
-        // Check self-package transitions carefully to avoid overlay-caused flicker loop
         if (appContext.getPackageName().equals(trimmed)) {
             if (shouldIgnoreOwnPackageWindowEvent()) {
                 return;
@@ -308,7 +337,6 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         long now = System.currentTimeMillis();
         JSONObject activeLock = AppLockStore.getActiveLockForPackage(appContext, trimmed, now);
         if (activeLock == null) {
-            // Avoid premature flicker if window event occurred right during attach guard
             if (isLockOverlayShowing && SystemClock.elapsedRealtime() < overlayInternalWindowEventUntilElapsedMs) {
                 return;
             }
@@ -349,8 +377,10 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         }
         String reason = lockObj.optString("reason", "连续使用时间已超过设定上限，先休息一下吧。");
         long endMs = lockObj.optLong("lockEndTime", System.currentTimeMillis() + 60_000L);
-        boolean introPlayed = !isVisualTest && lockObj.optBoolean("introPlayed", false);
-        boolean emergencyEnabled = lockObj.optBoolean("emergencyExitEnabled", false);
+        String visualTestMode = lockObj.optString("visualTestMode", "lock");
+        boolean startWithUnlock = isVisualTest && "unlock".equalsIgnoreCase(visualTestMode);
+        boolean introPlayed = startWithUnlock || (!isVisualTest && lockObj.optBoolean("introPlayed", false));
+        boolean emergencyEnabled = !isVisualTest && lockObj.optBoolean("emergencyExitEnabled", false);
         String emergencyPin = lockObj.optString("emergencyPin", "");
 
         currentLockId = lockId;
@@ -361,7 +391,7 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         currentIsVisualTest = isVisualTest;
         isUnlockAnimating = false;
         isLockIntroAnimating = !introPlayed;
-        overlayLifecycleState = introPlayed ? "LOCKED" : "LOCKING";
+        overlayLifecycleState = startWithUnlock ? "UNLOCKING" : (introPlayed ? "LOCKED" : "LOCKING");
         activeWindowTypeLabel = (windowType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
             ? "TYPE_ACCESSIBILITY_OVERLAY"
             : "TYPE_APPLICATION_OVERLAY";
@@ -370,8 +400,9 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
 
         boolean isDark = (appContext.getResources().getConfiguration().uiMode
             & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        currentIsDark = isDark;
 
-        // 100% Opaque Full-Screen Gradient Root (absorbs all touch & back events)
+        // 100% Opaque Full-Screen Neutral Gradient Root (absorbs all touch & back events)
         FrameLayout root = new FrameLayout(appContext) {
             @Override
             public boolean dispatchKeyEvent(KeyEvent event) {
@@ -385,8 +416,8 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         GradientDrawable fullBg = new GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
             isDark
-                ? new int[] { Color.parseColor("#070B14"), Color.parseColor("#0D1424"), Color.parseColor("#111827") }
-                : new int[] { Color.parseColor("#E6F4FF"), Color.parseColor("#F5FAFF"), Color.parseColor("#FFFFFF") }
+                ? new int[] { Color.parseColor("#0B1120"), Color.parseColor("#0F172A"), Color.parseColor("#111827") }
+                : new int[] { Color.parseColor("#F4F7FB"), Color.parseColor("#F9FBFD"), Color.parseColor("#FFFFFF") }
         );
         root.setBackground(fullBg);
         root.setClickable(true);
@@ -399,91 +430,65 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         int safeTopPad = getStatusBarHeight() + dp(18);
         int safeBottomPad = getNavigationBarHeight() + dp(22);
 
-        // Full-Screen Vertical Container (No centered card!)
-        LinearLayout container = new LinearLayout(appContext);
-        container.setOrientation(LinearLayout.VERTICAL);
-        container.setGravity(Gravity.CENTER_HORIZONTAL);
-        container.setPadding(dp(24), safeTopPad, dp(24), safeBottomPad);
-        container.setClipChildren(false);
-        container.setClipToPadding(false);
+        // =========================================================================
+        // Layer 1: Real Full-Screen Lock Screen Content (settled UI, compact layout)
+        // =========================================================================
+        LinearLayout contentLayer = new LinearLayout(appContext);
+        contentLayer.setOrientation(LinearLayout.VERTICAL);
+        contentLayer.setGravity(Gravity.CENTER_HORIZONTAL);
+        contentLayer.setPadding(dp(24), safeTopPad, dp(24), safeBottomPad);
 
-        // Top Badge Row (AI avatar + status pill)
-        LinearLayout topHeader = new LinearLayout(appContext);
-        topHeader.setOrientation(LinearLayout.VERTICAL);
-        topHeader.setGravity(Gravity.CENTER_HORIZONTAL);
-
+        // Top Status Pill: Small Red Vector Padlock + "已上锁"
         LinearLayout pillRow = new LinearLayout(appContext);
         pillRow.setOrientation(LinearLayout.HORIZONTAL);
         pillRow.setGravity(Gravity.CENTER_VERTICAL);
         pillRow.setPadding(dp(12), dp(6), dp(14), dp(6));
         GradientDrawable pillBg = new GradientDrawable();
         pillBg.setCornerRadius(dp(99));
-        pillBg.setColor(isDark ? Color.parseColor("#162238") : Color.parseColor("#FFFFFF"));
-        pillBg.setStroke(dp(1), isDark ? Color.parseColor("#2A3D5E") : Color.parseColor("#C7E5F8"));
+        pillBg.setColor(isDark ? RED_PILL_BG_DARK : RED_PILL_BG_LIGHT);
+        pillBg.setStroke(dp(1), isDark ? RED_PILL_STROKE_DARK : RED_PILL_STROKE_LIGHT);
         pillRow.setBackground(pillBg);
 
-        View avatarBadge = buildAiAvatarView(aiAvatar, aiName, isDark);
-        if (avatarBadge != null) {
-            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(22), dp(22));
-            avLp.rightMargin = dp(8);
-            avatarBadge.setLayoutParams(avLp);
-            pillRow.addView(avatarBadge);
-        }
+        LockAnimationView smallBadgeLock = new LockAnimationView(appContext);
+        smallBadgeLock.setDarkTheme(isDark);
+        smallBadgeLock.setSettledLockedImmediate();
+        LinearLayout.LayoutParams smallLockLp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        smallLockLp.rightMargin = dp(6);
+        smallBadgeLock.setLayoutParams(smallLockLp);
+        pillRow.addView(smallBadgeLock);
 
         TextView badge = new TextView(appContext);
-        badge.setText(isVisualTest ? "全屏锁层与动画视觉测试" : "应用限时锁定中");
+        badge.setText("已上锁");
         badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         badge.setTypeface(Typeface.DEFAULT_BOLD);
-        badge.setTextColor(isDark ? Color.parseColor("#93C5FD") : Color.parseColor("#0284C7"));
+        badge.setTextColor(isDark ? RED_TEXT_DARK : RED_TEXT_LIGHT);
         pillRow.addView(badge);
-        topHeader.addView(pillRow);
 
-        container.addView(topHeader, new LinearLayout.LayoutParams(
+        LinearLayout topWrap = new LinearLayout(appContext);
+        topWrap.setOrientation(LinearLayout.VERTICAL);
+        topWrap.setGravity(Gravity.CENTER_HORIZONTAL);
+        topWrap.addView(pillRow);
+        contentLayer.addView(topWrap, new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ));
 
-        // Center-to-Header Pure Vector Lock Animation View (no clip!)
-        DisplayMetrics dm = appContext.getResources().getDisplayMetrics();
-        int animSizeH = Math.min(dp(240), (int) (dm.heightPixels * 0.30f));
-        LockAnimationView vectorLock = new LockAnimationView(appContext);
-        vectorLock.setDarkTheme(isDark);
-        LinearLayout.LayoutParams lockLp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            animSizeH
-        );
-        lockLp.topMargin = dp(6);
-        vectorLock.setLayoutParams(lockLp);
-        container.addView(vectorLock);
-
-        TextView phaseStatus = new TextView(appContext);
-        phaseStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        phaseStatus.setTypeface(Typeface.DEFAULT_BOLD);
-        phaseStatus.setGravity(Gravity.CENTER);
-        phaseStatus.setTextColor(isDark ? Color.parseColor("#93C5FD") : Color.parseColor("#0369A1"));
-        LinearLayout.LayoutParams phaseLp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        );
-        phaseLp.topMargin = dp(2);
-        phaseStatus.setLayoutParams(phaseLp);
-        container.addView(phaseStatus);
-
-        // Middle Scrollable Content Section (Header, Countdown, Admin, Full Multi-Line AI Reason)
+        // Middle Scrollable Content (centered naturally without huge blank voids)
         ScrollView scrollView = new ScrollView(appContext);
         scrollView.setVerticalScrollBarEnabled(false);
+        scrollView.setFillViewport(true);
         LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             0,
             1f
         );
-        scrollLp.topMargin = dp(8);
+        scrollLp.topMargin = dp(10);
         scrollView.setLayoutParams(scrollLp);
 
         LinearLayout contentBox = new LinearLayout(appContext);
         contentBox.setOrientation(LinearLayout.VERTICAL);
-        contentBox.setGravity(Gravity.CENTER_HORIZONTAL);
-        contentBox.setPadding(dp(4), dp(4), dp(4), dp(12));
+        contentBox.setGravity(Gravity.CENTER);
+        contentBox.setPadding(dp(4), dp(12), dp(4), dp(12));
 
         TextView header = new TextView(appContext);
         header.setText(targetAppName + " 被 " + aiName + " 锁定");
@@ -509,46 +514,60 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        cdLp.topMargin = dp(14);
+        cdLp.topMargin = dp(16);
         countdown.setLayoutParams(cdLp);
         contentBox.addView(countdown);
 
-        TextView admin = new TextView(appContext);
-        admin.setText("管理员：" + aiName);
-        admin.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        admin.setTextColor(isDark ? Color.parseColor("#94A3B8") : Color.parseColor("#475569"));
-        admin.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams adminLp = new LinearLayout.LayoutParams(
+        // Admin row with AI avatar
+        LinearLayout adminRow = new LinearLayout(appContext);
+        adminRow.setOrientation(LinearLayout.HORIZONTAL);
+        adminRow.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams adminRowLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        adminLp.topMargin = dp(10);
-        admin.setLayoutParams(adminLp);
-        contentBox.addView(admin);
+        adminRowLp.topMargin = dp(14);
+        adminRow.setLayoutParams(adminRowLp);
+
+        View avatarBadge = buildAiAvatarView(aiAvatar, aiName, isDark);
+        if (avatarBadge != null) {
+            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(22), dp(22));
+            avLp.rightMargin = dp(8);
+            avatarBadge.setLayoutParams(avLp);
+            adminRow.addView(avatarBadge);
+        }
+
+        TextView admin = new TextView(appContext);
+        admin.setText("管理员：" + aiName);
+        admin.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        admin.setTypeface(Typeface.DEFAULT_BOLD);
+        admin.setTextColor(isDark ? Color.parseColor("#CBD5E1") : Color.parseColor("#475569"));
+        adminRow.addView(admin);
+        contentBox.addView(adminRow);
 
         TextView reasonTv = new TextView(appContext);
         reasonTv.setText(reason);
         reasonTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        reasonTv.setLineSpacing(dp(5), 1.05f);
+        reasonTv.setLineSpacing(dp(5), 1.08f);
         reasonTv.setTextColor(isDark ? Color.parseColor("#E2E8F0") : Color.parseColor("#1E293B"));
         reasonTv.setPadding(dp(18), dp(16), dp(18), dp(16));
         GradientDrawable reasonBg = new GradientDrawable();
         reasonBg.setCornerRadius(dp(20));
-        reasonBg.setColor(isDark ? Color.parseColor("#111A2E") : Color.parseColor("#FFFFFF"));
-        reasonBg.setStroke(dp(1), isDark ? Color.parseColor("#1E293B") : Color.parseColor("#CFE8FA"));
+        reasonBg.setColor(isDark ? Color.parseColor("#141E33") : Color.parseColor("#FFFFFF"));
+        reasonBg.setStroke(dp(1), isDark ? Color.parseColor("#233252") : Color.parseColor("#DCE6F2"));
         reasonTv.setBackground(reasonBg);
         LinearLayout.LayoutParams reasonLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        reasonLp.topMargin = dp(16);
+        reasonLp.topMargin = dp(18);
         reasonTv.setLayoutParams(reasonLp);
         contentBox.addView(reasonTv);
 
         scrollView.addView(contentBox);
-        container.addView(scrollView);
+        contentLayer.addView(scrollView);
 
-        // Bottom Fixed Actions: ONLY 「前往聊天」 & 「返回主屏幕」 + optional discreet Emergency Exit
+        // Bottom Fixed Actions: "前往聊天" & "返回主屏幕" + optional discreet Emergency Exit
         LinearLayout bottomBox = new LinearLayout(appContext);
         bottomBox.setOrientation(LinearLayout.VERTICAL);
         bottomBox.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -568,7 +587,7 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
 
         Button chatBtn = buildActionButton(
             "前往聊天",
-            isDark ? Color.parseColor("#2563EB") : Color.parseColor("#0EA5E9"),
+            isDark ? Color.parseColor("#2563EB") : Color.parseColor("#399BD6"),
             Color.WHITE
         );
         LinearLayout.LayoutParams chatLp = new LinearLayout.LayoutParams(0, dp(48), 1f);
@@ -603,15 +622,59 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
             TextView emLink = new TextView(appContext);
             emLink.setText("紧急情况退出");
             emLink.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            emLink.setTextColor(isDark ? Color.parseColor("#64748B") : Color.parseColor("#64748B"));
+            emLink.setTextColor(Color.parseColor("#64748B"));
             emLink.setPadding(dp(12), dp(6), dp(12), dp(6));
             emLink.setOnClickListener(v -> showEmergencyConfirm(emergencyContainer, lockId, targetPkg, emergencyPin, isDark));
             emergencyContainer.addView(emLink);
             bottomBox.addView(emergencyContainer);
         }
 
-        container.addView(bottomBox);
-        root.addView(container, new FrameLayout.LayoutParams(
+        contentLayer.addView(bottomBox);
+        root.addView(contentLayer, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+
+        // =========================================================================
+        // Layer 2: Centered Vector Animation Overlay (shown briefly during 4s lock/unlock)
+        // =========================================================================
+        FrameLayout centerAnimOverlay = new FrameLayout(appContext);
+        centerAnimOverlay.setClickable(false);
+        centerAnimOverlay.setFocusable(false);
+        centerAnimOverlay.setClipChildren(false);
+        centerAnimOverlay.setClipToPadding(false);
+
+        LinearLayout animBox = new LinearLayout(appContext);
+        animBox.setOrientation(LinearLayout.VERTICAL);
+        animBox.setGravity(Gravity.CENTER_HORIZONTAL);
+        animBox.setClipChildren(false);
+        animBox.setClipToPadding(false);
+
+        LockAnimationView vectorLock = new LockAnimationView(appContext);
+        vectorLock.setDarkTheme(isDark);
+        vectorLock.setLayoutParams(new LinearLayout.LayoutParams(dp(220), dp(220)));
+        animBox.addView(vectorLock);
+
+        TextView centerStatus = new TextView(appContext);
+        centerStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        centerStatus.setTypeface(Typeface.DEFAULT_BOLD);
+        centerStatus.setGravity(Gravity.CENTER);
+        centerStatus.setAlpha(0f);
+        LinearLayout.LayoutParams csLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        csLp.topMargin = dp(10);
+        centerStatus.setLayoutParams(csLp);
+        animBox.addView(centerStatus);
+
+        FrameLayout.LayoutParams animBoxLp = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        );
+        centerAnimOverlay.addView(animBox, animBoxLp);
+        root.addView(centerAnimOverlay, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
         ));
@@ -633,18 +696,13 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
             wm.addView(root, lp);
             activeWindowManager = wm;
             overlayRootView = root;
-            mainColumn = container;
-            headerSection = topHeader;
-            contentSection = contentBox;
-            bottomSection = bottomBox;
-            lockAnimView = vectorLock;
-            badgeView = badge;
-            phaseStatusView = phaseStatus;
-            headerView = header;
+            realContentLayer = contentLayer;
+            animOverlayLayer = centerAnimOverlay;
+            animOverlayBox = animBox;
+            centerLockAnimView = vectorLock;
+            centerStatusView = centerStatus;
+            badgeTextView = badge;
             countdownView = countdown;
-            adminView = admin;
-            reasonView = reasonTv;
-            emergencyPanel = emergencyContainer;
             isLockOverlayShowing = true;
 
             NativeAppLimitMonitor.getInstance(appContext).notifyOverlayStateChanged(true, false);
@@ -652,17 +710,17 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
             mainHandler.removeCallbacks(countdownTicker);
             mainHandler.postDelayed(countdownTicker, 1000L);
 
-            if (!introPlayed) {
-                playFullIntroTimeline(root, vectorLock, phaseStatus, scrollView, bottomBox, lockId, isVisualTest);
+            if (startWithUnlock) {
+                contentLayer.setAlpha(1f);
+                centerAnimOverlay.setVisibility(View.VISIBLE);
+                startUnlockSequence(lockId, targetPkg);
+            } else if (!introPlayed) {
+                playFullIntroTimeline(root, contentLayer, centerAnimOverlay, animBox, vectorLock, centerStatus, lockId, isVisualTest);
             } else {
-                // Fast ~250ms re-entry restore (no 4s intro replay)
                 isLockIntroAnimating = false;
                 overlayLifecycleState = "LOCKED";
-                vectorLock.setSettledLockedImmediate();
-                applySettledHeaderLockGeometry(vectorLock, animSizeH, 1f);
-                phaseStatus.setVisibility(View.GONE);
-                scrollView.setAlpha(1f);
-                bottomBox.setAlpha(1f);
+                centerAnimOverlay.setVisibility(View.GONE);
+                contentLayer.setAlpha(1f);
                 root.setAlpha(0f);
                 root.animate().alpha(1f).setDuration(250L).start();
             }
@@ -676,29 +734,26 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
 
     private void playFullIntroTimeline(
         FrameLayout root,
+        LinearLayout contentLayer,
+        FrameLayout centerAnimOverlay,
+        LinearLayout animBox,
         LockAnimationView vectorLock,
-        TextView phaseStatus,
-        View scrollView,
-        View bottomBox,
+        TextView centerStatus,
         String lockId,
         boolean isVisualTest
     ) {
         isLockIntroAnimating = true;
         overlayLifecycleState = "LOCKING";
 
-        // Start centered vertically by offsetting vectorLock downward initially during phases 1..4
-        DisplayMetrics dm = appContext.getResources().getDisplayMetrics();
-        float initialCenterOffset = Math.max(0f, dm.heightPixels * 0.16f);
-
         root.setAlpha(0f);
-        scrollView.setAlpha(0f);
-        bottomBox.setAlpha(0f);
-        phaseStatus.setVisibility(View.VISIBLE);
-        phaseStatus.setAlpha(1f);
-        vectorLock.setTranslationY(initialCenterOffset);
-        vectorLock.setScaleX(1f);
-        vectorLock.setScaleY(1f);
-        phaseStatus.setTranslationY(initialCenterOffset);
+        contentLayer.setAlpha(0f);
+        centerAnimOverlay.setVisibility(View.VISIBLE);
+        centerAnimOverlay.setAlpha(1f);
+        animBox.setScaleX(1f);
+        animBox.setScaleY(1f);
+        centerStatus.setText("");
+        centerStatus.setAlpha(0f);
+        centerStatus.setTextColor(currentIsDark ? RED_TEXT_DARK : RED_TEXT_LIGHT);
 
         vectorLock.playLockIntro(new LockAnimationView.LockTimelineListener() {
             @Override
@@ -707,21 +762,18 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
             }
 
             @Override
-            public void onContentRevealChanged(float contentAlpha, float lockSettleFraction) {
-                float scale = 1f - 0.36f * lockSettleFraction;
-                float ty = initialCenterOffset * (1f - lockSettleFraction);
-                vectorLock.setScaleX(scale);
-                vectorLock.setScaleY(scale);
-                vectorLock.setTranslationY(ty);
-                phaseStatus.setTranslationY(ty);
-                phaseStatus.setAlpha(1f - lockSettleFraction);
-                scrollView.setAlpha(contentAlpha);
-                bottomBox.setAlpha(contentAlpha);
+            public void onContentRevealChanged(float contentAlpha, float overlayLockAlpha, float overlayLockScale) {
+                contentLayer.setAlpha(contentAlpha);
+                centerAnimOverlay.setAlpha(overlayLockAlpha);
+                animBox.setScaleX(overlayLockScale);
+                animBox.setScaleY(overlayLockScale);
             }
 
             @Override
-            public void onPhaseLabelChanged(String label) {
-                phaseStatus.setText(label);
+            public void onStatusDisplayChanged(String statusText, float statusAlpha, boolean isUnlockColor) {
+                centerStatus.setText(statusText);
+                centerStatus.setTextColor(currentIsDark ? RED_TEXT_DARK : RED_TEXT_LIGHT);
+                centerStatus.setAlpha(statusAlpha);
             }
 
             @Override
@@ -729,52 +781,53 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
                 isLockIntroAnimating = false;
                 if (!cancelled) {
                     overlayLifecycleState = "LOCKED";
-                    phaseStatus.setVisibility(View.GONE);
-                    scrollView.setAlpha(1f);
-                    bottomBox.setAlpha(1f);
+                    centerAnimOverlay.setVisibility(View.GONE);
+                    contentLayer.setAlpha(1f);
+                    root.setAlpha(1f);
                     if (!isVisualTest && lockId != null && !lockId.isEmpty()) {
-                        // Persist introPlayed ONLY when intro animation genuinely finishes!
                         AppLockStore.markIntroPlayed(appContext, lockId);
+                    }
+                    if (isVisualTest) {
+                        mainHandler.removeCallbacks(testAutoDismissRunnable);
+                        mainHandler.postDelayed(testAutoDismissRunnable, 2200L);
                     }
                 }
             }
         });
     }
 
-    private void applySettledHeaderLockGeometry(LockAnimationView vectorLock, int containerH, float settleFraction) {
-        float scale = 1f - 0.36f * settleFraction;
-        vectorLock.setScaleX(scale);
-        vectorLock.setScaleY(scale);
-        vectorLock.setTranslationY(0f);
-    }
-
-    private void startUnlockSequence(String lockId, String pkg, String statusText) {
-        if (isUnlockAnimating || overlayRootView == null || lockAnimView == null) return;
+    private void startUnlockSequence(String lockId, String pkg) {
+        if (isUnlockAnimating || overlayRootView == null || centerLockAnimView == null) return;
         isUnlockAnimating = true;
         isLockIntroAnimating = false;
         overlayLifecycleState = "UNLOCKING";
         mainHandler.removeCallbacks(countdownTicker);
+        mainHandler.removeCallbacks(testAutoDismissRunnable);
         NativeAppLimitMonitor.getInstance(appContext).notifyOverlayStateChanged(true, true);
 
-        if (badgeView != null) {
-            badgeView.setText("锁定已解除");
-        }
         if (countdownView != null) {
             countdownView.setText("剩余时间 00:00");
         }
-        if (phaseStatusView != null) {
-            phaseStatusView.setVisibility(View.VISIBLE);
-            phaseStatusView.setAlpha(1f);
-            phaseStatusView.setText(statusText);
+        if (animOverlayLayer != null) {
+            animOverlayLayer.setVisibility(View.VISIBLE);
+            animOverlayLayer.setAlpha(1f);
+        }
+        if (animOverlayBox != null) {
+            animOverlayBox.setScaleX(1f);
+            animOverlayBox.setScaleY(1f);
+        }
+        if (centerStatusView != null) {
+            centerStatusView.setText("");
+            centerStatusView.setAlpha(0f);
+            centerStatusView.setTextColor(currentIsDark ? BLUE_TEXT_DARK : BLUE_TEXT_LIGHT);
         }
 
-        DisplayMetrics dm = appContext.getResources().getDisplayMetrics();
-        float centerOffset = Math.max(0f, dm.heightPixels * 0.16f);
-        View scrollView = contentSection != null ? (View) contentSection.getParent() : null;
-        FrameLayout root = overlayRootView;
-        LockAnimationView vectorLock = lockAnimView;
+        final FrameLayout root = overlayRootView;
+        final LinearLayout contentLayer = realContentLayer;
+        final FrameLayout animOverlay = animOverlayLayer;
+        final TextView centerStatus = centerStatusView;
 
-        vectorLock.playUnlockSequence(new LockAnimationView.LockTimelineListener() {
+        centerLockAnimView.playUnlockSequence(new LockAnimationView.LockTimelineListener() {
             @Override
             public void onBackgroundAlphaChanged(float alpha) {
                 if (root != null) {
@@ -783,34 +836,26 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
             }
 
             @Override
-            public void onContentRevealChanged(float contentAlpha, float lockSettleFraction) {
-                // During unlock phase 1, lockSettleFraction drops 1 -> 0 so lock moves down to center and enlarges
-                float scale = 1f - 0.36f * lockSettleFraction;
-                float ty = centerOffset * (1f - lockSettleFraction);
-                vectorLock.setScaleX(scale);
-                vectorLock.setScaleY(scale);
-                vectorLock.setTranslationY(ty);
-                if (phaseStatusView != null) {
-                    phaseStatusView.setTranslationY(ty);
+            public void onContentRevealChanged(float contentAlpha, float overlayLockAlpha, float overlayLockScale) {
+                if (contentLayer != null) {
+                    contentLayer.setAlpha(contentAlpha);
                 }
-                if (scrollView != null) {
-                    scrollView.setAlpha(contentAlpha);
-                }
-                if (bottomSection != null) {
-                    bottomSection.setAlpha(contentAlpha);
+                if (animOverlay != null) {
+                    animOverlay.setAlpha(overlayLockAlpha);
                 }
             }
 
             @Override
-            public void onPhaseLabelChanged(String label) {
-                if (phaseStatusView != null) {
-                    phaseStatusView.setText(label);
+            public void onStatusDisplayChanged(String statusText, float statusAlpha, boolean isUnlockColor) {
+                if (centerStatus != null) {
+                    centerStatus.setText(statusText);
+                    centerStatus.setTextColor(currentIsDark ? BLUE_TEXT_DARK : BLUE_TEXT_LIGHT);
+                    centerStatus.setAlpha(statusAlpha);
                 }
             }
 
             @Override
             public void onTimelineCompleted(boolean cancelled) {
-                // Remove overlay and ActiveAppLock record ONLY when unlock animation completes cleanly
                 isUnlockAnimating = false;
                 if (!currentIsVisualTest) {
                     if (lockId != null && !lockId.isEmpty()) {
@@ -843,7 +888,7 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
             pinInput.setHintTextColor(isDark ? Color.parseColor("#64748B") : Color.parseColor("#94A3B8"));
             container.addView(pinInput);
 
-            Button confirmBtn = buildActionButton("确认紧急退出", Color.parseColor("#EF4444"), Color.WHITE);
+            Button confirmBtn = buildActionButton("确认紧急退出", RED_PRIMARY, Color.WHITE);
             LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(44)
             );
@@ -852,22 +897,19 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
             confirmBtn.setOnClickListener(v -> {
                 String entered = pinInput.getText() != null ? pinInput.getText().toString().trim() : "";
                 if (expectedPin.trim().equals(entered)) {
-                    // Never log entered or expected PIN!
-                    startUnlockSequence(lockId, targetPkg, "已通过紧急退出验证，正在解除锁定...");
+                    startUnlockSequence(lockId, targetPkg);
                 } else {
                     pinInput.setError("PIN 不正确");
                 }
             });
             container.addView(confirmBtn);
         } else {
-            Button confirmBtn = buildActionButton("确认本次紧急解除锁定", Color.parseColor("#EF4444"), Color.WHITE);
+            Button confirmBtn = buildActionButton("确认本次紧急解除锁定", RED_PRIMARY, Color.WHITE);
             LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(44)
             );
             confirmBtn.setLayoutParams(cLp);
-            confirmBtn.setOnClickListener(v ->
-                startUnlockSequence(lockId, targetPkg, "已触发紧急退出，正在解除锁定...")
-            );
+            confirmBtn.setOnClickListener(v -> startUnlockSequence(lockId, targetPkg));
             container.addView(confirmBtn);
         }
     }
@@ -888,8 +930,12 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
     }
 
     private void goHomeFromOverlay() {
+        boolean wasTest = currentIsVisualTest;
         navigationAuthorizedUntilElapsedMs = SystemClock.elapsedRealtime() + 3_000L;
         dismissOverlayImmediate(true);
+        if (wasTest) {
+            return;
+        }
         try {
             if (!AiAccessibilityService.performHomeGlobalAction()) {
                 Intent homeIntent = new Intent(Intent.ACTION_MAIN);
@@ -954,11 +1000,13 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
 
     private void dismissOverlayImmediate(boolean cancelAnim) {
         mainHandler.removeCallbacks(countdownTicker);
-        if (cancelAnim && lockAnimView != null) {
-            lockAnimView.cancelAnimation();
+        mainHandler.removeCallbacks(testAutoDismissRunnable);
+        if (cancelAnim && centerLockAnimView != null) {
+            centerLockAnimView.cancelAnimation();
         }
         if (overlayRootView != null && activeWindowManager != null) {
             try {
+                overlayRootView.animate().cancel();
                 if (isViewAttachedSafely(overlayRootView)) {
                     activeWindowManager.removeViewImmediate(overlayRootView);
                 }
@@ -976,18 +1024,13 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         activeWindowTypeLabel = "NONE";
         overlayRootView = null;
         activeWindowManager = null;
-        mainColumn = null;
-        headerSection = null;
-        contentSection = null;
-        bottomSection = null;
-        lockAnimView = null;
-        badgeView = null;
-        phaseStatusView = null;
-        headerView = null;
+        realContentLayer = null;
+        animOverlayLayer = null;
+        animOverlayBox = null;
+        centerLockAnimView = null;
+        centerStatusView = null;
+        badgeTextView = null;
         countdownView = null;
-        adminView = null;
-        reasonView = null;
-        emergencyPanel = null;
         currentLockId = "";
         currentLockedPackage = "";
         lockedTargetPackage = "";
@@ -1045,7 +1088,7 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
         tv.setTextColor(Color.WHITE);
         GradientDrawable gd = new GradientDrawable();
         gd.setShape(GradientDrawable.OVAL);
-        gd.setColor(isDark ? Color.parseColor("#2563EB") : Color.parseColor("#0EA5E9"));
+        gd.setColor(isDark ? Color.parseColor("#2563EB") : Color.parseColor("#399BD6"));
         tv.setBackground(gd);
         return tv;
     }

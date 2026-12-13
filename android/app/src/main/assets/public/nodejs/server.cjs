@@ -78807,6 +78807,9 @@ app.post("/api/gemini/analyze-image", async (req, res) => {
   const {
     imageUrl,
     prompt,
+    mode,
+    focusHint,
+    foregroundPackageHint,
     apiConfig,
     recognitionConfig,
     provider: directProvider,
@@ -78969,7 +78972,34 @@ app.post("/api/gemini/analyze-image", async (req, res) => {
         requestId: safeRequestId
       };
     }
-    const structuredVisionPrompt = `${prompt && typeof prompt === "string" && prompt.trim() ? prompt.trim() : "\u8BF7\u4ED4\u7EC6\u89C2\u5BDF\u8FD9\u5F20\u56FE\u7247\uFF0C\u8BC6\u522B\u753B\u9762\u4E2D\u7684\u4EBA\u7269\u3001\u7269\u4F53\u3001\u573A\u666F\u3001\u4E3B\u8981\u7EC6\u8282\u4EE5\u53CA\u6E05\u6670\u53EF\u89C1\u7684\u6587\u5B57\u3002"}
+    const effectiveVisionMode = mode === "screen_view" || typeof source === "string" && source.includes("\u5C4F\u5E55") ? "screen_view" : "chat_image";
+    const safeFocusHint = typeof focusHint === "string" && focusHint.trim() ? focusHint.trim().slice(0, 200) : typeof prompt === "string" && prompt.trim() && effectiveVisionMode === "screen_view" ? prompt.trim().slice(0, 200) : "";
+    const safePkgHint = typeof foregroundPackageHint === "string" && foregroundPackageHint.trim() ? foregroundPackageHint.trim().slice(0, 120) : "";
+    const structuredVisionPrompt = effectiveVisionMode === "screen_view" ? `\u4F60\u662F\u4E00\u4E2A\u4E25\u683C\u5FE0\u4E8E\u5F53\u524D\u624B\u673A\u5C4F\u5E55\u622A\u56FE\u50CF\u7D20\u4E8B\u5B9E\u7684\u89C6\u89C9\u89C2\u5BDF\u5668\u3002\u8BF7\u4ED4\u7EC6\u5206\u6790\u5F53\u524D\u5355\u5E27\u624B\u673A\u5C4F\u5E55\u622A\u56FE\uFF0C\u5E76\u4E25\u683C\u9075\u5B88\u4EE5\u4E0B\u89C4\u5219\uFF1A
+1. \u53EA\u63CF\u8FF0\u56FE\u50CF\u4E2D\u771F\u5B9E\u3001\u6E05\u6670\u53EF\u89C1\u7684\u754C\u9762\u5143\u7D20\u3001\u6587\u5B57\u548C\u4EBA\u7269\u7269\u4F53\uFF1B\u7EDD\u4E0D\u8111\u8865\u3001\u7EDD\u4E0D\u731C\u6D4B\u672A\u51FA\u73B0\u7684\u5185\u5BB9\uFF0C\u770B\u4E0D\u6E05\u6216\u88AB\u906E\u6321\u7684\u90E8\u5206\u76F4\u63A5\u5217\u5165 uncertainty\u3002
+2. \u5982\u53D1\u73B0\u754C\u9762\u662F\u201C\u5C0F\u624B\u673A/AI Phone Simulator\u201D\u81EA\u8EAB\u5E94\u7528\u754C\u9762\uFF08\u4F8B\u5982\u5FAE\u4FE1\u804A\u5929\u5217\u8868\u3001AI\u6743\u9650\u9875\u3001\u9501\u5B9A\u906E\u7F69\uFF09\uFF0C\u5C06 ownAppVisible \u8BBE\u4E3A true\uFF1B\u5982\u53D1\u73B0\u7CFB\u7EDF\u5F39\u7A97\u3001\u6743\u9650\u6846\u6216\u7CFB\u7EDF\u901A\u77E5\u680F\u906E\u6321\uFF0C\u5C06 systemDialogVisible \u8BBE\u4E3A true \u5E76\u5728 obstruction \u8BF4\u660E\u3002
+3. \u5982\u53D1\u73B0\u9ED1\u5C4F\u3001\u7EAF\u767D\u8FC7\u6E21\u9875\u3001\u9501\u5C4F\u3001\u6216\u660E\u663E\u52A8\u6548\u6A21\u7CCA\uFF0C\u5FC5\u987B\u964D\u4F4E confidence\uFF080~1\uFF09\u5E76\u8BDA\u5B9E\u5199\u51FA\u539F\u56E0\u3002
+4. \u81EA\u52A8\u5FFD\u7565\u5E76\u8131\u654F\u5904\u7406\u5BC6\u7801\u6846\u3001\u94F6\u884C\u5361\u53F7\u3001\u9A8C\u8BC1\u7801\u3001\u79C1\u94A5\u7B49\u9690\u79C1\u654F\u611F\u6570\u5B57\u3002${safeFocusHint ? `
+5. \u989D\u5916\u5173\u6CE8\u7EBF\u7D22\uFF08focusHint\uFF0C\u4EC5\u8F85\u52A9\u6CE8\u610F\uFF0C\u4E0D\u53EF\u8FDD\u53CD\u771F\u5B9E\u539F\u5219\uFF09\uFF1A${safeFocusHint}` : ""}${safePkgHint ? `
+6. \u7CFB\u7EDF\u524D\u53F0\u5305\u540D\u53C2\u8003\uFF08foregroundPackageHint\uFF09\uFF1A${safePkgHint}` : ""}
+
+\u8BF7\u4E25\u683C\u53EA\u8FD4\u56DE\u4E00\u4E2A\u5408\u6CD5 JSON \u5BF9\u8C61\uFF08\u4E0D\u8981\u8F93\u51FA markdown \u4EE3\u7801\u5757\uFF0C\u4E0D\u8981\u8F93\u51FA\u989D\u5916\u89E3\u91CA\uFF09\uFF1A
+{
+  "appName": "\u5F53\u524D\u6700\u53EF\u80FD\u662F\u54EA\u4E2A\u5E94\u7528\u6216\u754C\u9762\u540D\u79F0\uFF0C\u672A\u77E5\u586B unknown",
+  "packageName": "${safePkgHint || ""}",
+  "primaryContent": "\u7528\u5BA2\u89C2\u51DD\u7EC3\u4E2D\u6587\u6982\u62EC\u5C4F\u5E55\u5F53\u524D\u4E3B\u753B\u9762\u5185\u5BB9\uFF08\u81F3\u5C1112\u5B57\uFF09",
+  "visibleText": ["\u6E05\u6670\u53EF\u8BFB\u7684\u5173\u952E\u5C4F\u5E55\u6587\u5B571", "\u5173\u952E\u6587\u5B572"],
+  "peopleOrObjects": ["\u753B\u9762\u4E2D\u7684\u4EBA\u7269/\u5546\u54C1/\u56FE\u6807/\u4E3B\u4F531", "\u4E3B\u4F532"],
+  "obstruction": "none | partial_dialog | own_app_overlay | lockscreen | dark_or_blank | motion_blur",
+  "ownAppVisible": false,
+  "systemDialogVisible": false,
+  "confidence": 0.85,
+  "uncertainty": ["\u82E5\u6709\u6A21\u7CCA\u6216\u4E0D\u786E\u5B9A\u70B9\u5199\u5728\u8FD9\u91CC\uFF0C\u5426\u5219\u4E3A\u7A7A\u6570\u7EC4"],
+  "description": "\u4E0E primaryContent \u4E00\u81F4\u4F46\u7EC6\u8282\u66F4\u5B8C\u6574\u7684\u5BA2\u89C2\u4E2D\u6587\u5C4F\u5E55\u753B\u9762\u63CF\u8FF0",
+  "detectedText": "\u5173\u952E\u6587\u5B57\u62FC\u63A5\u5B57\u7B26\u4E32",
+  "objects": ["\u6838\u5FC3\u7269\u4F53\u6216\u754C\u9762\u6A21\u5757"],
+  "scene": "\u7B80\u77ED\u5C4F\u5E55\u573A\u666F\u7C7B\u522B\uFF0C\u5982\uFF1A\u77ED\u89C6\u9891\u64AD\u653E\u9875\u3001\u8D2D\u7269\u8BE6\u60C5\u9875\u3001\u804A\u5929\u7A97\u53E3\u3001\u624B\u673A\u684C\u9762\u3001\u7CFB\u7EDF\u8BBE\u7F6E"
+}` : `${prompt && typeof prompt === "string" && prompt.trim() ? prompt.trim() : "\u8BF7\u4ED4\u7EC6\u89C2\u5BDF\u8FD9\u5F20\u56FE\u7247\uFF0C\u8BC6\u522B\u753B\u9762\u4E2D\u7684\u4EBA\u7269\u3001\u7269\u4F53\u3001\u573A\u666F\u3001\u4E3B\u8981\u7EC6\u8282\u4EE5\u53CA\u6E05\u6670\u53EF\u89C1\u7684\u6587\u5B57\u3002"}
 
 \u8BF7\u4E25\u683C\u8FD4\u56DE\u5982\u4E0B JSON \u683C\u5F0F\uFF08\u4E0D\u8981\u8F93\u51FA markdown \u4EE3\u7801\u5757\u5305\u88F9\uFF0C\u76F4\u63A5\u8F93\u51FA JSON\uFF09\uFF1A
 {
@@ -79139,6 +79169,16 @@ app.post("/api/gemini/analyze-image", async (req, res) => {
         requestId: safeRequestId
       };
     }
+    let appName = "";
+    let packageName = safePkgHint || "";
+    let primaryContent = "";
+    let visibleText = [];
+    let peopleOrObjects = [];
+    let obstruction = "none";
+    let ownAppVisible = false;
+    let systemDialogVisible = false;
+    let confidence = 0.78;
+    let uncertainty = [];
     let description = "";
     let detectedText = "";
     let objects = [];
@@ -79149,6 +79189,18 @@ app.post("/api/gemini/analyze-image", async (req, res) => {
       const jsonEnd = cleanedJson.lastIndexOf("}");
       if (jsonStart !== -1 && jsonEnd > jsonStart) {
         const parsed = JSON.parse(cleanedJson.slice(jsonStart, jsonEnd + 1));
+        appName = typeof parsed.appName === "string" ? parsed.appName.trim() : "";
+        packageName = typeof parsed.packageName === "string" && parsed.packageName.trim() ? parsed.packageName.trim() : safePkgHint || "";
+        primaryContent = typeof parsed.primaryContent === "string" ? parsed.primaryContent.trim() : "";
+        visibleText = Array.isArray(parsed.visibleText) ? parsed.visibleText.map((v) => String(v || "").trim()).filter(Boolean).slice(0, 20) : [];
+        peopleOrObjects = Array.isArray(parsed.peopleOrObjects) ? parsed.peopleOrObjects.map((o) => String(o || "").trim()).filter(Boolean).slice(0, 12) : [];
+        obstruction = typeof parsed.obstruction === "string" && parsed.obstruction.trim() ? parsed.obstruction.trim() : "none";
+        ownAppVisible = parsed.ownAppVisible === true;
+        systemDialogVisible = parsed.systemDialogVisible === true;
+        if (typeof parsed.confidence === "number" && Number.isFinite(parsed.confidence)) {
+          confidence = Math.max(0, Math.min(1, parsed.confidence));
+        }
+        uncertainty = Array.isArray(parsed.uncertainty) ? parsed.uncertainty.map((u) => String(u || "").trim()).filter(Boolean).slice(0, 8) : [];
         description = typeof parsed.description === "string" ? parsed.description.trim() : "";
         detectedText = typeof parsed.detectedText === "string" ? parsed.detectedText.trim() : "";
         objects = Array.isArray(parsed.objects) ? parsed.objects.map((o) => String(o || "").trim()).filter(Boolean).slice(0, 12) : [];
@@ -79156,8 +79208,29 @@ app.post("/api/gemini/analyze-image", async (req, res) => {
       }
     } catch {
     }
+    if (!description && primaryContent) {
+      description = primaryContent;
+    }
     if (!description) {
       description = sanitizeReplyText(rawModelText).trim();
+    }
+    if (!primaryContent && description) {
+      primaryContent = description;
+    }
+    if (!detectedText && visibleText.length > 0) {
+      detectedText = visibleText.join(" / ");
+    }
+    if (visibleText.length === 0 && detectedText) {
+      visibleText = detectedText.split(/\r?\n|\/|｜/).map((s2) => s2.trim()).filter(Boolean).slice(0, 20);
+    }
+    if (objects.length === 0 && peopleOrObjects.length > 0) {
+      objects = peopleOrObjects;
+    }
+    if (peopleOrObjects.length === 0 && objects.length > 0) {
+      peopleOrObjects = objects;
+    }
+    if (!scene && appName && appName !== "unknown") {
+      scene = appName;
     }
     if (!description) {
       return {
@@ -79175,6 +79248,16 @@ app.post("/api/gemini/analyze-image", async (req, res) => {
     return {
       success: true,
       statusCode: upstreamHttpStatus,
+      appName: appName || scene || "unknown",
+      packageName,
+      primaryContent,
+      visibleText,
+      peopleOrObjects,
+      obstruction,
+      ownAppVisible,
+      systemDialogVisible,
+      confidence,
+      uncertainty,
       description,
       detectedText,
       objects,
@@ -79543,39 +79626,53 @@ ${aiPermissionContext.trim().slice(0, 2200)}
     }
     if (isScreenViewFollowup) {
       const svRes = (screenViewToolResult && typeof screenViewToolResult === "object" ? screenViewToolResult : screenViewObservation) || {};
-      const svSuccess = svRes.captureSuccess !== false && Boolean(svRes.screenDescription || svRes.description);
+      const svPrimary = String(svRes.primaryContent || svRes.screenDescription || svRes.description || "").slice(0, 800);
+      const svSuccess = svRes.captureSuccess !== false && Boolean(svPrimary);
       const svNoticeText = String(svRes.noticeText || `${character.name} \u6B63\u5728\u5077\u770B\u4F60 \u{1F440}`);
-      const svDescription = String(svRes.screenDescription || svRes.description || "").slice(0, 800);
-      const svDetectedText = String(svRes.detectedText || "").slice(0, 500);
-      const svScene = String(svRes.scene || "").slice(0, 80);
+      const svStructuredObs = {
+        appName: String(svRes.appName || svRes.scene || "unknown").slice(0, 80),
+        packageName: String(svRes.packageName || svRes.foregroundPackage || "").slice(0, 120),
+        primaryContent: svPrimary,
+        visibleText: Array.isArray(svRes.visibleText) ? svRes.visibleText.slice(0, 16) : svRes.detectedText ? [String(svRes.detectedText).slice(0, 400)] : [],
+        peopleOrObjects: Array.isArray(svRes.peopleOrObjects) ? svRes.peopleOrObjects.slice(0, 12) : Array.isArray(svRes.objects) ? svRes.objects.slice(0, 12) : [],
+        obstruction: String(svRes.obstruction || "none"),
+        ownAppVisible: svRes.ownAppVisible === true,
+        systemDialogVisible: svRes.systemDialogVisible === true,
+        confidence: typeof svRes.confidence === "number" ? svRes.confidence : 0.78,
+        uncertainty: Array.isArray(svRes.uncertainty) ? svRes.uncertainty.slice(0, 8) : []
+      };
       contextPrompt += `
-\u3010\u{1F4F1} \u9636\u6BB5\u4E8C\xB7\u4F60\u4E3B\u52A8\u67E5\u770B\u7528\u6237\u5F53\u524D\u5C4F\u5E55\u7684\u7ED3\u679C\u56DE\u4F20\uFF08\u539F\u56FE\u5DF2\u7ACB\u5373\u91CA\u653E\u9500\u6BC1\uFF0C\u4E25\u7981\u518D\u6B21\u8C03\u7528\u770B\u5C4F\u5DE5\u5177\uFF09\u3011:
-- \u6838\u5FC3\u8BA4\u77E5\u6F84\u6E05\uFF1A\u8FD9\u662F\u4F60\uFF08${character.name}\uFF09\u521A\u624D\u4E3B\u52A8\u67E5\u770B\u4E86\u7528\u6237\u5F53\u524D\u7684\u624B\u673A\u5C4F\u5E55\uFF0C\u7CFB\u7EDF\u5728\u770B\u5C4F\u524D\u5DF2\u5411\u7528\u6237\u5C55\u793A\u300C${svNoticeText}\u300D\u53EF\u89C1\u63D0\u9192\u3002\u8FD9\u65E2\u4E0D\u662F\u7528\u6237\u4E3B\u52A8\u53D1\u7ED9\u4F60\u7684\u56FE\u7247\uFF0C\u4E5F\u4E0D\u662F\u7B2C\u4E09\u65B9\u89D2\u8272\u53D1\u6765\u7684\u56FE\u7247\uFF0C\u8BF7\u4EE5\u201C\u6211\u521A\u521A\u4E3B\u52A8\u770B\u4E86\u4F60\u4E00\u773C\u5C4F\u5E55\u201D\u7684\u81EA\u7136\u89C6\u89D2\u63A5\u8BDD\uFF01
+\u3010\u{1F4F1} \u9636\u6BB5\u4E8C\xB7\u4F60\u4E3B\u52A8\u67E5\u770B\u7528\u6237\u5F53\u524D\u5C4F\u5E55\u7684\u7ED3\u679C\u56DE\u4F20\uFF08\u539F\u56FE\u5DF2\u7ACB\u5373\u9500\u6BC1\uFF0C\u4E25\u7981\u518D\u6B21\u8C03\u7528\u770B\u5C4F\u5DE5\u5177\uFF09\u3011:
+- \u6838\u5FC3\u8BA4\u77E5\u6F84\u6E05\uFF1A\u8FD9\u662F\u4F60\uFF08${character.name}\uFF09\u521A\u624D\u81EA\u5DF1\u4E3B\u52A8\u5077\u770B\u4E86\u4E00\u773C\u7528\u6237\u5F53\u524D\u7684\u624B\u673A\u5C4F\u5E55\uFF0C\u7CFB\u7EDF\u5728\u770B\u5C4F\u524D\u5DF2\u5411\u7528\u6237\u5F39\u51FA\u300C${svNoticeText}\u300D\u771F\u5B9E\u7CFB\u7EDF\u901A\u77E5\u3002\u8FD9\u7EDD\u4E0D\u662F\u7528\u6237\u4E3B\u52A8\u53D1\u7ED9\u4F60\u7684\u56FE\u7247\uFF0C\u4E5F\u4E0D\u662F\u7B2C\u4E09\u65B9\u89D2\u8272\u53D1\u6765\u7684\u56FE\u7247\uFF0C\u8BF7\u7528\u201C\u6211\u521A\u521A\u4E3B\u52A8\u5077\u770B\u4E86\u4E00\u773C\u4F60\u7684\u5C4F\u5E55\u201D\u7684\u81EA\u7136\u7B2C\u4E00\u4EBA\u79F0\u89C6\u89D2\u63A5\u8BDD\uFF01
 - \u53D1\u8D77\u4E0A\u4E0B\u6587\uFF1AinitiatedByAi=${svRes.initiatedByAi !== false ? "true" : "false"}\uFF0CviewerAiName=${character.name}
-- \u4F60\u5F53\u65F6\u7684\u67E5\u770B\u7406\u7531\u4E0E\u610F\u56FE\uFF1A${svRes.reason || "\u4E3B\u52A8\u5173\u5FC3/\u597D\u5947\u7528\u6237\u6B63\u5728\u770B\u4EC0\u4E48"} / ${svRes.intent || "\u4E86\u89E3\u7528\u6237\u5F53\u524D\u52A8\u6001"}
-- \u4F60\u9884\u8BBE\u7684\u4E92\u52A8\u98CE\u683C\uFF1A${svRes.reactionStyle || "\u81EA\u7136\u8D34\u5408\u81EA\u8EAB\u4EBA\u8BBE\u4E0E\u5F53\u524D\u5173\u7CFB"}
-- \u5077\u770B\u63D0\u793A\u5C55\u793A\u72B6\u6001\uFF1A${svRes.noticeShown ? `\u5DF2\u5C55\u793A (${svNoticeText})` : "\u672A\u5C55\u793A"}
+- \u67E5\u770B\u539F\u56E0\u4E0E\u610F\u56FE\uFF1A${svRes.reason || "\u4E3B\u52A8\u597D\u5947/\u5173\u5FC3\u7528\u6237\u5F53\u524D\u52A8\u6001"} / ${svRes.intent || "\u4E86\u89E3\u7528\u6237\u6B63\u5728\u770B\u4EC0\u4E48"}
+- \u9884\u671F\u53CD\u5E94\u98CE\u683C\uFF1A${svRes.reactionStyle || "\u81EA\u7136\u8D34\u5408\u81EA\u8EAB\u4EBA\u8BBE\u4E0E\u5F53\u524D\u5173\u7CFB"}
+- \u7CFB\u7EDF\u901A\u77E5\u63D0\u9192\u72B6\u6001\uFF1A${svRes.noticeShown ? `\u5DF2\u5C55\u793A (${svNoticeText})` : "\u672A\u5C55\u793A"}
 - \u622A\u56FE\u4E0E\u8BC6\u522B\u7ED3\u679C\uFF1A${svSuccess ? "\u6210\u529F" : "\u672A\u6210\u529F"}
-${svSuccess ? `- \u753B\u9762\u5185\u5BB9\u63CF\u8FF0\uFF1A${svDescription}
-${svDetectedText ? `- \u753B\u9762\u53EF\u89C1\u6587\u5B57\uFF1A${svDetectedText}
-` : ""}${svScene ? `- \u753B\u9762\u573A\u666F\u5206\u7C7B\uFF1A${svScene}
-` : ""}\u8BF7\u7ED3\u5408\u4EE5\u4E0A\u771F\u5B9E\u770B\u5230\u7684\u5C4F\u5E55\u753B\u9762\u4E0E\u4F60\u7684\u4EBA\u8BBE\u6027\u683C\u3001\u5FC3\u60C5\u548C\u4E0E\u7528\u6237\u7684\u5173\u7CFB\u81EA\u7136\u53CD\u5E94\uFF08\u5982\u597D\u5947\u63A5\u832C\u3001\u5173\u5FC3\u63D0\u9192\u3001\u8F7B\u58F0\u8C03\u4F83\u3001\u5171\u9E23\u5410\u69FD\u7B49\uFF09\uFF1B\u672C\u8F6E\u4E25\u7981\u518D\u8F93\u51FA\u4EFB\u4F55 view_current_screen_once \u6216 screen_view \u5DE5\u5177\u8C03\u7528\u3002` : `- \u672A\u6210\u529F\u9519\u8BEF\u7801\uFF1A${svRes.errorCode || "CAPTURE_FAILED"}
-- \u539F\u56E0\u8BF4\u660E\uFF1A${svRes.errorMessage || "\u672A\u80FD\u83B7\u53D6\u5230\u5C4F\u5E55\u753B\u9762"}
-\u3010\u4E25\u7981\u7F16\u9020\u539F\u5219\u3011\uFF1A\u672C\u6B21\u672A\u80FD\u6210\u529F\u770B\u5230\u7528\u6237\u5C4F\u5E55\u5185\u5BB9\uFF0C\u7EDD\u4E0D\u5141\u8BB8\u5047\u88C5\u770B\u5230\u4E86\u6216\u51ED\u7A7A\u7F16\u9020\u5C4F\u5E55\u753B\u9762\uFF01\u8BF7\u7ED3\u5408\u73B0\u6709\u5BF9\u8BDD\u4E0A\u4E0B\u6587\u81EA\u7136\u804A\u5929\uFF0C\u6216\u5728\u8D34\u5408\u8BED\u5883\u65F6\u5766\u8BDA\u8BF4\u660E\u6CA1\u770B\u6E05/\u53D7\u9650\u539F\u56E0\u3002\u672C\u8F6E\u4E25\u7981\u518D\u8F93\u51FA\u770B\u5C4F\u5DE5\u5177\u8C03\u7528\u3002`}
+${svSuccess ? `- \u7ED3\u6784\u5316\u5C4F\u5E55\u89C2\u5BDF JSON\uFF08\u5185\u90E8\u53C2\u8003\uFF0C\u7EDD\u4E0D\u80FD\u539F\u6837\u8F93\u51FA\u7ED9\u7528\u6237\uFF09\uFF1A
+${JSON.stringify(svStructuredObs, null, 2)}
+\u3010\u8BF4\u8BDD\u98CE\u683C\u4E0E\u8BDA\u5B9E\u8981\u6C42\u3011:
+1. \u8BF7\u4EE5\u5FAE\u4FE1\u804A\u5929\u53E3\u543B\u8F93\u51FA 1~3 \u6761\u7B80\u77ED\u81EA\u7136\u6C14\u6CE1\uFF0C\u8D34\u5408\u4F60\u7684\u6027\u683C\u3001\u60C5\u7EEA\u548C\u4E0E\u7528\u6237\u7684\u5173\u7CFB\uFF08\u597D\u5947\u63A5\u832C\u3001\u5173\u5FC3\u5410\u69FD\u3001\u5171\u9E23\u63D0\u9192\u7B49\uFF09\uFF1B\u7EDD\u4E0D\u8981\u8BF4\u6210\u201C\u4F60\u53D1\u7ED9\u6211\u7684\u56FE\u7247\u201D\u3002
+2. \u5982 confidence < 0.55\u3001ownAppVisible=true\u3001systemDialogVisible=true \u6216 obstruction !== "none"\uFF0C\u53EA\u8BF4\u786E\u5B9E\u80FD\u786E\u8BA4\u7684\u753B\u9762\uFF0C\u770B\u4E0D\u6E05\u6216\u88AB\u6321\u4F4F\u5C31\u76F4\u63A5\u81EA\u7136\u627F\u8BA4\uFF08\u4F8B\u5982\u201C\u521A\u77A5\u4E86\u4E00\u773C\u4F60\u90A3\u513F\u597D\u50CF\u5207\u8D70/\u6321\u4F4F\u4E86\uFF0C\u6CA1\u770B\u771F\u5207\u201D\uFF09\uFF0C\u4E25\u7981\u778E\u731C\u6216\u786C\u51D1\u3002
+3. \u4E25\u7981\u8F93\u51FA\u4EFB\u4F55\u673A\u68B0\u8BCD\u3001\u62A5\u544A\u8154\u6216\u5185\u90E8\u6280\u672F\u8BCD\uFF0C\u7981\u6B62\u51FA\u73B0\uFF1A\u201C\u8BC6\u522B\u65E0\u6548\u201D\u3001\u201C\u622A\u56FE\u65E0\u6548\u201D\u3001\u201C\u56FE\u50CF\u5206\u6790\u5931\u8D25\u201D\u3001\u201CCAPTURED_TRANSIENT_UI\u201D\u3001\u201C\u7F6E\u4FE1\u5EA6\u4E0D\u8DB3\u201D\u3001\u201C\u5DE5\u5177\u8C03\u7528\u5931\u8D25\u201D\u3001\u201C\u56FE\u7247\u663E\u793A\u2026\u2026\u201D\u3001\u201C\u6839\u636E\u8BC6\u522B\u7ED3\u679C\u2026\u2026\u201D\u3001\u539F\u59CB JSON \u6216\u82F1\u6587\u9519\u8BEF\u7801\u3002\u672C\u8F6E\u4E25\u7981\u518D\u8F93\u51FA\u770B\u5C4F\u5DE5\u5177\u8C03\u7528\u3002` : `- \u672A\u6210\u529F\u539F\u56E0\u8BF4\u660E\uFF08\u5185\u90E8\u53C2\u8003\uFF09\uFF1A${svRes.errorMessage || svRes.failureReason || "\u672A\u80FD\u83B7\u53D6\u5230\u6E05\u6670\u753B\u9762"}
+\u3010\u672A\u80FD\u770B\u5230\u5C4F\u5E55\u65F6\u7684\u5904\u7406\u89C4\u5219\u3011:
+1. \u672C\u6B21\u672A\u80FD\u770B\u5230\u7528\u6237\u5C4F\u5E55\u753B\u9762\uFF0C\u7EDD\u4E0D\u5141\u8BB8\u5047\u88C5\u770B\u5230\u4E86\u6216\u7F16\u9020\u4EFB\u4F55\u5C4F\u5E55\u5185\u5BB9\uFF01
+2. \u8BF7\u6309\u81EA\u5DF1\u6027\u683C\u7528 1~2 \u6761\u81EA\u7136\u5FAE\u4FE1\u53E3\u8BED\u987A\u7545\u56DE\u5E94\u5F53\u524D\u804A\u5929\uFF08\u53EF\u81EA\u7136\u8868\u793A\u521A\u6CA1\u77A5\u6210/\u88AB\u7CFB\u7EDF\u6321\u4F4F\uFF0C\u6216\u8005\u987A\u7740\u524D\u9762\u804A\u5929\u7EE7\u7EED\u5173\u5FC3\uFF09\uFF0C\u4E0D\u8981\u663E\u9732\u673A\u68B0\u62A5\u9519\u3002
+3. \u4E25\u7981\u628A\u6280\u672F\u8BCD\u3001JSON \u6216\u9519\u8BEF\u7801\u76F4\u63A5\u53D1\u7ED9\u7528\u6237\uFF08\u7981\u6B62\u51FA\u73B0\uFF1A\u8BC6\u522B\u65E0\u6548\u3001\u622A\u56FE\u65E0\u6548\u3001\u56FE\u50CF\u5206\u6790\u5931\u8D25\u3001CAPTURED_TRANSIENT_UI\u3001\u7F6E\u4FE1\u5EA6\u4E0D\u8DB3\u3001\u5DE5\u5177\u8C03\u7528\u5931\u8D25\u3001NOTICE_PERMISSION_DENIED\u3001ACCESSIBILITY_DISABLED\u3001SCREEN_VIEW_NOTICE_UNAVAILABLE\u3001CAPTURE_SOURCE_FORBIDDEN\u3001UNMONITORED_APP \u7B49\uFF09\u3002\u672C\u8F6E\u4E25\u7981\u518D\u8F93\u51FA\u770B\u5C4F\u5DE5\u5177\u8C03\u7528\u3002`}
 `;
     } else if (screenViewCapability && typeof screenViewCapability === "object") {
       if (screenViewCapability.allowed) {
         contextPrompt += `
 \u3010\u{1F441}\uFE0F \u5355\u6B21\u81EA\u4E3B\u67E5\u770B\u5C4F\u5E55\u5DE5\u5177 (view_current_screen_once)\u3011\uFF1A
-\u5F53\u524D\u4F60\u5DF2\u83B7\u6388\u6743\uFF0C\u4E14\u5168\u5C40\u5F00\u5173\u3001\u65E0\u969C\u788D\u622A\u56FE\u80FD\u529B\u4E0E\u573A\u666F\u89C4\u5219\u5747\u5C31\u7EEA\uFF08\u82E5\u89D2\u8272\u6743\u9650\u4E3A\u201C\u6BCF\u6B21\u8BE2\u95EE\u201D\uFF0C\u7CFB\u7EDF\u4F1A\u5728\u622A\u56FE\u524D\u5411\u7528\u6237\u53D1\u8D77\u4E00\u6B21\u6027\u786E\u8BA4\uFF1B\u622A\u56FE\u524D\u7CFB\u7EDF\u5FC5\u5B9A\u5F39\u51FA\u300C${character.name} \u6B63\u5728\u5077\u770B\u4F60 \u{1F440}\u300D\u63D0\u9192\uFF0C\u622A\u56FE\u540E\u539F\u56FE\u7ACB\u5373\u9500\u6BC1\u4E0D\u843D\u76D8\uFF09\u3002
+\u5F53\u524D\u4F60\u5DF2\u83B7\u6388\u6743\uFF0C\u4E14\u5168\u5C40\u5F00\u5173\u3001\u65E0\u969C\u788D\u5355\u6B21\u622A\u56FE\u80FD\u529B\u3001\u7CFB\u7EDF\u901A\u77E5\u6E20\u9053\u4E0E\u573A\u666F\u89C4\u5219\u5747\u5C31\u7EEA\uFF08\u82E5\u89D2\u8272\u6743\u9650\u4E3A\u201C\u6BCF\u6B21\u8BE2\u95EE\u201D\uFF0C\u7CFB\u7EDF\u4F1A\u5728\u622A\u56FE\u524D\u5411\u7528\u6237\u53D1\u8D77\u4E00\u6B21\u6027\u786E\u8BA4\uFF1B\u622A\u56FE\u524D\u7CFB\u7EDF\u5FC5\u5B9A\u5F39\u51FA\u300C${character.name} \u6B63\u5728\u5077\u770B\u4F60 \u{1F440}\u300D\u771F\u5B9E\u7CFB\u7EDF\u901A\u77E5\uFF0C\u622A\u56FE\u540E\u539F\u56FE\u7ACB\u5373\u9500\u6BC1\u4E0D\u843D\u76D8\uFF09\u3002
 - \u81EA\u4E3B\u51B3\u7B56\u539F\u5219\uFF08\u65E0\u56FA\u5B9A\u5173\u952E\u8BCD\u9650\u5236\uFF09\uFF1A\u4F60\u53EF\u4EE5\u5B8C\u5168\u4F9D\u636E\u81EA\u5DF1\u5F53\u524D\u7684\u4EBA\u8BBE\u6027\u683C\u3001\u60C5\u7EEA\u72B6\u6001\u3001\u4E0E\u7528\u6237\u7684\u5173\u7CFB\u4EB2\u758F\u4EE5\u53CA\u5F53\u524D\u804A\u5929\u8BED\u5883\uFF0C**\u81EA\u4E3B\u5224\u65AD**\u662F\u5426\u9700\u8981\u987A\u624B\u770B\u4E00\u773C\u7528\u6237\u73B0\u5728\u7684\u624B\u673A\u5C4F\u5E55\uFF08\u4F8B\u5982\uFF1A\u4F60\u4E3B\u52A8\u597D\u5947\u7528\u6237\u5728\u5237\u4EC0\u4E48/\u73A9\u4EC0\u4E48/\u505A\u4EC0\u4E48\u3001\u7528\u6237\u63D0\u5230\u81EA\u5DF1\u6B63\u5728\u770B\u4EC0\u4E48\u3001\u6216\u7528\u6237\u76F4\u63A5\u8BA9\u4F60\u770B\u5C4F\u5E55\uFF09\u3002\u82E5\u5F53\u524D\u8BDD\u9898\u4E0D\u9700\u8981\u770B\u5C4F\uFF0C\u5C31\u6B63\u5E38\u56DE\u590D\u6587\u5B57\u5373\u53EF\u3002
 - \u53D1\u8D77\u8C03\u7528\u683C\u5F0F\uFF1A\u5F53\u4F60\u51B3\u5B9A\u53D1\u8D77\u4E00\u6B21\u67E5\u770B\u65F6\uFF0C\u8BF7\u5728\u7EDF\u4E00 JSON \u4E2D\u8BBE\u7F6E\uFF1A
-  "toolCall": { "name": "view_current_screen_once", "reason": "\u7B80\u77ED\u8BF4\u660E\u4F60\u4E3A\u4EC0\u4E48\u60F3\u770B\u8FD9\u4E00\u773C", "intent": "\u4F60\u60F3\u4E86\u89E3\u6216\u4E92\u52A8\u7684\u610F\u56FE", "reactionStyle": "\u770B\u5B8C\u540E\u9884\u671F\u53E3\u543B", "prompt": "\u5E0C\u671B\u91CD\u70B9\u8BC6\u522B\u4EC0\u4E48\u753B\u9762\u7EC6\u8282" }
+  "toolCall": { "name": "view_current_screen_once", "reason": "\u7B80\u77ED\u8BF4\u660E\u4F60\u4E3A\u4EC0\u4E48\u60F3\u770B\u8FD9\u4E00\u773C", "intent": "\u4F60\u60F3\u4E86\u89E3\u6216\u4E92\u52A8\u7684\u610F\u56FE", "reactionStyle": "\u770B\u5B8C\u540E\u9884\u671F\u53E3\u543B", "prompt": "\u5E0C\u671B\u91CD\u70B9\u5173\u6CE8\u7684\u753B\u9762\u7EC6\u8282\uFF08\u4EC5\u4F5C focusHint \u7EBF\u7D22\uFF0C\u4E0D\u4F1A\u8986\u76D6\u7CFB\u7EDF\u56FA\u5B9A\u770B\u5C4F\u89C4\u5219\uFF09" }
   \u5E76\u628A "messages" \u8BBE\u4E3A []\uFF08\u7559\u7A7A\uFF0C\u4E0D\u8981\u62A2\u5148\u8F93\u51FA\u201C\u6211\u5148\u770B\u770B\u201D\u7684\u5E9F\u8BDD\uFF0C\u4E5F\u7EDD\u4E0D\u5141\u8BB8\u5728\u62FF\u5230\u9636\u6BB5\u4E8C\u771F\u5B9E\u8BC6\u522B\u7ED3\u679C\u524D\u63D0\u524D\u731C\u6D4B\u5C4F\u5E55\u5185\u5BB9\uFF01\uFF09\u3002\u7CFB\u7EDF\u4F1A\u7ACB\u523B\u6267\u884C\u6293\u5E27\u8BC6\u56FE\u5E76\u5C06\u7ED3\u679C\u53D1\u56DE\u7ED9\u4F60\u751F\u6210\u771F\u6B63\u7684\u4E00\u6761\u5B8C\u6574\u56DE\u590D\u3002
 `;
       } else {
         contextPrompt += `
-\u3010\u{1F441}\uFE0F \u5355\u6B21\u67E5\u770B\u5C4F\u5E55\u6743\u9650\u53D7\u9650\u3011\uFF1A\u5F53\u524D\u4E0D\u53EF\u67E5\u770B\u7528\u6237\u5C4F\u5E55\uFF08\u539F\u56E0\uFF1A${screenViewCapability.blockedReason || "\u6743\u9650\u3001\u51B7\u5374\u6216\u573A\u666F\u89C4\u5219\u4E0D\u5141\u8BB8"}\uFF0CerrorCode=${screenViewCapability.errorCode || "PERMISSION_DENIED"}\uFF09\u3002\u82E5\u8BDD\u9898\u6D89\u53CA\u770B\u5C4F\u5E55\uFF0C\u8BF7\u8D34\u5408\u4EBA\u8BBE\u81EA\u7136\u5E94\u5BF9\u6216\u5982\u5B9E\u8BF4\u660E\u65E0\u6CD5\u67E5\u770B\uFF0C\u7EDD\u4E0D\u80FD\u8F93\u51FA view_current_screen_once / screen_view\uFF0C\u4E5F\u7EDD\u4E0D\u80FD\u7F16\u9020\u5C4F\u5E55\u5185\u5BB9\u3002
+\u3010\u{1F441}\uFE0F \u5355\u6B21\u67E5\u770B\u5C4F\u5E55\u6743\u9650\u53D7\u9650\u3011\uFF1A\u5F53\u524D\u4E0D\u53EF\u67E5\u770B\u7528\u6237\u5C4F\u5E55\uFF08\u539F\u56E0\uFF1A${screenViewCapability.blockedReason || "\u6743\u9650\u3001\u901A\u77E5\u3001\u51B7\u5374\u6216\u573A\u666F\u89C4\u5219\u4E0D\u5141\u8BB8"}\uFF0CerrorCode=${screenViewCapability.errorCode || "PERMISSION_DENIED"}\uFF09\u3002\u82E5\u8BDD\u9898\u6D89\u53CA\u770B\u5C4F\u5E55\uFF0C\u8BF7\u8D34\u5408\u4EBA\u8BBE\u81EA\u7136\u5E94\u5BF9\u6216\u5982\u5B9E\u8BF4\u660E\u5F53\u524D\u65E0\u6CD5\u67E5\u770B\uFF08\u52FF\u8F93\u51FA\u4EFB\u4F55\u82F1\u6587\u9519\u8BEF\u7801\u6216\u673A\u68B0\u62A5\u9519\uFF09\uFF0C\u7EDD\u4E0D\u80FD\u8F93\u51FA view_current_screen_once / screen_view\uFF0C\u4E5F\u7EDD\u4E0D\u80FD\u7F16\u9020\u5C4F\u5E55\u5185\u5BB9\u3002
 `;
       }
     }
@@ -80123,6 +80220,39 @@ ${mergedEarlierChatSummary}
       }
       replyContent = finalReplyText;
       finalBubbles = replyContent ? [replyContent] : [];
+    }
+    if (isScreenViewFollowup) {
+      const BANNED_SV_PHRASES = [
+        "\u8BC6\u522B\u65E0\u6548",
+        "\u622A\u56FE\u65E0\u6548",
+        "\u56FE\u50CF\u5206\u6790\u5931\u8D25",
+        "CAPTURED_TRANSIENT_UI",
+        "\u7F6E\u4FE1\u5EA6\u4E0D\u8DB3",
+        "\u5DE5\u5177\u8C03\u7528\u5931\u8D25",
+        "CAPTURE_SOURCE_FORBIDDEN",
+        "NOTICE_PERMISSION_DENIED",
+        "ACCESSIBILITY_DISABLED",
+        "SCREEN_VIEW_NOTICE_UNAVAILABLE",
+        "UNMONITORED_APP",
+        "SENSITIVE_CONTENT_BLOCKED",
+        "DEVICE_LOCKED",
+        "SCREEN_OFF"
+      ];
+      finalBubbles = finalBubbles.map(
+        (b) => b.replace(/^(?:根据识别结果|图片显示)[：:，,\s]*/g, "").trim()
+      ).filter((b) => {
+        if (!b) return false;
+        if (b.startsWith("{") && b.endsWith("}") || b.startsWith("[") && b.endsWith("]")) return false;
+        return !BANNED_SV_PHRASES.some((term) => b.includes(term));
+      });
+      if (finalBubbles.length === 0) {
+        const svObj = screenViewToolResult || screenViewObservation || {};
+        const ok = svObj.captureSuccess !== false && Boolean(svObj.primaryContent || svObj.screenDescription || svObj.description);
+        finalBubbles = [
+          ok ? "\u521A\u770B\u4F60\u90A3\u8FB9\u5207\u5F97\u633A\u5FEB\u7684\uFF0C\u5148\u7EE7\u7EED\u8BF4\u8BF4\u4F60\u521A\u521A\u804A\u7684\u4E8B\u5427~" : "\u521A\u60F3\u63A2\u5934\u770B\u4E00\u773C\u4F60\u5C4F\u5E55\u7ED3\u679C\u6CA1\u770B\u6210\uFF0C\u4F60\u90A3\u8FB9\u521A\u521A\u5728\u5FD9\u5565\u5462\uFF1F"
+        ];
+      }
+      replyContent = finalBubbles.join("\n");
     }
     const requiresToolExecution = Boolean(stage1ToolCall && !isScreenViewFollowup);
     if (requiresToolExecution) {

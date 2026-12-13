@@ -144,7 +144,7 @@ public class AndroidPermissionBridge extends Plugin {
         Context context = getContext();
         ensureAiMessageNotificationChannel(context);
         NativeAppLimitMonitor monitor = NativeAppLimitMonitor.getInstance(context);
-        monitor.attach(context);
+        monitor.attach();
         NativeAppLimitMonitor.setInAppAskDispatcher(payload -> {
             try {
                 if (getBridge() != null && hasListeners("appLimitAskRequest")) {
@@ -2897,7 +2897,7 @@ public class AndroidPermissionBridge extends Plugin {
         ctrl.recheckNow();
 
         NativeAppLimitMonitor monitor = NativeAppLimitMonitor.getInstance(context);
-        monitor.attach(context);
+        monitor.attach();
         monitor.notifyConfigSynced();
 
         JSObject ret = createResult(true, "已同步应用限时锁定状态到原生存储");
@@ -2956,31 +2956,35 @@ public class AndroidPermissionBridge extends Plugin {
                 return;
             }
             long now = System.currentTimeMillis();
+            String testMode = call.getString("visualTestMode", "lock");
             JSONObject testLockObj = new JSONObject();
-            testLockObj.put("lockId", call.getString("lockId", "visual_test_" + now));
+            testLockObj.put("lockId", call.getString("lockId", "lock_preview_" + now));
             testLockObj.put("targetPackage", call.getString("targetPackage", context.getPackageName()));
-            testLockObj.put("targetAppName", call.getString("targetAppName", "测试目标应用"));
+            testLockObj.put("targetAppName", call.getString("targetAppName", "示例应用"));
             testLockObj.put("aiId", call.getString("aiId", "default_ai"));
             testLockObj.put("aiName", call.getString("aiName", "AI 管理员"));
             testLockObj.put("aiAvatar", call.getString("aiAvatar", ""));
-            testLockObj.put("reason", call.getString("reason", "这是一次全屏锁层与矢量锁扣闭合/解锁动画视觉测试，不会写入永久锁定规则。"));
+            testLockObj.put("reason", call.getString("reason", "连续使用时间已达到预设上限，先放下手机休息片刻吧。"));
             Long startMs = call.getLong("lockStartTime", now);
-            Long endMs = call.getLong("lockEndTime", now + 60_000L);
+            Long endMs = call.getLong("lockEndTime", now + 15 * 60_000L);
             testLockObj.put("lockStartTime", startMs != null ? startMs : now);
-            testLockObj.put("lockEndTime", endMs != null ? endMs : now + 60_000L);
+            testLockObj.put("lockEndTime", endMs != null ? endMs : now + 15 * 60_000L);
             testLockObj.put("introPlayed", false);
             testLockObj.put("earlyUnlockAllowed", true);
             testLockObj.put("emergencyExitEnabled", false);
             testLockObj.put("isVisualTest", true);
+            testLockObj.put("visualTestMode", "unlock".equalsIgnoreCase(testMode) ? "unlock" : "lock");
 
             ctrl.showVisualTestOverlay(testLockObj);
 
-            JSObject ret = createResult(true, "已拉起原生全屏锁层与约 4 秒矢量锁扣动画");
+            JSObject ret = createResult(true, "unlock".equalsIgnoreCase(testMode)
+                ? "正在真实全屏锁层上播放解锁动画"
+                : "正在真实全屏锁层上播放上锁动画");
             ret.put("canOverlay", true);
             ret.put("showing", true);
             call.resolve(ret);
         } catch (Exception e) {
-            JSObject fail = createResult(false, "展示全屏锁层视觉测试失败: " + e.getMessage());
+            JSObject fail = createResult(false, "展示全屏锁层失败: " + e.getMessage());
             fail.put("canOverlay", false);
             call.resolve(fail);
         }
@@ -2993,7 +2997,7 @@ public class AndroidPermissionBridge extends Plugin {
             String preferredPackage = call.getString("preferredPackage", "");
             String preferredAppName = call.getString("preferredAppName", "");
             NativeAppLimitMonitor monitor = NativeAppLimitMonitor.getInstance(context);
-            monitor.attach(context);
+            monitor.attach();
             JSONObject res = monitor.simulateThresholdReached(preferredPackage, preferredAppName);
             call.resolve(new JSObject(res.toString()));
         } catch (Exception e) {

@@ -65,7 +65,8 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
   const [characters, setCharacters] = useState<AiCharacter[]>(() => loadCharacters());
   const [toastMsg, setToastMsg] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [isTestingVisual, setIsTestingVisual] = useState(false);
+  const [isTestingLockAnim, setIsTestingLockAnim] = useState(false);
+  const [isTestingUnlockAnim, setIsTestingUnlockAnim] = useState(false);
   const [isSimulatingThreshold, setIsSimulatingThreshold] = useState(false);
 
   // Global rule form state
@@ -155,14 +156,25 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
     void refreshDiagnostics();
   };
 
-  const handleVisualTest = async () => {
-    setIsTestingVisual(true);
+  const handleTestLockAnimation = async () => {
+    setIsTestingLockAnim(true);
     try {
-      const res = await appLockManager.triggerVisualTestOverlay();
+      const res = await appLockManager.triggerLockAnimationTest();
       showToast(res.message);
       void refreshDiagnostics();
     } finally {
-      setIsTestingVisual(false);
+      setIsTestingLockAnim(false);
+    }
+  };
+
+  const handleTestUnlockAnimation = async () => {
+    setIsTestingUnlockAnim(true);
+    try {
+      const res = await appLockManager.triggerUnlockAnimationTest();
+      showToast(res.message);
+      void refreshDiagnostics();
+    } finally {
+      setIsTestingUnlockAnim(false);
     }
   };
 
@@ -464,36 +476,45 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
           </div>
         </div>
 
-        {/* Split Manual Testing Section (Visual Test vs Real Threshold Simulation) */}
+        {/* Split Manual Testing Section (Lock Animation / Unlock Animation / Threshold Simulation) */}
         <div className="p-3.5 rounded-2xl bg-[#F7FBFF] dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800 space-y-2.5 text-xs">
           <h3 className="font-bold flex items-center gap-1.5">
             <Sparkles className="w-4 h-4 text-[#59B6E8] dark:text-sky-400" />
             <span>分项手动测试工具</span>
           </h3>
           <p className="text-[10px] text-[#5B6B7C] dark:text-zinc-400 leading-relaxed">
-            两项测试互不干扰：「测试全屏锁层与动画」仅演示矢量锁扣闭合/解锁动画与不透明遮罩；「模拟达到使用阈值」完整走真实监测名单、AI权限与ASK、提醒文案、宽限期倒数与锁屏链路。
+            「测试上锁动画」与「测试解锁动画」直接调用真实全屏锁定层与同一矢量锁具播放约 4 秒动画，结束后自动退出；「模拟达到使用阈值」完整走真实监测名单、AI权限与ASK、提醒文案、宽限期倒数与锁屏链路。
           </p>
           <div className="grid grid-cols-2 gap-2">
             <PressableButton
-              onClick={() => void handleVisualTest()}
-              disabled={isTestingVisual}
-              className="py-2.5 px-2.5 rounded-xl bg-white dark:bg-zinc-800 border border-[#9DD8F5] dark:border-sky-500/35 text-[#0369A1] dark:text-sky-300 font-bold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
+              onClick={() => void handleTestLockAnimation()}
+              disabled={isTestingLockAnim || isTestingUnlockAnim}
+              className="py-2.5 px-2.5 rounded-xl bg-[#FFF5F5] hover:bg-[#FFE8E8] dark:bg-[#241216] dark:hover:bg-[#33181D] border border-[#F5C2C2] dark:border-[#5C262A] text-[#D94F4F] dark:text-[#EF6464] font-bold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              <span>{isTestingVisual ? '展示中...' : '测试全屏锁层与动画'}</span>
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+              <span>{isTestingLockAnim ? '播放中...' : '测试上锁动画'}</span>
             </PressableButton>
 
             <PressableButton
-              onClick={() => void handleSimulateThreshold()}
-              disabled={isSimulatingThreshold}
-              withRipple
-              rippleTone="light"
-              className="py-2.5 px-2.5 rounded-xl bg-[#0EA5E9] hover:bg-[#0284C7] dark:bg-sky-600 dark:hover:bg-sky-500 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
+              onClick={() => void handleTestUnlockAnimation()}
+              disabled={isTestingLockAnim || isTestingUnlockAnim}
+              className="py-2.5 px-2.5 rounded-xl bg-[#F0F9FF] hover:bg-[#E0F2FE] dark:bg-[#0F2438] dark:hover:bg-[#16324E] border border-[#BAE6FD] dark:border-[#234E73] text-[#399BD6] dark:text-[#4DAFE8] font-bold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <Play className="w-3.5 h-3.5 shrink-0" />
-              <span>{isSimulatingThreshold ? '触发中...' : '模拟达到使用阈值'}</span>
+              <Unlock className="w-3.5 h-3.5 shrink-0" />
+              <span>{isTestingUnlockAnim ? '播放中...' : '测试解锁动画'}</span>
             </PressableButton>
           </div>
+
+          <PressableButton
+            onClick={() => void handleSimulateThreshold()}
+            disabled={isSimulatingThreshold}
+            withRipple
+            rippleTone="light"
+            className="w-full py-2.5 px-2.5 rounded-xl bg-[#0EA5E9] hover:bg-[#0284C7] dark:bg-sky-600 dark:hover:bg-sky-500 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <Play className="w-3.5 h-3.5 shrink-0" />
+            <span>{isSimulatingThreshold ? '触发中...' : '模拟达到使用阈值'}</span>
+          </PressableButton>
         </div>
 
         {/* Active Locks Section */}
