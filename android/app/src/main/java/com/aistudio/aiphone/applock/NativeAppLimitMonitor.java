@@ -711,6 +711,16 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
                     return;
                 }
 
+                if (!AppLockStore.isEnforcementEnabled()) {
+                    String msg = "已达到使用阈值；全屏应用锁定已停用，仅保留提醒，不执行触摸遮罩";
+                    AppLockStore.clearAllActiveLocks(appContext);
+                    AppLockStore.appendMonitorLog(appContext, MonitorState.IDLE.name(), pkg, appName,
+                        "FULLSCREEN_LOCK_DISABLED", msg, "SAFETY_KILL_SWITCH");
+                    lastEventDetail = msg;
+                    restoreIdleOrMonitoringLocked(currentFg);
+                    return;
+                }
+
                 // User is still on the target app! Transition -> LOCKING
                 synchronized (stateLock) {
                     setStateLocked(MonitorState.LOCKING, "宽限期结束仍停留在【" + appName + "】，正在激活全屏锁定");

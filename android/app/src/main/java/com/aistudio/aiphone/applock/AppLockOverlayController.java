@@ -252,6 +252,11 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
     }
 
     public synchronized void attach(Context serviceOrAppContext) {
+        if (!AppLockStore.isEnforcementEnabled()) {
+            AppLockStore.clearAllActiveLocks(appContext);
+            mainHandler.post(() -> dismissOverlayImmediate(true));
+            return;
+        }
         if (!isAttached) {
             AiAccessibilityService.addForegroundChangeListener(this);
             try {
@@ -345,6 +350,9 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
     }
 
     public boolean canDisplayOverlayNow() {
+        if (!AppLockStore.isEnforcementEnabled()) {
+            return false;
+        }
         if (AiAccessibilityService.isRunning() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
             return true;
         }
@@ -384,6 +392,11 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
      * and auto-dismisses cleanly on completion without leaving any test UI.
      */
     public void showVisualTestOverlay(JSONObject testLockObj) {
+        if (!AppLockStore.isEnforcementEnabled()) {
+            AppLockStore.clearAllActiveLocks(appContext);
+            mainHandler.post(() -> dismissOverlayImmediate(true));
+            return;
+        }
         if (testLockObj == null) return;
         mainHandler.post(() -> {
             try {
@@ -444,6 +457,11 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
     }
 
     private void evaluateForegroundPackage(String pkg) {
+        if (!AppLockStore.isEnforcementEnabled()) {
+            AppLockStore.clearAllActiveLocks(appContext);
+            dismissOverlayImmediate(true);
+            return;
+        }
         try {
             if (!isScreenInteractiveAndUnlocked()) {
                 dismissOverlayImmediate(true);
@@ -515,6 +533,11 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
 
     private void showOverlayForLock(JSONObject lockObj, boolean isVisualTest) {
         dismissOverlayImmediate(true);
+
+        if (!AppLockStore.isEnforcementEnabled()) {
+            AppLockStore.clearAllActiveLocks(appContext);
+            return;
+        }
 
         try {
             if (!isScreenInteractiveAndUnlocked()) {

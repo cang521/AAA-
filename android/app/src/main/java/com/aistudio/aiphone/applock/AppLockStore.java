@@ -19,6 +19,15 @@ import java.util.Set;
  */
 public final class AppLockStore {
     private static final String TAG = "AppLockStore";
+    /**
+     * Emergency safety kill switch.
+     *
+     * Full-screen app-lock enforcement is intentionally disabled because an
+     * accessibility overlay can trap all device input on some OEM Android
+     * builds. Usage monitoring and warning messages remain available, but no
+     * active lock may be persisted or restored while this is false.
+     */
+    private static final boolean ENFORCEMENT_ENABLED = false;
     private static final String PREFS_NAME = "aiphone_app_locks_v1";
     private static final String KEY_CONFIG_JSON = "config_json";
     private static final String KEY_ACTIVE_LOCKS_JSON = "active_locks_json";
@@ -28,6 +37,17 @@ public final class AppLockStore {
     private static final Object LOCK = new Object();
 
     private AppLockStore() {}
+
+    public static boolean isEnforcementEnabled() {
+        return ENFORCEMENT_ENABLED;
+    }
+
+    public static void clearAllActiveLocks(Context context) {
+        if (context == null) return;
+        synchronized (LOCK) {
+            prefs(context).edit().putString(KEY_ACTIVE_LOCKS_JSON, "[]").commit();
+        }
+    }
 
     private static SharedPreferences prefs(Context context) {
         return context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
@@ -120,6 +140,10 @@ public final class AppLockStore {
 
     public static void syncActiveLocksJson(Context context, String locksJson) {
         if (context == null) return;
+        if (!ENFORCEMENT_ENABLED) {
+            clearAllActiveLocks(context);
+            return;
+        }
         synchronized (LOCK) {
             try {
                 JSONArray incoming = new JSONArray(locksJson != null ? locksJson : "[]");
@@ -140,6 +164,10 @@ public final class AppLockStore {
 
     public static void upsertActiveLock(Context context, JSONObject lockObj) {
         if (context == null || lockObj == null) return;
+        if (!ENFORCEMENT_ENABLED) {
+            clearAllActiveLocks(context);
+            return;
+        }
         String pkg = lockObj.optString("targetPackage", "").trim();
         String lockId = lockObj.optString("lockId", "").trim();
         if (pkg.isEmpty() || lockId.isEmpty()) return;
@@ -205,6 +233,10 @@ public final class AppLockStore {
     }
 
     public static JSONObject getActiveLockForPackage(Context context, String packageName, long nowMs) {
+        if (!ENFORCEMENT_ENABLED) {
+            clearAllActiveLocks(context);
+            return null;
+        }
         if (context == null || packageName == null || packageName.trim().isEmpty()) return null;
         String target = packageName.trim();
         synchronized (LOCK) {
@@ -276,6 +308,10 @@ public final class AppLockStore {
 
     public static JSONArray getActiveLocks(Context context) {
         if (context == null) return new JSONArray();
+        if (!ENFORCEMENT_ENABLED) {
+            clearAllActiveLocks(context);
+            return new JSONArray();
+        }
         pruneExpiredLocks(context);
         synchronized (LOCK) {
             return loadLocksArrayLocked(context);
