@@ -66,6 +66,7 @@ public final class AppLockOverlayController implements AiAccessibilityService.Fo
 
     private static final int RED_TEXT_LIGHT = Color.parseColor("#D94F4F");
     private static final int RED_TEXT_DARK = Color.parseColor("#EF6464");
+    private static final int RED_PRIMARY = Color.parseColor("#E85D5D");
     private static final int RED_PILL_BG_LIGHT = Color.parseColor("#FFF5F5");
     private static final int RED_PILL_BG_DARK = Color.parseColor("#241216");
     private static final int RED_PILL_STROKE_LIGHT = Color.parseColor("#F5C2C2");
