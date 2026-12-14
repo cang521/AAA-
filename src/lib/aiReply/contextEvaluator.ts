@@ -25,7 +25,7 @@ export async function evaluateWeatherContext(
 
   try {
     const weather = await weatherService.getWeather(false).catch(() => null);
-    if (!weather || !weather.city) {
+    if (!weather || !weather.city || weather.dataStatus==='error' || weather.dataStatus==='simulated' || weather.isSimulated) {
       return null;
     }
 

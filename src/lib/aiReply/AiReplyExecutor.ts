@@ -1,10 +1,17 @@
 import { AiCharacter, ChatMessage, UserProfile, AiPermissions, WorldBook, Memo } from '../../types';
-import { getRecentChatMessages, getMessagesByIds, saveChatMessage, recallCharacterMemories, replaceChatMessagesTurn } from '../chatDb';
-import { getRecentEpisodeForNormalReply, loadProactiveSettings, applyAiTemporaryPause, applyUserTemporaryPause, clearTemporaryPause } from '../proactive/proactiveStore';
+import { getRecentChatMessages, getMessagesByIds, saveChatMessage, replaceChatMessagesTurn } from '../chatDb';
+import {
+  getRecentEpisodeForNormalReply,
+  loadProactiveSettings,
+  applyAiTemporaryPause,
+  applyUserTemporaryPause,
+  clearTemporaryPause,
+} from '../proactive/proactiveStore';
 import { buildAiSelfProactiveContext } from '../proactive/proactiveActivityContext';
 import { isExplicitUserFreeIntent, parseUserBusyPauseIntent } from '../proactive/proactiveBusyParser';
-import { getAiArchiveConfig, recallArchivedHistory } from '../chatArchiveDb';
-import { searchAiMemoryChunks } from '../aiMemoryVaultDb';
+import { getAiArchiveConfig } from '../chatArchiveDb';
+import { createRun } from '../agent/AgentExecutionStore';
+import { validateReadCall, TOOL_REGISTRY, type ReadCall } from '../agent/ToolRegistry';
 import { systemNativeService } from '../systemNativeService';
 import { deviceContextManager, AiGatedDeviceContext } from '../agent/DeviceContextManager';
 import { permissionManager } from '../agent/PermissionManager';
@@ -13,13 +20,24 @@ import { screenViewPipeline } from '../agent/ScreenViewPipeline';
 import { navigationExecutor, NavigationTarget } from '../agent/NavigationExecutor';
 import { deviceService } from '../deviceService';
 import { apiFetch } from '../localBackend';
-import { getCompactActiveLifeEventsForPrompt, applyLifeStatePatchFromReply } from '../lifeState/lifeStateStore';
+import {
+  getCompactActiveLifeEventsForPrompt,
+  applyLifeStatePatchFromReply,
+} from '../lifeState/lifeStateStore';
 import { applyMemoryOperationsFromReply } from '../memoryExtractor';
 import { NativeNotificationService } from '../NativeNotificationService';
 import { sanitizeReplyText } from '../thinkCleaner';
-import { splitMessageIntoSentenceBubbles, calculateTypingDelay, getMultiBubbleConfig } from '../wechatMultiBubble';
+import {
+  splitMessageIntoSentenceBubbles,
+  calculateTypingDelay,
+  getMultiBubbleConfig,
+} from '../wechatMultiBubble';
 import { loadFromStorage, loadCharacters, loadApiConfig } from '../storage';
-import { evaluateWeatherContext, evaluateMenstrualContext, evaluateWorldBookContext } from './contextEvaluator';
+import {
+  evaluateWeatherContext,
+  evaluateMenstrualContext,
+  evaluateWorldBookContext,
+} from './contextEvaluator';
 import { AiReplyTask, AiReplyTaskStatus } from './AiReplyTaskStore';
 import {
   awaitPendingRecognitionsForMessages,
@@ -27,24 +45,21 @@ import {
   generateImageForMessage,
 } from '../image/imageCapabilitiesService';
 import { applyOverlengthContextProtection, STANDARD_CONTEXT_LIMIT } from '../contextWindow';
-import { retrieveUnifiedMemories } from '../UnifiedMemoryRetriever';
+import { needsHistory, retrieveUnifiedMemories } from '../UnifiedMemoryRetriever';
 import { serializeForwardBundleForAi } from '../forward/forwardBundleService';
 import {
   buildGroupToPrivateTransitionPromptBlock,
   markCrossChannelAiRepliedInPrivate,
   markCrossChannelUserReplied,
 } from '../crossChannel/crossChannelStore';
-import {
-  buildRecentInnerThoughts,
-  sanitizeUnifiedTextField,
-} from './turnMetaHelpers';
+import { buildRecentInnerThoughts, sanitizeUnifiedTextField } from './turnMetaHelpers';
 
 const nativeNotificationService = NativeNotificationService.getInstance();
 
 export function evaluateMemoryNeeds(
   userText: string,
   searchMode: 'off' | 'auto' | 'deep',
-  recentMessages: ChatMessage[]
+  recentMessages: ChatMessage[],
 ): { shouldRecallChatHistory: boolean; shouldRecallVault: boolean } {
   const trimmed = userText.trim();
   if (!trimmed) {
@@ -52,7 +67,10 @@ export function evaluateMemoryNeeds(
   }
 
   // 1. Check for casual short phrases & continuous chit-chat
-  const isShortGreeting = /^(在吗|早|早安|晚安|嗯|嗯嗯|好的|好|哈哈|哈哈哈|收到|对|是的|拜拜|再见|666|okk?|hi|hello|hey|yo|\?|？|！|!|我困了|好累|刚吃完|在干嘛|笑死|好吧|然后呢|去哪|好呀)$/i.test(trimmed);
+  const isShortGreeting =
+    /^(在吗|早|早安|晚安|嗯|嗯嗯|好的|好|哈哈|哈哈哈|收到|对|是的|拜拜|再见|666|okk?|hi|hello|hey|yo|\?|？|！|!|我困了|好累|刚吃完|在干嘛|笑死|好吧|然后呢|去哪|好呀)$/i.test(
+      trimmed,
+    );
   if (trimmed.length <= 6 && isShortGreeting) {
     return { shouldRecallChatHistory: false, shouldRecallVault: false };
   }
@@ -63,13 +81,17 @@ export function evaluateMemoryNeeds(
     .split(/\s+/)
     .filter((w) => w.length >= 2);
 
-  const contextText = recentMessages.slice(-20).map((m) => m.text || '').join('\n');
-  const isCoveredInContext = keywords.length > 0 && keywords.some((kw) => kw.length >= 2 && contextText.includes(kw));
+  const contextText = recentMessages
+    .slice(-20)
+    .map((m) => m.text || '')
+    .join('\n');
+  const isCoveredInContext =
+    keywords.length > 0 && keywords.some((kw) => kw.length >= 2 && contextText.includes(kw));
 
   // 3. Chat History Retrieval
   let shouldRecallChatHistory = false;
   if (searchMode !== 'off') {
-    const hasHistoryIntent = /[？\?怎么什么哪谁为何几干嘛回忆记得以前上次曾经那个之前当初过去那时那天那次想念那会儿记不记聊过说过提过]/i.test(trimmed);
+    const hasHistoryIntent = needsHistory(trimmed) || /当初|那时|那会儿|想念/.test(trimmed);
 
     if (searchMode === 'auto') {
       if (hasHistoryIntent && !isCoveredInContext) {
@@ -86,7 +108,10 @@ export function evaluateMemoryNeeds(
 
   // 4. AI Memory Vault Retrieval (Independent of searchMode === 'off')
   let shouldRecallVault = false;
-  const hasVaultIntent = /(设定|背景|档案|记忆库|资料|文件|世界观|剧本|人设|故事|秘密|能力|职业|小说|大纲|自述|身世)/i.test(trimmed);
+  const hasVaultIntent =
+    /(设定|背景|档案|记忆库|资料|文件|世界观|剧本|人设|故事|秘密|能力|职业|小说|大纲|自述|身世)/i.test(
+      trimmed,
+    );
   if (hasVaultIntent && !isCoveredInContext) {
     shouldRecallVault = true;
   }
@@ -96,7 +121,7 @@ export function evaluateMemoryNeeds(
 
 export async function executeAiReplyTask(
   task: AiReplyTask,
-  onStatusChange?: (status: AiReplyTaskStatus) => Promise<void>
+  onStatusChange?: (status: AiReplyTaskStatus) => Promise<void>,
 ): Promise<void> {
   if (onStatusChange) await onStatusChange('preparing');
 
@@ -118,11 +143,12 @@ export async function executeAiReplyTask(
     contextMessageCount: 100,
   }));
   const searchMode = archiveConfig.searchMode || 'auto';
-  const configuredMaxSearchable = typeof activeCharacter.maxSearchableMessages === 'number' && activeCharacter.maxSearchableMessages >= 30
-    ? activeCharacter.maxSearchableMessages
-    : typeof archiveConfig.contextMessageCount === 'number' && archiveConfig.contextMessageCount >= 30
-    ? archiveConfig.contextMessageCount
-    : 100;
+  const configuredMaxSearchable =
+    typeof activeCharacter.maxSearchableMessages === 'number' && activeCharacter.maxSearchableMessages >= 30
+      ? activeCharacter.maxSearchableMessages
+      : typeof archiveConfig.contextMessageCount === 'number' && archiveConfig.contextMessageCount >= 30
+        ? archiveConfig.contextMessageCount
+        : 100;
 
   // Recent History excluding current turn
   const currentTurnMsgIdSet = new Set(task.currentTurnMessageIds || []);
@@ -130,7 +156,10 @@ export async function executeAiReplyTask(
   if (task.conversationHistoryOverride && Array.isArray(task.conversationHistoryOverride)) {
     conversationHistory = task.conversationHistoryOverride;
   } else {
-    const rawHistory = await getRecentChatMessages(activeCharacter.id, configuredMaxSearchable).catch(() => []);
+    const rawHistory = await getRecentChatMessages(
+      activeCharacter.id,
+      Math.min(100, configuredMaxSearchable),
+    ).catch(() => []);
     conversationHistory = rawHistory.filter((msg) => !currentTurnMsgIdSet.has(msg.id));
   }
 
@@ -148,13 +177,13 @@ export async function executeAiReplyTask(
       if (recentEpisode && recentEpisode.proactiveMessageIds.length > 0) {
         const existingIds = new Set(conversationHistory.map((m) => m.id));
         const missingIds = recentEpisode.proactiveMessageIds.filter(
-          (id) => !existingIds.has(id) && !currentTurnMsgIdSet.has(id) && !replaceIdSet.has(id)
+          (id) => !existingIds.has(id) && !currentTurnMsgIdSet.has(id) && !replaceIdSet.has(id),
         );
         if (missingIds.length > 0) {
           const extraMsgs = await getMessagesByIds(activeCharacter.id, missingIds);
           if (extraMsgs.length > 0) {
             conversationHistory = [...conversationHistory, ...extraMsgs].sort(
-              (a, b) => (a.timestamp || 0) - (b.timestamp || 0)
+              (a, b) => (a.timestamp || 0) - (b.timestamp || 0),
             );
           }
         }
@@ -168,62 +197,66 @@ export async function executeAiReplyTask(
   const { shouldRecallChatHistory, shouldRecallVault } = evaluateMemoryNeeds(
     task.combinedUserText,
     searchMode,
-    conversationHistory
+    conversationHistory,
   );
 
   const isAiPaused = aiCapabilityGuard.isPaused();
 
-  // Parallel pre-tasks including weather, menstrual, and permission-gated device context evaluation
-  const [historyResult, archiveResult, vaultRecall, weatherInfo, menstrualInfo, deviceContextForAi] = await Promise.all([
-    shouldRecallChatHistory
-      ? recallCharacterMemories(activeCharacter.id, task.combinedUserText, 4).catch(() => ({
-          recalledText: '',
-          matchedCount: 0,
-          durationMs: 0,
-        }))
-      : Promise.resolve({ recalledText: '', matchedCount: 0, durationMs: 0 }),
-    shouldRecallChatHistory
-      ? recallArchivedHistory(activeCharacter.id, task.combinedUserText, searchMode).catch(() => ({
-          recalledText: '',
-          matchedCount: 0,
-          durationMs: 0,
-        }))
-      : Promise.resolve({ recalledText: '', matchedCount: 0, durationMs: 0 }),
-    shouldRecallVault
-      ? searchAiMemoryChunks(activeCharacter.id, task.combinedUserText, 4).catch(() => ({
-          recalledText: '',
-          matchedChunks: [],
-          matchedFileNames: [],
-          durationMs: 0,
-        }))
-      : Promise.resolve({ recalledText: '', matchedChunks: [], matchedFileNames: [], durationMs: 0 }),
-    isAiPaused ? Promise.resolve(null) : evaluateWeatherContext(activeCharacter.id, task.combinedUserText, permissions),
-    isAiPaused ? Promise.resolve(null) : evaluateMenstrualContext(activeCharacter.id, task.combinedUserText, permissions),
+  const { run, track, request } = createRun(activeCharacter.id, task.id);
+  const canUseTools = () => !isAiPaused && !aiCapabilityGuard.isPaused() && !task.isReroll;
+  const recall = async (call?: ReadCall) => {
+    const name =
+      call?.name === 'history_search' || call?.name === 'memory_recall' ? call.name : 'auto_recall';
+    const result = await track(
+      name,
+      name === 'auto_recall' ? '系统正在检索相关记忆…' : '正在' + TOOL_REGISTRY[name] + '…',
+      () =>
+        retrieveUnifiedMemories({
+          character: activeCharacter,
+          userText: call ? call.query : task.combinedUserText,
+          maxSearchableMessages: configuredMaxSearchable,
+          excludeIds: new Set([...currentTurnMsgIdSet, ...replaceIdSet]),
+          only: name === 'auto_recall' ? undefined : name === 'history_search' ? 'history' : 'memory',
+          from: call?.from,
+          to: call?.to,
+          sender: call?.sender,
+        }),
+      (r) => ({
+        metrics: r.metrics,
+        state: r.metrics.errors.length
+          ? '部分来源查询失败'
+          : r.metrics.matched
+            ? '命中 ' + r.metrics.matched + ' 组，选取 ' + r.metrics.returned + ' 组'
+            : '未找到相关记录',
+      }),
+    );
+    return result.formattedPromptBlock;
+  };
+  const environmentAllowed = () =>
+    permissionManager.checkAiPermission(activeCharacter.id, 'time_weather') === 'ALLOW';
+  const [weatherInfo, menstrualInfo, deviceContextForAi] = await Promise.all([
+    isAiPaused || !environmentAllowed()
+      ? Promise.resolve(null)
+      : evaluateWeatherContext(activeCharacter.id, task.combinedUserText, permissions),
+    isAiPaused
+      ? Promise.resolve(null)
+      : evaluateMenstrualContext(activeCharacter.id, task.combinedUserText, permissions),
     isAiPaused
       ? Promise.resolve<AiGatedDeviceContext>({ aiId: activeCharacter.id })
-      : deviceContextManager.getContextForAi(activeCharacter.id).catch((): AiGatedDeviceContext => ({ aiId: activeCharacter.id })),
+      : deviceContextManager
+          .getContextForAi(activeCharacter.id)
+          .catch((): AiGatedDeviceContext => ({ aiId: activeCharacter.id })),
   ]);
 
-  const unifiedMemoryResult = await retrieveUnifiedMemories({
-    character: activeCharacter,
-    userText: task.combinedUserText || '',
-    maxSearchableMessages: configuredMaxSearchable,
-    searchMode,
-  });
+  const autoRecall =
+    canUseTools() &&
+    searchMode !== 'off' &&
+    (needsHistory(task.combinedUserText) || shouldRecallChatHistory || shouldRecallVault);
+  const combinedRecalledMemories = autoRecall ? await recall() : '';
 
-  let combinedRecalledMemories = [
-    unifiedMemoryResult.formattedPromptBlock,
-    historyResult.recalledText || '',
-    archiveResult.recalledText || '',
-    vaultRecall.recalledText || '',
-  ].filter(Boolean).join('\n\n');
-
-  const worldBookEval = evaluateWorldBookContext(
-    activeCharacter.id,
-    task.combinedUserText,
-    worldBooks,
-    permissions
-  );
+  const worldBookEval = isAiPaused
+    ? null
+    : evaluateWorldBookContext(activeCharacter.id, task.combinedUserText, worldBooks, permissions);
 
   const devicesSummary =
     !isAiPaused && permissions?.deviceAccess?.viewStatus !== false
@@ -237,7 +270,9 @@ export async function executeAiReplyTask(
   }
   const freshCurrentTurnUserMsgs =
     task.currentTurnMessageIds && task.currentTurnMessageIds.length > 0
-      ? await getMessagesByIds(activeCharacter.id, task.currentTurnMessageIds).catch(() => task.userMessages || [])
+      ? await getMessagesByIds(activeCharacter.id, task.currentTurnMessageIds).catch(
+          () => task.userMessages || [],
+        )
       : task.userMessages || [];
 
   const resolvedCurrentImageAnalysis =
@@ -247,16 +282,18 @@ export async function executeAiReplyTask(
     task.combinedUserText && task.combinedUserText.trim()
       ? task.combinedUserText
       : resolvedCurrentImageAnalysis
-      ? '[用户发送了图片]'
-      : '';
+        ? '[用户发送了图片]'
+        : '';
 
   // Strip heavy data:image/* Base64 payloads from historical conversation messages
   // while preserving semantic image metadata and serializing forward_bundle items
-  const lightConversationHistory = conversationHistory.map((m) => {
+  const lightConversationHistory = conversationHistory.map(({ execution, ...m }) => {
     const base =
-      m.imageUrl && m.imageUrl.startsWith('data:image/')
-        ? { ...m, imageUrl: undefined }
-        : { ...m };
+      m.imageUrl && m.imageUrl.startsWith('data:image/') ? { ...m, imageUrl: undefined } : { ...m };
+    if (base.proactiveMeta?.trace) {
+      const { trace, ...metadata } = base.proactiveMeta;
+      base.proactiveMeta = metadata;
+    }
     if (base.type === 'forward_bundle' || base.messageType === 'forward_bundle' || base.forwardBundle) {
       return {
         ...base,
@@ -267,7 +304,7 @@ export async function executeAiReplyTask(
   });
 
   // Apply unified window + over-length protection
-  const effectiveMaxWindow = Math.min(10000, Math.max(30, configuredMaxSearchable));
+  const effectiveMaxWindow = Math.min(STANDARD_CONTEXT_LIMIT, Math.max(30, configuredMaxSearchable));
   const contextProtection = applyOverlengthContextProtection<ChatMessage>({
     messages: lightConversationHistory,
     maxRawLimit: effectiveMaxWindow,
@@ -282,11 +319,7 @@ export async function executeAiReplyTask(
     }),
   });
 
-  const recentInnerThoughts = buildRecentInnerThoughts(
-    contextProtection.rawMessages,
-    activeCharacter.id,
-    10
-  );
+  const recentInnerThoughts = buildRecentInnerThoughts(contextProtection.rawMessages, activeCharacter.id, 10);
 
   if (effectiveUserMessage && !task.isReroll) {
     markCrossChannelUserReplied(activeCharacter.id, effectiveUserMessage);
@@ -295,12 +328,11 @@ export async function executeAiReplyTask(
     ? undefined
     : buildGroupToPrivateTransitionPromptBlock(activeCharacter.id);
 
-  const sentSnapshotMemories = Array.isArray(activeCharacter.memories)
-    ? [...activeCharacter.memories]
-    : [];
-  const includeMemoryExtraction = activeCharacter.autoExtractMemoryEnabled !== false;
+  const sentSnapshotMemories = Array.isArray(activeCharacter.memories) ? [...activeCharacter.memories] : [];
+  const includeMemoryExtraction = !isAiPaused && activeCharacter.autoExtractMemoryEnabled !== false;
   const proactiveSettings = loadProactiveSettings();
   const includeLifeStateExtraction =
+    !isAiPaused &&
     proactiveSettings.lifeState?.enabled !== false &&
     proactiveSettings.lifeState?.autoExtractFromChat !== false;
   const compactActiveLifeEvents = getCompactActiveLifeEventsForPrompt(activeCharacter.id, 5);
@@ -334,30 +366,31 @@ export async function executeAiReplyTask(
       }
     : navigationExecutor.getPermissionSummaryForAi(activeCharacter.id);
   const currentSystemTime = systemNativeService.getRealSystemTime().summaryString;
-  const effectivePermissionsForRequest = isAiPaused && permissions
-    ? {
-        ...permissions,
-        appAccess: {
-          ...permissions.appAccess,
-          weatherData: false,
-          menstrualData: false,
-          memosData: false,
-        },
-        realDevice: {
-          ...permissions.realDevice,
-          batterySense: false,
-          geolocation: false,
-          vibration: false,
-        },
-        deviceAccess: {
-          ...permissions.deviceAccess,
-          viewStatus: false,
-          discoverDevices: false,
-          connectDevice: false,
-          controlDevice: false,
-        },
-      }
-    : permissions;
+  const effectivePermissionsForRequest =
+    isAiPaused && permissions
+      ? {
+          ...permissions,
+          appAccess: {
+            ...permissions.appAccess,
+            weatherData: false,
+            menstrualData: false,
+            memosData: false,
+          },
+          realDevice: {
+            ...permissions.realDevice,
+            batterySense: false,
+            geolocation: false,
+            vibration: false,
+          },
+          deviceAccess: {
+            ...permissions.deviceAccess,
+            viewStatus: false,
+            discoverDevices: false,
+            connectDevice: false,
+            controlDevice: false,
+          },
+        }
+      : permissions;
 
   const baseChatPayload = {
     character: activeCharacter,
@@ -400,42 +433,121 @@ export async function executeAiReplyTask(
     includeLifeStateExtraction,
   };
 
-  // Stage 1: Send unified request (model may either reply directly OR request view_current_screen_once tool)
+  // One request by default. Follow-up requests only after an explicit tool selection.
   if (onStatusChange) await onStatusChange('generating');
-  const res = await apiFetch('/api/gemini/chat', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      ...baseChatPayload,
-      toolDepth: 0,
-      screenViewCapability: {
-        allowed: screenViewCheck.allowed,
-        requiresAsk: screenViewCheck.requiresAsk,
-        blockedReason: screenViewCheck.blockedReason,
-        errorCode: screenViewCheck.errorCode,
-        cooldownRemainingSeconds: screenViewCheck.cooldownRemainingSeconds,
-        globalAutonomousEnabled: isAiPaused ? false : permissionManager.getScreenViewPolicy().globalAutonomousEnabled,
-        allowAutonomousTool: !isAiPaused,
-      },
-    }),
-  });
+  const seen = new Set<string>();
+  const results: string[] = [];
+  let data: any;
+  let forceFinal = false;
+  for (let round = 0; round < 4; round++) {
+    const allowAgentRead = canUseTools() && round < 3 && !forceFinal;
+    if (!isAiPaused && aiCapabilityGuard.isPaused()) throw new Error('能力已暂停，本轮未继续发送');
+    if (round && !canUseTools()) throw new Error('能力暂停，已停止本次工具请求');
+    const res = await apiFetch('/api/gemini/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...baseChatPayload,
+        toolDepth: 0,
+        allowAgentRead,
+        recalledMemoriesSummary: [combinedRecalledMemories, ...results].filter(Boolean).join('\n'),
+        screenViewCapability: {
+          requiresAsk: screenViewCheck.requiresAsk,
+          blockedReason: screenViewCheck.blockedReason,
+          errorCode: screenViewCheck.errorCode,
+          cooldownRemainingSeconds: screenViewCheck.cooldownRemainingSeconds,
+          allowed: screenViewCheck.allowed && allowAgentRead,
+          globalAutonomousEnabled:
+            allowAgentRead && permissionManager.getScreenViewPolicy().globalAutonomousEnabled,
+          allowAutonomousTool: allowAgentRead,
+        },
+      }),
+    });
+    data = await res.json().catch(() => null);
+    request(data);
+    if (!res.ok || !data?.success) {
+      const rawMsg = data?.errorMessage || data?.error || data?.message || `模型生成请求失败 (${res.status})`;
+      const chargedNotice = data?.mayHaveBeenCharged
+        ? `${rawMsg}（请求已发送至上游，可能已产生扣费，已停止自动重试，如需重发请点击手动重试）`
+        : rawMsg;
+      const err: any = new Error(chargedNotice);
+      err.statusCode = res.status;
+      err.mayHaveBeenCharged = Boolean(data?.mayHaveBeenCharged);
+      err.upstreamRequestSent = data?.upstreamRequestSent;
+      err.protocol = data?.protocol;
+      err.causeCode = data?.causeCode;
+      err.requestId = data?.requestId;
+      throw err;
+    }
 
-  let data = await res.json().catch(() => null);
-  if (!res.ok || !data?.success) {
-    const rawMsg = data?.errorMessage || data?.error || data?.message || `模型生成请求失败 (${res.status})`;
-    const chargedNotice = data?.mayHaveBeenCharged
-      ? `${rawMsg}（请求已发送至上游，可能已产生扣费，已停止自动重试，如需重发请点击手动重试）`
-      : rawMsg;
-    const err: any = new Error(chargedNotice);
-    err.statusCode = res.status;
-    err.mayHaveBeenCharged = Boolean(data?.mayHaveBeenCharged);
-    err.upstreamRequestSent = data?.upstreamRequestSent;
-    err.protocol = data?.protocol;
-    err.causeCode = data?.causeCode;
-    err.requestId = data?.requestId;
-    throw err;
+    if (!data.readCall) break;
+    const call = validateReadCall(data.readCall);
+    if (!allowAgentRead || !call) throw new Error('查询未通过校验');
+    const key = JSON.stringify(call);
+    if (seen.has(key)) {
+      results.push('重复查询已停止，请根据已有信息回答。');
+      forceFinal = true;
+      continue;
+    }
+    seen.add(key);
+    if (!canUseTools()) throw new Error('能力暂停');
+    const label = TOOL_REGISTRY[call.name];
+    let result: string;
+    if ((call.name === 'get_current_time' || call.name === 'weather_query') && !environmentAllowed()) {
+      result = '时间或天气未获授权';
+      await track(
+        call.name,
+        '正在检查权限…',
+        async () => null,
+        () => ({ state: '权限不足' }),
+      );
+    } else if (call.name === 'get_current_time') {
+      result = await track(
+        call.name,
+        '正在读取本地时间…',
+        async () => new Date().toLocaleString(),
+        () => ({ state: '时间已读取' }),
+      );
+    } else if (call.name === 'weather_query') {
+      const weather = await track(
+        call.name,
+        '正在查询天气…',
+        () =>
+          evaluateWeatherContext(
+            activeCharacter.id,
+            '天气',
+            loadFromStorage<AiPermissions | null>('phone_ai_permissions', null),
+          ),
+        (w) => ({
+          state: w
+            ? '天气已获取'
+            : permissions?.appAccess?.weatherData === false
+              ? '权限不足'
+              : '天气查询失败',
+        }),
+      );
+      result = weather
+        ? JSON.stringify({
+            city: weather.city,
+            temp: weather.temp,
+            description: weather.description,
+            condition: weather.condition,
+            dataStatus: weather.dataStatus,
+            updatedAt: weather.updatedAt,
+          })
+        : '未取得天气数据，不可推测';
+    } else if (searchMode === 'off') {
+      result = '检索已关闭，不可声称查阅过';
+      await track(
+        call.name,
+        '正在检查权限…',
+        async () => null,
+        () => ({ state: '权限不足' }),
+      );
+    } else result = await recall(call);
+    results.push('【' + label + '结果】' + result);
   }
-
+  baseChatPayload.recalledMemoriesSummary = [combinedRecalledMemories, ...results].filter(Boolean).join('\n');
   const isPausedAfterReply = isAiPaused || aiCapabilityGuard.isPaused();
 
   // Two-stage autonomous tool interception (max depth = 1, Stage 1 bubbles are NEVER saved)
@@ -446,25 +558,36 @@ export async function executeAiReplyTask(
     (data.toolCall.name === 'view_current_screen_once' || data.toolCall.name === 'screen_view')
       ? data.toolCall
       : !isPausedAfterReply && Array.isArray(data?.actions)
-      ? data.actions.find(
-          (act: any) => act && (act.type === 'view_current_screen_once' || act.type === 'screen_view')
-        )
-      : null;
+        ? data.actions.find(
+            (act: any) => act && (act.type === 'view_current_screen_once' || act.type === 'screen_view'),
+          )
+        : null;
 
+  if (stage1ToolCall && (forceFinal || run.requests.length >= 4 || results.length >= 3))
+    throw new Error('已达工具上限，未执行看屏');
   if (stage1ToolCall && !task.isReroll && !isPausedAfterReply) {
-    const screenRes = await screenViewPipeline.captureAndAnalyzeScreenOnce({
-      aiId: activeCharacter.id,
-      aiName: activeCharacter.name,
-      trigger: stage1ToolCall.reason || effectiveUserMessage.slice(0, 60) || 'AI自主请求查看屏幕',
-      triggerType: 'chat_autonomous_screen_view',
-      callSite: 'AiReplyExecutor.stage1Tool',
-      reason: stage1ToolCall.reason,
-      intent: stage1ToolCall.intent,
-      reactionStyle: stage1ToolCall.reactionStyle,
-      focusHint: stage1ToolCall.prompt,
-      source: '微信聊天-AI自主单次看屏',
-      isAutonomous: true,
-    });
+    const screenRes = await track(
+      'screen_view',
+      '正在请求查看屏幕…',
+      () =>
+        screenViewPipeline.captureAndAnalyzeScreenOnce({
+          aiId: activeCharacter.id,
+          aiName: activeCharacter.name,
+          trigger: stage1ToolCall.reason || effectiveUserMessage.slice(0, 60) || 'AI自主请求查看屏幕',
+          triggerType: 'chat_autonomous_screen_view',
+          callSite: 'AiReplyExecutor.stage1Tool',
+          reason: stage1ToolCall.reason,
+          intent: stage1ToolCall.intent,
+          reactionStyle: stage1ToolCall.reactionStyle,
+          focusHint: stage1ToolCall.prompt,
+          source: '微信聊天-AI自主单次看屏',
+          isAutonomous: true,
+        }),
+      (v) => ({
+        state: v.success && (v.primaryContent || v.description) ? '画面分析完成' : '看屏失败或未获授权',
+      }),
+    );
+    if (!canUseTools()) throw new Error('能力暂停，未提交画面');
 
     const stage2Res = await apiFetch('/api/gemini/chat', {
       method: 'POST',
@@ -526,9 +649,13 @@ export async function executeAiReplyTask(
     });
 
     const stage2Data = await stage2Res.json().catch(() => null);
+    request(stage2Data);
     if (!stage2Res.ok || !stage2Data?.success) {
       const rawMsg =
-        stage2Data?.errorMessage || stage2Data?.error || stage2Data?.message || `模型二次回复生成失败 (${stage2Res.status})`;
+        stage2Data?.errorMessage ||
+        stage2Data?.error ||
+        stage2Data?.message ||
+        `模型二次回复生成失败 (${stage2Res.status})`;
       const err: any = new Error(rawMsg);
       err.statusCode = stage2Res.status;
       err.mayHaveBeenCharged = Boolean(stage2Data?.mayHaveBeenCharged);
@@ -542,22 +669,37 @@ export async function executeAiReplyTask(
   const isPausedBeforeActions = isAiPaused || aiCapabilityGuard.isPaused();
 
   // Device actions
-  if (!isPausedBeforeActions && data.deviceActions && Array.isArray(data.deviceActions) && data.deviceActions.length > 0) {
+  if (
+    !task.isReroll &&
+    !isPausedBeforeActions &&
+    data.deviceActions &&
+    Array.isArray(data.deviceActions) &&
+    data.deviceActions.length > 0
+  ) {
+    const devicesSeen = new Set<string>();
     for (const devAct of data.deviceActions) {
       if (devAct.deviceId && devAct.actionId) {
-        deviceService
-          .executeAction(devAct.deviceId, devAct.actionId, devAct.params || {}, {
-            source: 'ai',
-            aiCharacterName: activeCharacter.name,
-            permissions,
-          })
-          .catch((err) => console.warn('AI device action execution error:', err));
+        const deviceKey = JSON.stringify([devAct.deviceId, devAct.actionId, devAct.params]);
+        if (devicesSeen.has(deviceKey) || aiCapabilityGuard.isPaused()) continue;
+        devicesSeen.add(deviceKey);
+        await track(
+          'device',
+          '正在请求设备操作…',
+          () =>
+            deviceService.executeAction(devAct.deviceId, devAct.actionId, devAct.params || {}, {
+              source: 'ai',
+              aiCharacterName: activeCharacter.name,
+              permissions,
+            }),
+          (r) => ({
+            state: r.requiresConfirmation ? '等待用户确认' : r.success ? '设备操作完成' : '设备操作失败',
+          }),
+        ).catch((err) => console.warn('AI device action execution error:', err));
       }
     }
   }
 
-  const rawThinking =
-    typeof data.thinkingProcess === 'string' ? data.thinkingProcess.trim() : '';
+  const rawThinking = typeof data.thinkingProcess === 'string' ? data.thinkingProcess.trim() : '';
   const innerThought = sanitizeUnifiedTextField(data.innerThought);
   const reasoningSummary = sanitizeUnifiedTextField(data.reasoningSummary);
   const hasAnyTurnMeta = Boolean(innerThought || reasoningSummary || rawThinking);
@@ -567,8 +709,8 @@ export async function executeAiReplyTask(
       ? data.reasoningSource
       : 'think_tag'
     : reasoningSummary
-    ? 'reasoning'
-    : 'none';
+      ? 'reasoning'
+      : 'none';
   const reasoningStatus: ChatMessage['reasoningStatus'] = reasoningAvailable ? 'available' : 'empty';
 
   // Multi-bubble delivery & save to IndexedDB (including optional generate_image actions in same turn)
@@ -580,11 +722,16 @@ export async function executeAiReplyTask(
     imageDescription?: string;
     aspectRatio?: string;
     negativePrompt?: string;
-  }> = !isPausedBeforeActions && Array.isArray(data.actions)
-    ? data.actions.filter(
-        (act: any) => act && act.type === 'generate_image' && typeof act.prompt === 'string' && act.prompt.trim().length > 0
-      )
-    : [];
+  }> =
+    !isPausedBeforeActions && Array.isArray(data.actions)
+      ? data.actions.filter(
+          (act: any) =>
+            act &&
+            act.type === 'generate_image' &&
+            typeof act.prompt === 'string' &&
+            act.prompt.trim().length > 0,
+        )
+      : [];
 
   const serverMessages: string[] = Array.isArray(data.messages)
     ? data.messages
@@ -602,19 +749,39 @@ export async function executeAiReplyTask(
     ? serverMessages.length > 1
       ? serverMessages.slice(0, multiBubbleConfig.maxBubbles)
       : serverMessages.length === 1
-      ? splitMessageIntoSentenceBubbles(serverMessages[0], { maxBubbles: multiBubbleConfig.maxBubbles })
-      : cleanRawText.trim()
-      ? splitMessageIntoSentenceBubbles(cleanRawText, { maxBubbles: multiBubbleConfig.maxBubbles })
-      : []
+        ? splitMessageIntoSentenceBubbles(serverMessages[0], { maxBubbles: multiBubbleConfig.maxBubbles })
+        : cleanRawText.trim()
+          ? splitMessageIntoSentenceBubbles(cleanRawText, { maxBubbles: multiBubbleConfig.maxBubbles })
+          : []
     : cleanRawText.trim()
-    ? [cleanRawText]
-    : [];
+      ? [cleanRawText]
+      : [];
 
   const bubbles = rawBubbles.map((b) => sanitizeReplyText(b)).filter((s) => s.trim().length > 0);
   if (bubbles.length === 0 && generateImageActions.length === 0) {
     throw new Error('模型未生成有效文本气泡');
   }
 
+  try {
+    if (!isPausedBeforeActions && includeMemoryExtraction && data.memoryOperations?.length && !task.isReroll)
+      await track(
+        'save_memory',
+        '正在整理记忆…',
+        () =>
+          applyMemoryOperationsFromReply({
+            characterId: activeCharacter.id,
+            autoExtractMemoryEnabled: includeMemoryExtraction,
+            isReroll: Boolean(task.isReroll),
+            sentSnapshotMemories,
+            operations: Array.isArray(data.memoryOperations) ? data.memoryOperations : [],
+          }),
+        (r) => ({ state: r.applied ? '记忆已保存' : '未更改记忆' }),
+      );
+  } catch (memErr) {
+    console.warn('[AiReplyExecutor] Local memoryOperations persistence skipped:', memErr);
+  }
+
+  run.duration = Date.now() - run.startedAt;
   const assignedTurnId =
     task.turnId ||
     'turn_ai_' + activeCharacter.id + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
@@ -623,7 +790,7 @@ export async function executeAiReplyTask(
   const buildGeneratedImageMessage = (
     act: { prompt: string; imageDescription?: string; aspectRatio?: string; negativePrompt?: string },
     idx: number,
-    isRefreshed?: boolean
+    isRefreshed?: boolean,
   ): ChatMessage => {
     const bubbleIndex = bubbles.length + idx;
     const msgId = `msg_img_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
@@ -643,6 +810,7 @@ export async function executeAiReplyTask(
       generationRequestId: `imggen_${assignedTurnId}_${idx}`,
       timestamp: Date.now() + bubbleIndex * 20,
       turnId: assignedTurnId,
+      execution: run,
       turnBubbleIndex: bubbleIndex,
       turnTotalBubbles: totalTurnBubbles,
       isRefreshed,
@@ -667,6 +835,7 @@ export async function executeAiReplyTask(
       messageType: 'text',
       timestamp: Date.now() + i * 15,
       turnId: assignedTurnId,
+      execution: run,
       turnBubbleIndex: i,
       turnTotalBubbles: totalTurnBubbles,
       isRefreshed: true,
@@ -679,7 +848,7 @@ export async function executeAiReplyTask(
     }));
 
     const newImageMessages: ChatMessage[] = generateImageActions.map((act, idx) =>
-      buildGeneratedImageMessage(act, idx, true)
+      buildGeneratedImageMessage(act, idx, true),
     );
     const allNewMessages = [...newTextMessages, ...newImageMessages];
 
@@ -699,9 +868,13 @@ export async function executeAiReplyTask(
           triggerSource: 'ai_reply_reroll',
         })
         .then((notifRes) => {
-          if (!notifRes.success && notifRes.code !== 'SKIPPED_APP_FOREGROUND' && notifRes.code !== 'NOT_NATIVE_ANDROID') {
+          if (
+            !notifRes.success &&
+            notifRes.code !== 'SKIPPED_APP_FOREGROUND' &&
+            notifRes.code !== 'NOT_NATIVE_ANDROID'
+          ) {
             console.warn(
-              `[AiReplyExecutor] Notification failed for reroll bubble ${msg.id} (aiId=${activeCharacter.id}, code=${notifRes.code})`
+              `[AiReplyExecutor] Notification failed for reroll bubble ${msg.id} (aiId=${activeCharacter.id}, code=${notifRes.code})`,
             );
           }
         })
@@ -725,6 +898,7 @@ export async function executeAiReplyTask(
         messageType: 'text',
         timestamp: Date.now() + i * 15,
         turnId: assignedTurnId,
+        execution: run,
         turnBubbleIndex: i,
         turnTotalBubbles: totalTurnBubbles,
         thinkingProcess: i === 0 && rawThinking ? rawThinking : undefined,
@@ -746,9 +920,13 @@ export async function executeAiReplyTask(
           triggerSource: 'ai_reply',
         })
         .then((notifRes) => {
-          if (!notifRes.success && notifRes.code !== 'SKIPPED_APP_FOREGROUND' && notifRes.code !== 'NOT_NATIVE_ANDROID') {
+          if (
+            !notifRes.success &&
+            notifRes.code !== 'SKIPPED_APP_FOREGROUND' &&
+            notifRes.code !== 'NOT_NATIVE_ANDROID'
+          ) {
             console.warn(
-              `[AiReplyExecutor] Notification failed for bubble ${bubbleMsg.id} (aiId=${activeCharacter.id}, code=${notifRes.code})`
+              `[AiReplyExecutor] Notification failed for bubble ${bubbleMsg.id} (aiId=${activeCharacter.id}, code=${notifRes.code})`,
             );
           }
         })
@@ -773,7 +951,7 @@ export async function executeAiReplyTask(
         (act.type === 'navigate_app' ||
           act.type === 'open_external_app' ||
           act.type === 'open_battery_settings' ||
-          act.type === 'go_home_screen')
+          act.type === 'go_home_screen'),
     );
     for (const navAct of navActions) {
       let target: NavigationTarget | null = null;
@@ -815,24 +993,13 @@ export async function executeAiReplyTask(
   const sourceMessageIds = [...(task.currentTurnMessageIds || []), assignedTurnId];
 
   try {
-    await applyMemoryOperationsFromReply({
-      characterId: activeCharacter.id,
-      autoExtractMemoryEnabled: includeMemoryExtraction,
-      isReroll: Boolean(task.isReroll),
-      sentSnapshotMemories,
-      operations: Array.isArray(data.memoryOperations) ? data.memoryOperations : [],
-    });
-  } catch (memErr) {
-    console.warn('[AiReplyExecutor] Local memoryOperations persistence skipped:', memErr);
-  }
-
-  try {
-    await applyLifeStatePatchFromReply(data.lifeStatePatch, {
-      characterId: activeCharacter.id,
-      sourceMessageIds,
-      autoExtractEnabled: includeLifeStateExtraction,
-      isReroll: Boolean(task.isReroll),
-    });
+    if (!isPausedBeforeActions)
+      await applyLifeStatePatchFromReply(data.lifeStatePatch, {
+        characterId: activeCharacter.id,
+        sourceMessageIds,
+        autoExtractEnabled: includeLifeStateExtraction,
+        isReroll: Boolean(task.isReroll),
+      });
   } catch (lifeErr) {
     console.warn('[AiReplyExecutor] Local lifeStatePatch persistence skipped:', lifeErr);
   }
@@ -867,7 +1034,7 @@ export async function executeAiReplyTask(
               sourceMessageId: sourceMsgId,
               sourceAiId: activeCharacter.id,
               category: parsedBusy.category || 'busy',
-            }
+            },
           );
         }
 
@@ -884,7 +1051,7 @@ export async function executeAiReplyTask(
                   sourceMessageId: sourceMsgId,
                   sourceAiId: activeCharacter.id,
                   category: parsedBusy.category || 'explicit_time',
-                }
+                },
               );
             }
           } else if (modelPauseMinutes > 1440) {
@@ -896,7 +1063,7 @@ export async function executeAiReplyTask(
                 sourceMessageId: sourceMsgId,
                 sourceAiId: activeCharacter.id,
                 category: parsedBusy.category || 'explicit_time',
-              }
+              },
             );
           } else {
             applyAiTemporaryPause(
@@ -907,7 +1074,7 @@ export async function executeAiReplyTask(
                 sourceMessageId: sourceMsgId,
                 sourceAiId: activeCharacter.id,
                 category: parsedBusy.category || 'ai_inferred',
-              }
+              },
             );
           }
         }
