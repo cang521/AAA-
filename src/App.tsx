@@ -75,10 +75,10 @@ import { initAllAiMemoryVaults } from './lib/aiMemoryVaultDb';
 import { checkAndRunScheduledArchives, startContinuousArchiveProtection } from './lib/chatArchiveDb';
 import { InPhoneAskDialog } from './components/agent/InPhoneAskDialog';
 import { InPhoneNotificationBanner } from './components/agent/InPhoneNotificationBanner';
-import { AppLockOverlayModal } from './components/agent/AppLockOverlayModal';
+import { SceneBreakPreview } from './components/agent/SceneBreakPreview';
 import { agentOrchestrator } from './lib/agent/AgentOrchestrator';
 import { scheduledWakeupStore } from './lib/agent/ScheduledWakeupStore';
-import { appLockManager, OverlayViewState } from './lib/agent/AppLockManager';
+import { appLockManager, BreakPreviewState } from './lib/agent/AppLockManager';
 import { proactiveScheduler } from './lib/proactive/ProactiveScheduler';
 import { proactiveEngine } from './lib/proactive/proactiveEngine';
 import { aiReplyTaskManager } from './lib/aiReply/AiReplyTaskManager';
@@ -279,7 +279,7 @@ export function App() {
   // Phase 2: Agent Orchestration states
   const [activeAskPrompt, setActiveAskPrompt] = useState<AgentAskPrompt | null>(null);
   const [activeNotification, setActiveNotification] = useState<InPhoneNotification | null>(null);
-  const [activeAppLockOverlay, setActiveAppLockOverlay] = useState<OverlayViewState | null>(null);
+  const [activeBreakPreview, setActiveBreakPreview] = useState<BreakPreviewState | null>(null);
 
   const navigateToWechatChat = useCallback((aiId: string) => {
     const targetId = (aiId || '').trim();
@@ -379,8 +379,8 @@ export function App() {
     proactiveScheduler.start();
     const stopWakeupLoop = scheduledWakeupStore.startSchedulerLoop();
     const stopAppLockMonitor = appLockManager.startMonitoring();
-    const unsubLockOverlay = appLockManager.subscribeOverlay((ov) => {
-      setActiveAppLockOverlay(ov);
+    const unsubBreakPreview = appLockManager.subscribePreview((ov) => {
+      setActiveBreakPreview(ov);
     });
 
     const handleScheduledBgCare = () => {
@@ -416,7 +416,7 @@ export function App() {
     return () => {
       stopWakeupLoop();
       stopAppLockMonitor();
-      unsubLockOverlay();
+      unsubBreakPreview();
       window.removeEventListener('scheduled_wakeup_background_care', handleScheduledBgCare);
       unsubAsk();
       unsubNotif();
@@ -1074,10 +1074,10 @@ export function App() {
           <InPhoneAskDialog prompt={activeAskPrompt} />
         )}
 
-        {/* Timed App Lock Overlay Modal (separate from floating_bubble) */}
-        {activeAppLockOverlay && (
-          <AppLockOverlayModal
-            overlayState={activeAppLockOverlay}
+        {/* In-app test preview only */}
+        {activeBreakPreview && (
+          <SceneBreakPreview
+            previewState={activeBreakPreview}
             onGoToChat={(aiId) => navigateToWechatChat(aiId)}
             onGoHome={() => setActiveAppId(null)}
           />
