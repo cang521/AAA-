@@ -1,6 +1,7 @@
 import { ExecutionDetails, RealtimeExecutionStatusCapsule, TriggerDetails } from '../agent/RealtimeExecutionStatusCapsule';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { compressImage, globalImageTaskQueue } from '../../lib/imageCompressor';
+import { cancelImagePick, pickChatImage, getImageDraft, subscribeImageDraft, editImageText, discardImageDraft, removeImage } from '../../lib/chatImagePicker';
+import { compressImage } from '../../lib/imageCompressor';
 import { getMessageWithSurroundingContext } from '../../lib/chatSearchEngine';
 import {
   shouldShowTimeDivider,
@@ -214,6 +215,7 @@ interface WeChatAppProps {
   permissions: AiPermissions;
   apiConfig?: ApiConfig;
   worldBooks?: WorldBook[];
+  onPrivateChatChange?: (id: string | null) => void;
   pendingChatId?: string | null;
   onConsumePendingChatId?: () => void;
   onUpdateCharacters: (chars: AiCharacter[]) => void;
@@ -313,6 +315,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
   permissions,
   apiConfig,
   worldBooks = [],
+  onPrivateChatChange,
   pendingChatId,
   onConsumePendingChatId,
   onUpdateCharacters,
@@ -323,6 +326,9 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'chats' | 'contacts' | 'moments' | 'me'>('chats');
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  React.useLayoutEffect(() => {
+    onPrivateChatChange?.(activeTab === 'chats' ? activeChatId : null);
+  }, [activeChatId, activeTab, onPrivateChatChange]);
 
   // Internal WeChat Theme State (strictly scoped to WeChat app)
   const [wechatTheme, setWechatTheme] = useState<WeChatThemeId>(() => loadWeChatTheme());
@@ -364,7 +370,8 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
   // Input & quote & image attachment states
   const [inputText, setInputText] = useState('');
   const [hasDraftText, setHasDraftText] = useState(false);
-  const [selectedImage, setSelectedImage] = useState<string | null>(null);
+  const imageDraft = React.useSyncExternalStore(subscribeImageDraft, () => getImageDraft(activeChatId));
+  const selectedImage = imageDraft?.image ?? null;
   const [quoteMsgId, setQuoteMsgId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [showWorldBookModal, setShowWorldBookModal] = useState<WorldBook | null>(null);
@@ -378,11 +385,12 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
   const [, setTaskUpdateTick] = useState<number>(0);
   const messageListRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
-  const imageFileInputRef = useRef<HTMLInputElement | null>(null);
+
   const composerEditor = useStableTextEditing<HTMLTextAreaElement>({
     defaultValue: '',
     onValueChange: (nextValue) => {
       if (isSubmittingRef.current) return;
+      if (activeChatId) editImageText(activeChatId, nextValue);
       setInputText((prev) => (prev === nextValue ? prev : nextValue));
     },
     onHasTextChange: (hasText) => {
@@ -393,6 +401,10 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
     minHeightPx: 36,
     maxHeightPx: 132,
   });
+
+  React.useLayoutEffect(() => {
+    if (activeChatId) composerEditor.setNativeValue(getImageDraft(activeChatId)?.text ?? '');
+  }, [activeChatId, composerEditor.setNativeValue]);
 
   // Scroll to bottom helper
   const scrollToBottom = useCallback((smooth = false) => {
@@ -1109,6 +1121,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
 
   // 1. Single-Click: Send user message ONLY and persist to DB (Does NOT trigger AI reply)
   const handleSendUserOnlyMessage = async (): Promise<ChatMessage | null> => {
+    if (getImageDraft(activeChatId)?.busy) return null;
     if (isSubmittingRef.current) {
       return inFlightUserSaveRef.current ? await inFlightUserSaveRef.current : null;
     }
@@ -1125,7 +1138,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
 
     // Immediately clear input DOM and React state to prevent duplicate read or ghost typing
     clearComposerInput();
-    setSelectedImage(null);
+    discardImageDraft(activeCharacter.id);
     const quoteId = quoteMsgId;
     setQuoteMsgId(null);
 
@@ -1239,6 +1252,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
   const lastSendBtnClickTimeRef = useRef<number>(0);
 
   const handleSendButtonClick = async () => {
+    if (getImageDraft(activeChatId)?.busy) return;
     const now = Date.now();
     const timeDelta = now - lastSendBtnClickTimeRef.current;
 
@@ -2713,6 +2727,13 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                         <div className="flex flex-col shrink-0 z-10">
                           <RealtimeExecutionStatusCapsule id={activeCharacter.id}/>
                           {/* Image Attachment Preview Bar */}
+                          {imageDraft?.busy && (
+                            <div role="status" className="wx-primary-text px-3 py-1 text-sm">
+                              正在选择或处理图片…
+                              <button type="button" className="ml-3 underline" onClick={() => cancelImagePick(activeCharacter.id)}>取消</button>
+                            </div>
+                          )}
+                          {imageDraft?.error && <div role="alert" className="px-3 py-1 text-sm text-red-600">{imageDraft.error}</div>}
                           {selectedImage && (
                             <div className="wx-composer-quote px-3 py-1.5 bg-zinc-850/95 border-t border-zinc-750 flex items-center justify-between text-xs animate-fadeIn">
                               <div className="flex items-center gap-2.5">
@@ -2728,7 +2749,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                               </div>
                               <button
                                 type="button"
-                                onClick={() => setSelectedImage(null)}
+                                onClick={() => removeImage(activeCharacter.id)}
                                 className="wx-muted-text p-1 rounded-full text-zinc-400 hover:text-rose-400 hover:bg-zinc-800 transition cursor-pointer"
                                 title="移除当前选中的图片"
                               >
@@ -2738,33 +2759,10 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                           )}
 
                           <div className="wx-composer p-2 bg-zinc-850/90 backdrop-blur-xs border-t border-zinc-800 flex items-end gap-1.5 shrink-0">
-                            {/* Hidden Image File Input */}
-                            <input
-                              ref={imageFileInputRef}
-                              type="file"
-                              accept="image/png, image/jpeg, image/jpg, image/webp"
-                              className="hidden"
-                              onChange={async (e) => {
-                                const file = e.target.files?.[0];
-                                if (file) {
-                                  try {
-                                    const compressed = await globalImageTaskQueue.enqueue(() =>
-                                      compressImage(file, { maxWidth: 1280, maxHeight: 1280, quality: 0.8, maxFileSizeBytes: 300 * 1024 })
-                                    );
-                                    setSelectedImage(compressed.dataUrl);
-                                  } catch (err) {
-                                    console.error('Image compression failed:', err);
-                                    alert('图片处理失败，请选择其他图片重试');
-                                  }
-                                }
-                                e.target.value = '';
-                              }}
-                            />
-
                             {/* Left-side "+" Button to select image */}
                             <button
                               type="button"
-                              onClick={() => imageFileInputRef.current?.click()}
+                              onClick={() => pickChatImage(activeCharacter.id, composerEditor.getValue())}
                               title="选择并发送图片"
                               className="wx-composer-plus p-2 rounded-xl bg-zinc-800 hover:bg-zinc-750 active:scale-95 text-sky-400 hover:text-sky-300 border border-zinc-700 transition cursor-pointer shrink-0 self-end mb-0.5"
                             >
@@ -2776,7 +2774,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                               key={activeCharacter.id}
                               ref={composerEditor.mergedRef}
                               rows={1}
-                              defaultValue=""
+                              defaultValue={imageDraft?.text ?? ""}
                               placeholder={`给 ${activeCharacter.name} 发送消息... (Enter发送)`}
                               {...composerEditor.eventProps}
                               onKeyDown={(e) => {
@@ -2800,7 +2798,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
 
                             {/* Send Button: Single-click sends message, Double-click triggers AI reply */}
                             {(() => {
-                              const canSend = hasDraftText || Boolean(selectedImage);
+                              const canSend = !imageDraft?.busy && (hasDraftText || Boolean(selectedImage));
                               return (
                                 <PressableButton
                                   type="button"
