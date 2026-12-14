@@ -210,6 +210,13 @@ class NativeNotificationService {
       };
     }
 
+    if (!forceForTest && androidPermissionBridgeClient.isNativeAndroid()) {
+      const {permissionManager}=await import('./agent/PermissionManager');
+      const fg=await androidPermissionBridgeClient.getForegroundAppStatus();
+      const rule=permissionManager.getSceneRule(permissionManager.resolveScene(fg.packageName || ''));
+      if (!rule.allowNotification || permissionManager.checkAiPermission(aiId,'system_notification')==='DENY')
+        return {success:false,code:'SCENE_DENIED',message:'当前场景或角色禁止通知'};
+    }
     const messageId = options?.messageId;
     const now = Date.now();
     this.pruneDedupCache(now);
