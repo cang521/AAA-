@@ -1,3 +1,4 @@
+import { ExecutionDetails, RealtimeExecutionStatusCapsule, TriggerDetails } from '../agent/RealtimeExecutionStatusCapsule';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { compressImage, globalImageTaskQueue } from '../../lib/imageCompressor';
 import { getMessageWithSurroundingContext } from '../../lib/chatSearchEngine';
@@ -413,7 +414,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
 
   // Modals & Drawers
   const [showCoTModal, setShowCoTModal] = useState<string | null>(null);
-  const [coTModalTab, setCoTModalTab] = useState<'innerThought' | 'reasoningSummary'>('innerThought');
+  const [coTModalTab, setCoTModalTab] = useState<'innerThought' | 'reasoningSummary' | 'trigger'>('innerThought');
   const [msgLongPressMenu, setMsgLongPressMenu] = useState<ChatMessage | null>(null);
   const [isMultiSelectMode, setIsMultiSelectMode] = useState(false);
   const [selectedMsgIds, setSelectedMsgIds] = useState<string[]>([]);
@@ -1909,7 +1910,8 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
   };
 
   const handleOpenCoT = (msgId: string) => {
-    setCoTModalTab('innerThought');
+    const picked=displayedMessages.find(m=>m.id===msgId);
+    setCoTModalTab(picked?.proactiveMeta?'trigger':'innerThought');
     setShowCoTModal(msgId);
   };
 
@@ -2709,6 +2711,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                     (() => {
                       return (
                         <div className="flex flex-col shrink-0 z-10">
+                          <RealtimeExecutionStatusCapsule id={activeCharacter.id}/>
                           {/* Image Attachment Preview Bar */}
                           {selectedImage && (
                             <div className="wx-composer-quote px-3 py-1.5 bg-zinc-850/95 border-t border-zinc-750 flex items-center justify-between text-xs animate-fadeIn">
@@ -4102,31 +4105,16 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
       {/* Inner Thought & Reasoning Summary Modal */}
       {showCoTModal && (() => {
         const resolved = resolveTurnThinkingForMessage(showCoTModal);
-        const hasInner = Boolean(resolved.innerThought);
-        const hasReasoning = Boolean(resolved.reasoningSummary);
-        const showBothTabs = hasInner && hasReasoning;
-        const activeTab: 'innerThought' | 'reasoningSummary' = showBothTabs
-          ? coTModalTab
-          : hasInner
-          ? 'innerThought'
-          : 'reasoningSummary';
-
-        const activeText =
-          activeTab === 'innerThought' ? resolved.innerThought : resolved.reasoningSummary;
-
-        const footerNote =
-          resolved.status === 'failed'
-            ? '请求未完成'
-            : !hasInner && !hasReasoning
-            ? '本轮无思考记录'
-            : activeTab === 'innerThought'
-            ? '角色本轮真实内心活动'
-            : resolved.isLegacyThinking
-            ? '推理模块（兼容历史推理记录）'
-            : resolved.source && resolved.source !== 'none'
-            ? `推理模块 · ${resolved.source}`
-            : '本轮推理摘要';
-
+        const current = [...displayedMessages,...(latestMessagesRef.current||[])].find(m=>m.id===showCoTModal&&m.characterId===activeCharacter?.id);
+        const run=current?.execution?.roleId===activeCharacter?.id ? current?.execution : undefined;
+        const tabs = ([
+          {id:'innerThought',title:'心理活动',icon:Heart,visible:!!resolved.innerThought},
+          {id:'reasoningSummary',title:'推理模块',icon:Brain,visible:!!resolved.reasoningSummary||!!run},
+          {id:'trigger',title:'触发逻辑',icon:Brain,visible:!!current?.proactiveMeta}
+        ] as const).filter(t=>t.visible);
+        const activeTab=tabs.find(t=>t.id===coTModalTab)?.id||tabs[0]?.id;
+        const activeText=activeTab==='innerThought'?resolved.innerThought:resolved.reasoningSummary;
+        const footerNote=activeTab==='trigger'?'主动消息来源':activeTab==='innerThought'?'角色心理活动':resolved.isLegacyThinking?'兼容历史推理记录':resolved.source&&resolved.source!=='none'?'推理模块 · '+resolved.source:'本轮执行信息';
         return (
           <div
             onClick={() => setShowCoTModal(null)}
@@ -4137,54 +4125,12 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
               className="wx-modal-card w-full max-w-sm rounded-3xl bg-zinc-900 border border-zinc-700/80 p-4 text-zinc-100 shadow-2xl space-y-3"
             >
               <div className="wx-divider flex items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
-                {showBothTabs ? (
-                  <div
-                    role="tablist"
-                    aria-label="心理活动与推理模块切换"
-                    className="wx-tab-bar inline-flex items-center p-0.5 rounded-xl bg-zinc-800/90 border border-zinc-700/70 gap-1"
-                  >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={activeTab === 'innerThought'}
-                      onClick={() => setCoTModalTab('innerThought')}
-                      className={`wx-tab-btn px-2.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer flex items-center gap-1.5 ${
-                        activeTab === 'innerThought'
-                          ? 'wx-tab-btn--active bg-zinc-700 text-white shadow-2xs'
-                          : 'text-zinc-400 hover:text-zinc-200'
-                      }`}
-                    >
-                      <Heart className="w-3.5 h-3.5" />
-                      <span>心理活动</span>
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={activeTab === 'reasoningSummary'}
-                      onClick={() => setCoTModalTab('reasoningSummary')}
-                      className={`wx-tab-btn px-2.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer flex items-center gap-1.5 ${
-                        activeTab === 'reasoningSummary'
-                          ? 'wx-tab-btn--active bg-zinc-700 text-white shadow-2xs'
-                          : 'text-zinc-400 hover:text-zinc-200'
-                      }`}
-                    >
-                      <Brain className="w-3.5 h-3.5" />
-                      <span>推理模块</span>
-                    </button>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-2">
-                    {hasInner ? (
-                      <Heart className="wx-green-text w-4 h-4 text-emerald-400 shrink-0" />
-                    ) : (
-                      <Brain className="wx-green-text w-4 h-4 text-emerald-400 shrink-0" />
-                    )}
-                    <h3 className="wx-primary-text font-semibold text-sm">
-                      {hasInner ? '心理活动' : hasReasoning ? '推理模块' : '心理活动与推理'}
-                    </h3>
-                  </div>
-                )}
-
+                <div role="tablist" aria-label="消息详情" className="wx-tab-bar flex flex-wrap gap-1 rounded-xl p-1">
+                  {tabs.map(t=><button type="button" role="tab" key={t.id} aria-selected={activeTab===t.id}
+                    className={'wx-tab-btn flex items-center gap-1 rounded-lg text-xs px-2 py-1 '+(activeTab===t.id?'wx-tab-btn--active text-emerald-500':'wx-muted-text')}
+                    onClick={()=>setCoTModalTab(t.id)}><t.icon size={15}/>{t.title}</button>)}
+                  {!tabs.length&&<strong>消息详情</strong>}
+                </div>
                 <button
                   type="button"
                   onClick={() => setShowCoTModal(null)}
@@ -4196,11 +4142,11 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
               </div>
 
               <div className="wx-sub-card wx-primary-text max-h-80 overflow-y-auto bg-zinc-950/90 p-3.5 rounded-2xl border border-zinc-800 text-[13px] leading-relaxed text-zinc-200 whitespace-pre-wrap break-words">
-                {resolved.status === 'available' && activeText
-                  ? activeText
-                  : resolved.status === 'failed'
-                  ? '本次请求未成功完成，无法获取心理活动或推理内容。'
-                  : '本轮没有记录心理活动或推理内容。'}
+                {activeTab==='trigger'&&current?<TriggerDetails message={current} name={activeCharacter?.name||'AI'}/>:<>
+                  {activeText || (resolved.status==='failed'?'本次请求未成功完成。':null)}
+                  {activeTab==='reasoningSummary'&&run&&<ExecutionDetails run={run} jump={id=>{setShowCoTModal(null);void handleSelectSearchedMessage(id)}}/>}
+                  {!run&&resolved.status!=='failed'&&activeTab!=='innerThought'&&<p>该消息暂无执行记录。</p>}
+                </>}
               </div>
 
               <div className="wx-divider pt-2 border-t border-zinc-800 flex justify-between items-center text-[11px] text-zinc-400">
@@ -5031,7 +4977,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                   setIsSavingAiSettings(true);
                   setAiSettingsError(null);
                   try {
-                    const parsedMaxSearchable = parseInt(editedMaxSearchableMessages, 10);
+                    const parsedMaxSearchable = /^\d+$/.test(editedMaxSearchableMessages.trim())?Number(editedMaxSearchableMessages):NaN;
                     if (isNaN(parsedMaxSearchable) || parsedMaxSearchable < 30 || parsedMaxSearchable > 10000) {
                       setAiSettingsError('聊天上下文检索范围必须为 30 至 10000 之间的整数，不能为空或小于30');
                       setIsSavingAiSettings(false);
