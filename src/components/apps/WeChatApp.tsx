@@ -614,6 +614,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
   const [editedRelationship, setEditedRelationship] = useState('');
   const [editedModelName, setEditedModelName] = useState('');
   const [editedAvatar, setEditedAvatar] = useState('');
+  const [editedMaxSearchableMessages, setEditedMaxSearchableMessages] = useState('100');
   const [editedMenstrualCareEnabled, setEditedMenstrualCareEnabled] = useState(true);
   const [editedRomanticState, setEditedRomanticState] = useState<AiRomanticState | null>(null);
   const [isSavingAiSettings, setIsSavingAiSettings] = useState(false);
@@ -924,6 +925,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
       setEditedRelationship(activeCharacter.relationship || '好友');
       setEditedModelName(activeCharacter.modelConfig?.modelName || '');
       setEditedAvatar(activeCharacter.avatar || '');
+      setEditedMaxSearchableMessages(String(activeCharacter.maxSearchableMessages ?? 100));
       setEditedMenstrualCareEnabled(activeCharacter.menstrualCare?.enabled !== false);
       setEditedRomanticState(buildCharacterRomanticDefault(activeCharacter));
       void getEffectiveRomanticState(activeCharacter).then((rs) => {
@@ -4464,6 +4466,22 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                   className="wx-modal-input w-full px-3 py-1.5 rounded-xl bg-zinc-800 border border-zinc-700 text-white focus:outline-none focus:border-emerald-500 font-mono"
                 />
               </div>
+
+              <div>
+                <label className="wx-secondary-text block text-zinc-400 mb-1">聊天上下文检索范围（条）</label>
+                <StableTextInput
+                  type="number"
+                  min={30}
+                  max={10000}
+                  placeholder="默认 100（支持 30～10000）"
+                  value={editedMaxSearchableMessages}
+                  onValueChange={setEditedMaxSearchableMessages}
+                  className="wx-modal-input w-full px-3 py-1.5 rounded-xl bg-zinc-800 border border-zinc-700 text-white focus:outline-none focus:border-emerald-500 font-mono"
+                />
+                <p className="wx-muted-text text-[10px] text-zinc-400 mt-1 leading-relaxed">
+                  决定该角色可向前检索多少条本地聊天记录。大量记录会在本地搜索，只把相关片段发送给模型，不会每轮直接上传全部记录。
+                </p>
+              </div>
             </div>
 
             {/* Chat Display Settings: Per-AI Message Font Size + Live Preview */}
@@ -5007,6 +5025,13 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                   setIsSavingAiSettings(true);
                   setAiSettingsError(null);
                   try {
+                    const parsedMaxSearchable = parseInt(editedMaxSearchableMessages, 10);
+                    if (isNaN(parsedMaxSearchable) || parsedMaxSearchable < 30 || parsedMaxSearchable > 10000) {
+                      setAiSettingsError('聊天上下文检索范围必须为 30 至 10000 之间的整数，不能为空或小于30');
+                      setIsSavingAiSettings(false);
+                      return;
+                    }
+
                     let nextAvatar = editedAvatar || activeCharacter.avatar;
                     if (
                       nextAvatar.startsWith('data:image/') &&
@@ -5035,6 +5060,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                         relationship: editedRelationship,
                         persona: editedPersona,
                         personality: editedPersonality,
+                        maxSearchableMessages: parsedMaxSearchable,
                         modelConfig: editedModelName
                           ? { ...latestChar.modelConfig, modelName: editedModelName }
                           : latestChar.modelConfig,

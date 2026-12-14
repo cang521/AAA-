@@ -150,6 +150,7 @@ export interface AiCharacter {
   unreadAiCount?: number;
   lastViewedTimestamp?: number;
   autoExtractMemoryEnabled?: boolean;
+  maxSearchableMessages?: number;
   romanticConfig?: {
     romanticTargetId?: string | null;
     romanticTargetLocked?: boolean;

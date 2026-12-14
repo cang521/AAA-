@@ -27,6 +27,7 @@ import {
   generateImageForMessage,
 } from '../image/imageCapabilitiesService';
 import { applyOverlengthContextProtection, STANDARD_CONTEXT_LIMIT } from '../contextWindow';
+import { retrieveUnifiedMemories } from '../UnifiedMemoryRetriever';
 import { serializeForwardBundleForAi } from '../forward/forwardBundleService';
 import {
   buildGroupToPrivateTransitionPromptBlock,
@@ -117,10 +118,11 @@ export async function executeAiReplyTask(
     contextMessageCount: 100,
   }));
   const searchMode = archiveConfig.searchMode || 'auto';
-  const contextLimit =
-    typeof archiveConfig.contextMessageCount === 'number' && archiveConfig.contextMessageCount > 0
-      ? archiveConfig.contextMessageCount
-      : 100;
+  const configuredMaxSearchable = typeof activeCharacter.maxSearchableMessages === 'number' && activeCharacter.maxSearchableMessages >= 30
+    ? activeCharacter.maxSearchableMessages
+    : typeof archiveConfig.contextMessageCount === 'number' && archiveConfig.contextMessageCount >= 30
+    ? archiveConfig.contextMessageCount
+    : 100;
 
   // Recent History excluding current turn
   const currentTurnMsgIdSet = new Set(task.currentTurnMessageIds || []);
@@ -128,7 +130,7 @@ export async function executeAiReplyTask(
   if (task.conversationHistoryOverride && Array.isArray(task.conversationHistoryOverride)) {
     conversationHistory = task.conversationHistoryOverride;
   } else {
-    const rawHistory = await getRecentChatMessages(activeCharacter.id, contextLimit).catch(() => []);
+    const rawHistory = await getRecentChatMessages(activeCharacter.id, configuredMaxSearchable).catch(() => []);
     conversationHistory = rawHistory.filter((msg) => !currentTurnMsgIdSet.has(msg.id));
   }
 
@@ -202,17 +204,19 @@ export async function executeAiReplyTask(
       : deviceContextManager.getContextForAi(activeCharacter.id).catch((): AiGatedDeviceContext => ({ aiId: activeCharacter.id })),
   ]);
 
-  let combinedRecalledMemories = historyResult.recalledText || '';
-  if (archiveResult.recalledText) {
-    combinedRecalledMemories = combinedRecalledMemories
-      ? `${combinedRecalledMemories}\n\n${archiveResult.recalledText}`
-      : archiveResult.recalledText;
-  }
-  if (vaultRecall.recalledText) {
-    combinedRecalledMemories = combinedRecalledMemories
-      ? `${combinedRecalledMemories}\n\n${vaultRecall.recalledText}`
-      : vaultRecall.recalledText;
-  }
+  const unifiedMemoryResult = await retrieveUnifiedMemories({
+    character: activeCharacter,
+    userText: task.combinedUserText || '',
+    maxSearchableMessages: configuredMaxSearchable,
+    searchMode,
+  });
+
+  let combinedRecalledMemories = [
+    unifiedMemoryResult.formattedPromptBlock,
+    historyResult.recalledText || '',
+    archiveResult.recalledText || '',
+    vaultRecall.recalledText || '',
+  ].filter(Boolean).join('\n\n');
 
   const worldBookEval = evaluateWorldBookContext(
     activeCharacter.id,
@@ -262,8 +266,8 @@ export async function executeAiReplyTask(
     return base;
   });
 
-  // Apply unified 100-message window + over-length protection (30 raw + 70 summary only when over budget)
-  const effectiveMaxWindow = Math.min(STANDARD_CONTEXT_LIMIT, Math.max(30, contextLimit));
+  // Apply unified window + over-length protection
+  const effectiveMaxWindow = Math.min(10000, Math.max(30, configuredMaxSearchable));
   const contextProtection = applyOverlengthContextProtection<ChatMessage>({
     messages: lightConversationHistory,
     maxRawLimit: effectiveMaxWindow,
