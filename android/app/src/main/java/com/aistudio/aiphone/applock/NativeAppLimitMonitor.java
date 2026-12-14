@@ -25,7 +25,7 @@ import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 
-import com.aistudio.aiphone.alarm.ScheduledAlarmManager;
+import com.aistudio.aiphone.guard.AiCapabilityGuard;
 import com.aistudio.aiphone.plugins.AndroidPermissionBridge;
 import com.aistudio.aiphone.proactive.ProactiveNativeExecutor;
 import com.aistudio.aiphone.services.AiAccessibilityService;
@@ -49,7 +49,7 @@ import java.util.concurrent.TimeUnit;
  *
  * State Machine:
  *   IDLE -> MONITORING -> THRESHOLD_REACHED -> WAITING_PERMISSION -> WARNING_SENT
- *     -> GRACE_PERIOD -> LOCKING -> LOCKED -> UNLOCKING -> IDLE
+ *     -> GRACE_PERIOD -> hand off to SceneSession, then resume monitoring
  */
 public final class NativeAppLimitMonitor implements AiAccessibilityService.ForegroundChangeListener {
     private static final String TAG = "NativeAppLimitMonitor";
@@ -66,10 +66,7 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
         THRESHOLD_REACHED,
         WAITING_PERMISSION,
         WARNING_SENT,
-        GRACE_PERIOD,
-        LOCKING,
-        LOCKED,
-        UNLOCKING
+        GRACE_PERIOD
     }
 
     public interface InAppAskDispatcher {
@@ -112,6 +109,9 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
 
     private long lastWarningAt = 0L;
     private long lastLockAt = 0L;
+    void recordVisibleBreak() {
+        synchronized(stateLock) { lastLockAt=System.currentTimeMillis(); persistRuntimeLocked(); }
+    }
     private String lastFailureReason = "";
     private String lastEventDetail = "等待前台应用监测";
 
@@ -213,30 +213,12 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
         recheckNow();
     }
 
-    public void notifyOverlayStateChanged(boolean showing, boolean unlocking) {
-        synchronized (stateLock) {
-            if (unlocking) {
-                setStateLocked(MonitorState.UNLOCKING, "正在播放约4秒解锁动画");
-            } else if (showing) {
-                setStateLocked(MonitorState.LOCKED, "已显示全屏锁定覆盖层");
-            } else if (state == MonitorState.LOCKED || state == MonitorState.UNLOCKING) {
-                setStateLocked(MonitorState.IDLE, "锁定覆盖层已关闭");
-            }
-        }
-    }
-
     private void handleForegroundChanged(String rawPkg) {
         String pkg = rawPkg != null ? rawPkg.trim() : "";
 
         // Never reset continuous timing when screen is off -> reset instead so screen-off never counts
         if (!isScreenInteractiveAndUnlocked()) {
             resetContinuousSession("息屏或锁屏状态，重置连续计时");
-            return;
-        }
-
-        // Ignore own package when overlay event guard is active so our overlay doesn't break target app timing
-        if (appContext.getPackageName().equals(pkg)
-            && AppLockOverlayController.getInstance(appContext).shouldIgnoreOwnPackageWindowEvent()) {
             return;
         }
 
@@ -251,18 +233,10 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
         }
 
         // Check active lock first
-        JSONObject activeLock = AppLockStore.getActiveLockForPackage(appContext, pkg, System.currentTimeMillis());
-        if (activeLock != null) {
-            synchronized (stateLock) {
-                stopTickerLocked();
-                currentMonitoredPackage = "";
-                currentMonitoredAppName = "";
-                continuousStartElapsedMs = 0L;
-                continuousStartWallMs = 0L;
-                setStateLocked(MonitorState.LOCKED, "目标应用【" + pkg + "】处于有效锁定中");
-            }
-            return;
+        if (!pkg.equals(currentMonitoredPackage) && !currentMonitoredPackage.isEmpty()) {
+            resetContinuousSession("离开原应用，取消本轮计时和宽限");
         }
+        if (SceneSession.onForeground(appContext,pkg)) return;
 
         boolean monitoringEnabled = AppLockStore.isMonitoringEnabled(appContext);
         boolean limitEnabled = AppLockStore.isAppLimitEnabled(appContext);
@@ -274,8 +248,8 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
         }
 
         Set<String> monitoredSet = AppLockStore.getMonitoredPackagesSet(appContext);
-        if (!monitoredSet.contains(pkg)) {
-            resetContinuousSession("前台应用【" + pkg + "】不在受管控名单中");
+        if (!monitoredSet.contains(pkg) || !SceneSession.rule(appContext,pkg).optBoolean("allowSense")) {
+            resetContinuousSession("前台应用【" + pkg + "】不在名单或场景禁止感知");
             return;
         }
 
@@ -287,7 +261,7 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
                 currentMonitoredAppName = appName;
                 continuousStartElapsedMs = SystemClock.elapsedRealtime();
                 continuousStartWallMs = System.currentTimeMillis();
-                if (state == MonitorState.IDLE || state == MonitorState.LOCKED || state == MonitorState.UNLOCKING) {
+                if (state == MonitorState.IDLE) {
                     setStateLocked(MonitorState.MONITORING, "开始连续监测【" + appName + "】");
                 }
                 AppLockStore.appendMonitorLog(appContext, state.name(), pkg, appName, "START_MONITOR",
@@ -311,12 +285,10 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
 
         // Reconcile actual current foreground package every tick
         String realFg = resolveCurrentForegroundPackage();
-        if (!realFg.isEmpty() && !realFg.equals(currentMonitoredPackage)) {
-            if (!(appContext.getPackageName().equals(realFg)
-                && AppLockOverlayController.getInstance(appContext).shouldIgnoreOwnPackageWindowEvent())) {
-                handleForegroundChanged(realFg);
-                return;
-            }
+        if (realFg.isEmpty()) { resetContinuousSession("前台不明确"); return; }
+        if (!realFg.equals(currentMonitoredPackage)) {
+            handleForegroundChanged(realFg);
+            return;
         }
 
         String pkg;
@@ -347,262 +319,121 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
             return;
         }
 
-        if (AppLockStore.getActiveLockForPackage(appContext, pkg, System.currentTimeMillis()) != null) {
-            synchronized (stateLock) {
-                setStateLocked(MonitorState.LOCKED, "目标应用已有生效中的锁定");
-            }
-            return;
-        }
-
         long cooldown = packageCooldownUntil.getOrDefault(pkg, 0L);
         if (SystemClock.elapsedRealtime() < cooldown) {
             return;
         }
 
-        int thresholdMinutes = AppLockStore.getThresholdMinutes(appContext);
+        JSONObject rule=SceneSession.rule(appContext,pkg);
+        if (!rule.optBoolean("remind") || !rule.optBoolean("allowSense")
+            || !rule.optBoolean("allowProactiveMessage") || !withinQuota(pkg,rule)) return;
+        int thresholdMinutes = Math.max(1,rule.optInt("thresholdMinutes",30));
         long thresholdMs = thresholdMinutes * 60_000L;
         if (elapsedMs < thresholdMs) {
             return;
         }
 
         int continuousMinutes = Math.max(thresholdMinutes, (int) (elapsedMs / 60_000L));
-        triggerThresholdPipeline(pkg, appName, continuousMinutes, thresholdMinutes, false);
-    }
-
-    /**
-     * Real full pipeline entry (both automatic threshold reach and manual "模拟达到使用阈值" test).
-     * Never bypasses config checks, AI selection, permission/ASK, warning copy, grace countdown, or re-check.
-     */
-    public JSONObject simulateThresholdReached(String preferredPackage, String preferredAppName) {
-        JSONObject out = new JSONObject();
-        try {
-            if (!AppLockStore.isMonitoringEnabled(appContext)) {
-                return buildSimResult(false, "MONITORING_DISABLED", "「应用使用监测」总开关已关闭，请先开启后再模拟。");
-            }
-            if (!AppLockStore.isAppLimitEnabled(appContext)) {
-                return buildSimResult(false, "APP_LIMIT_DISABLED", "「AI 限时锁定」开关已关闭，请先开启后再模拟。");
-            }
-            com.aistudio.aiphone.guard.AiCapabilityGuard.GuardResult guard =
-                com.aistudio.aiphone.guard.AiCapabilityGuard.canExecute(appContext, "AI 限时提醒与锁定");
-            if (!guard.allowed) {
-                return buildSimResult(false, guard.errorCode, guard.reason);
-            }
-            if (AppLockStore.isDndToday(appContext)) {
-                return buildSimResult(false, com.aistudio.aiphone.guard.AiCapabilityGuard.ERROR_CODE_PAUSED,
-                    "「今天别打扰我」已开启，已拦截限时提醒与锁定。");
-            }
-            Set<String> monitored = AppLockStore.getMonitoredPackagesSet(appContext);
-            if (monitored.isEmpty()) {
-                return buildSimResult(false, "NO_MONITORED_APPS", "当前「应用使用监测」尚未勾选任何受管控 APP，请前往勾选后再测试。");
-            }
-
-            String targetPkg = (preferredPackage != null && monitored.contains(preferredPackage.trim()))
-                ? preferredPackage.trim()
-                : monitored.iterator().next();
-            String targetName = (preferredAppName != null && !preferredAppName.trim().isEmpty())
-                ? preferredAppName.trim()
-                : resolveAppLabel(targetPkg);
-
-            int thresholdMinutes = AppLockStore.getThresholdMinutes(appContext);
-            AppLockStore.appendMonitorLog(appContext, state.name(), targetPkg, targetName, "SIMULATE_THRESHOLD",
-                "用户触发完整阈值链路测试（目标：" + targetName + "）", "");
-
-            triggerThresholdPipeline(targetPkg, targetName, thresholdMinutes, thresholdMinutes, true);
-
-            out.put("success", true);
-            out.put("targetPackage", targetPkg);
-            out.put("targetAppName", targetName);
-            out.put("graceSeconds", AppLockStore.getGraceSeconds(appContext));
-            out.put("message", "已触发完整原生阈值流程：目标【" + targetName + "】，宽限倒计时 "
-                + AppLockStore.getGraceSeconds(appContext) + " 秒后复查前台应用。");
-            return out;
-        } catch (Throwable t) {
-            return buildSimResult(false, "SIMULATE_ERROR", t.getMessage() != null ? t.getMessage() : "模拟触发失败");
-        }
-    }
-
-    private JSONObject buildSimResult(boolean ok, String code, String msg) {
-        JSONObject obj = new JSONObject();
-        try {
-            obj.put("success", ok);
-            obj.put("errorCode", code);
-            obj.put("message", msg);
-        } catch (Exception ignored) {}
-        return obj;
-    }
-
-    private void triggerThresholdPipeline(
-        String pkg,
-        String appName,
-        int continuousMinutes,
-        int thresholdMinutes,
-        boolean isSimulation
-    ) {
-        packageCooldownUntil.put(pkg, SystemClock.elapsedRealtime() + COOLDOWN_AFTER_ATTEMPT_MS);
-
+        final long epoch;
         synchronized (stateLock) {
-            if (!isSimulation && state != MonitorState.MONITORING) {
-                return;
-            }
-            setStateLocked(MonitorState.THRESHOLD_REACHED,
-                "【" + appName + "】连续使用达 " + continuousMinutes + " 分钟（阈值 " + thresholdMinutes + " 分钟）");
+            if (state!=MonitorState.MONITORING || !pkg.equals(currentMonitoredPackage)) return;
+            epoch=generation;
+            setStateLocked(MonitorState.THRESHOLD_REACHED,"已达到场景阈值");
+            packageCooldownUntil.put(pkg,SystemClock.elapsedRealtime()+COOLDOWN_AFTER_ATTEMPT_MS);
         }
-
-        AppLockStore.appendMonitorLog(appContext, MonitorState.THRESHOLD_REACHED.name(), pkg, appName,
-            "THRESHOLD_REACHED", "连续使用 " + continuousMinutes + "m >= " + thresholdMinutes + "m", "");
-
-        workerExecutor.execute(() -> runThresholdFlowWorker(pkg, appName, continuousMinutes, thresholdMinutes, isSimulation));
+        workerExecutor.execute(()->warn(pkg,appName,continuousMinutes,thresholdMinutes,epoch));
     }
 
-    private void runThresholdFlowWorker(
-        String pkg,
-        String appName,
-        int continuousMinutes,
-        int thresholdMinutes,
-        boolean isSimulation
-    ) {
+    private volatile long generation;
+    private String graceSignature="";
+    private long graceEpoch;
+
+    private android.content.SharedPreferences quota() {
+        return appContext.getSharedPreferences("scene_quota",Context.MODE_PRIVATE);
+    }
+    private boolean withinQuota(String pkg,JSONObject rule) {
+        long now=System.currentTimeMillis();
+        android.content.SharedPreferences q=quota();
+        return now>=q.getLong(pkg+".next",0)
+            && (!AiCapabilityGuard.getLocalDateStr(now).equals(q.getString(pkg+".date",""))
+                || q.getInt(pkg+".count",0)<rule.optInt("dailyCap",3));
+    }
+    private void countWarning(String pkg,JSONObject rule,long now) {
+        String date=AiCapabilityGuard.getLocalDateStr(now);
+        android.content.SharedPreferences q=quota();
+        int count=date.equals(q.getString(pkg+".date",""))?q.getInt(pkg+".count",0):0;
+        q.edit().putString(pkg+".date",date).putInt(pkg+".count",count+1)
+            .putLong(pkg+".next",now+rule.optInt("cooldownMinutes",30)*60_000L).apply();
+        packageCooldownUntil.remove(pkg);
+    }
+    private boolean valid(String pkg,String id,String signature,long epoch) {
+        return epoch==generation && AppLockStore.isAppLimitEnabled(appContext)
+            && pkg.equals(resolveCurrentForegroundPackage()) && isScreenInteractiveAndUnlocked()
+            && signature.equals(SceneSession.signature(appContext,pkg,id));
+    }
+
+    private void warn(String pkg,String appName,int used,int threshold,long epoch) {
+        boolean waiting=false;
         try {
-            if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(appContext)) {
-                pauseAndClearActiveSession("已开启「今天别打扰我」，终止限时流程");
+            JSONObject cfg=AppLockStore.getConfigObject(appContext);
+            JSONObject rule=SceneSession.rule(appContext,pkg);
+            JSONObject ai=selectManagingAi(cfg);
+            if (AiAccessibilityService.isRunning() && !SceneSession.ready(appContext,pkg)) {
+                recordFailure(pkg,appName,"UNSAFE_SCENE","敏感或不明确的窗口，取消本轮");
                 return;
             }
-            JSONObject cfg = AppLockStore.getConfigObject(appContext);
-            int graceSeconds = Math.max(10, cfg.optInt("graceSeconds", 45));
-            int lockDurationMinutes = Math.max(1, cfg.optInt("lockDurationMinutes", 15));
-
-            JSONObject selectedAi = selectManagingAi(cfg);
-            if (selectedAi == null) {
-                String reason = "没有可用且未被禁止(app_time_limit != DENY)的 AI 管理员";
-                recordFailure(pkg, appName, "NO_PERMITTED_AI", reason);
-                ProactiveNativeExecutor.enqueueAppLimitChatAndActivity(
-                    appContext,
-                    "system",
-                    "系统主控",
-                    null,
-                    "限时检查【" + appName + "】",
-                    "连续使用达 " + continuousMinutes + " 分钟",
-                    "BLOCKED",
-                    reason,
-                    reason,
-                    "applock_noai_" + System.currentTimeMillis(),
-                    System.currentTimeMillis(),
-                    false
-                );
-                restoreIdleOrMonitoringLocked(pkg);
+            if (ai==null || !rule.optBoolean("remind") || !rule.optBoolean("allowProactiveMessage")
+                || !rule.optBoolean("allowSense") || !withinQuota(pkg,rule)) {
+                recordFailure(pkg,appName,"SCENE_DENY","场景或角色权限不足，取消本轮");
                 return;
             }
-
-            String aiId = selectedAi.optString("aiId", "default_ai");
-            String aiName = selectedAi.optString("aiName", "AI 管理员");
-            String permLevel = selectedAi.optString("appTimeLimitPermission", "ASK");
-
-            if ("DENY".equalsIgnoreCase(permLevel)) {
-                String reason = "AI【" + aiName + "】的「限制指定App的使用时间」权限为禁止 (DENY)";
-                recordFailure(pkg, appName, "PERMISSION_DENIED", reason);
-                ProactiveNativeExecutor.enqueueAppLimitChatAndActivity(
-                    appContext, aiId, aiName, null,
-                    "限时锁定【" + appName + "】",
-                    "连续使用达 " + continuousMinutes + " 分钟",
-                    "BLOCKED", reason, reason,
-                    "applock_deny_" + System.currentTimeMillis(),
-                    System.currentTimeMillis(), false
-                );
-                restoreIdleOrMonitoringLocked(pkg);
-                return;
+            String id=ai.optString("aiId"), name=ai.optString("aiName");
+            String sig=SceneSession.signature(appContext,pkg,id);
+            JSONObject perms=ai.optJSONObject("permissions");
+            if (perms==null || !valid(pkg,id,sig,epoch)) return;
+            boolean notify=rule.optBoolean("allowNotification") && "ALLOW".equals(perms.optString("system_notification"));
+            boolean lock=rule.optBoolean("lock") && notify && !"gaming".equals(rule.optString("sceneId"))
+                && SceneSession.safeTarget(appContext,pkg);
+            int grace=Math.max(10,rule.optInt("graceSeconds",300));
+            int duration=lock?Math.max(1,rule.optInt("lockDurationMinutes",15)):0;
+            boolean ask=!"ALLOW".equals(ai.optString("appTimeLimitPermission"));
+            for(String key:new String[]{"app_awareness","proactive_chat","background_ai_decision"}) {
+                if ("DENY".equals(perms.optString(key,"DENY"))) return;
+                ask |= !"ALLOW".equals(perms.optString(key));
             }
-
-            if ("ASK".equalsIgnoreCase(permLevel)) {
-                synchronized (stateLock) {
-                    setStateLocked(MonitorState.WAITING_PERMISSION,
-                        "权限为每次询问，等待用户确认是否允许【" + aiName + "】提醒并锁定【" + appName + "】");
-                }
-                String askDecision = requestAskAuthorizationBlocking(
-                    aiId, aiName, pkg, appName, thresholdMinutes, lockDurationMinutes
-                );
-                if (!"ALLOW".equals(askDecision)) {
-                    String failMsg = "TIMEOUT".equals(askDecision)
-                        ? "每次询问等待超过 45 秒未响应，已默认拒绝"
-                        : "用户在询问提示中拒绝了本次限时提醒与锁定";
-                    recordFailure(pkg, appName, "PERMISSION_ASK_" + askDecision, failMsg);
-                    ProactiveNativeExecutor.enqueueAppLimitChatAndActivity(
-                        appContext, aiId, aiName, null,
-                        "请求限时提醒并锁定【" + appName + "】",
-                        "连续使用达 " + continuousMinutes + " 分钟",
-                        "BLOCKED", failMsg, failMsg,
-                        "applock_ask_deny_" + System.currentTimeMillis(),
-                        System.currentTimeMillis(), false
-                    );
-                    restoreIdleOrMonitoringLocked(pkg);
+            if (ask) {
+                synchronized(stateLock) { if(epoch!=generation)return; setStateLocked(MonitorState.WAITING_PERMISSION,"等待本次授权"); }
+                if (!notify || !"ALLOW".equals(requestAskAuthorizationBlocking(id,name,pkg,appName,threshold,duration))) {
+                    recordFailure(pkg,appName,"ASK_DENIED","未取得本次授权，跳过提醒与锁定");
                     return;
                 }
             }
-
-            // Re-check before sending warning
-            if (AppLockStore.isDndToday(appContext)
-                || !AppLockStore.isMonitoringEnabled(appContext)
-                || !AppLockStore.isAppLimitEnabled(appContext)) {
-                recordFailure(pkg, appName, "STOPPED_BEFORE_WARNING", "状态变更或免打扰开启，终止发送提醒");
-                restoreIdleOrMonitoringLocked(pkg);
-                return;
+            if (!valid(pkg,id,sig,epoch)) return;
+            ProactiveNativeExecutor.AppLockCopyResult copy=ProactiveNativeExecutor.generateAppLockCopyNative(
+                appContext,cfg,ai,appName,pkg,threshold,used,grace,duration,"warning");
+            if (!valid(pkg,id,sig,epoch)) return;
+            long now=System.currentTimeMillis();
+            String event="applock_warn_"+pkg+"_"+now;
+            boolean queued=ProactiveNativeExecutor.enqueueAppLimitChatAndActivity(appContext,id,name,copy.text,
+                "发送限时前提醒【"+appName+"】","连续使用 "+used+" 分钟","SENT",null,null,event,now,true);
+            if (!queued) { recordFailure(pkg,appName,"NO_WARNING","聊天提醒未写入，不上锁"); return; }
+            boolean posted=notify && AndroidPermissionBridge.postBackgroundAiNotification(
+                appContext,id,name+" 提醒你休息一下",copy.text,now,event);
+            countWarning(pkg,rule,now);
+            lastWarningAt=now;
+            AppLockStore.appendMonitorLog(appContext,"WARNING_SENT",pkg,appName,"WARNING_SENT",
+                lock && posted?"提醒已发，宽限 "+grace+" 秒":"仅聊天提醒或通知未送出，不上锁","");
+            synchronized(stateLock) {
+                if (!lock || !posted || !valid(pkg,id,sig,epoch)) return;
+                graceSignature=sig;
+                graceEpoch=epoch;
+                startDualGraceCountdown(pkg,appName,id,name,used,threshold,grace,duration);
+                waiting=true;
             }
-
-            // Generate in-persona warning text natively via configured text LLM API
-            ProactiveNativeExecutor.AppLockCopyResult copyRes = ProactiveNativeExecutor.generateAppLockCopyNative(
-                appContext,
-                cfg,
-                selectedAi,
-                appName,
-                pkg,
-                thresholdMinutes,
-                continuousMinutes,
-                graceSeconds,
-                lockDurationMinutes,
-                "warning"
-            );
-
-            long warnTs = System.currentTimeMillis();
-            lastWarningAt = warnTs;
-            if (!copyRes.success && !copyRes.fallbackReason.isEmpty()) {
-                AppLockStore.appendMonitorLog(appContext, MonitorState.WARNING_SENT.name(), pkg, appName,
-                    "WARNING_FALLBACK", copyRes.fallbackReason, "LLM_FALLBACK");
-            }
-
-            String warnEventId = "applock_warn_" + pkg + "_" + warnTs;
-            ProactiveNativeExecutor.enqueueAppLimitChatAndActivity(
-                appContext,
-                aiId,
-                aiName,
-                copyRes.text,
-                "发送限时前提醒【" + appName + "】",
-                "连续使用 " + continuousMinutes + " 分钟 >= " + thresholdMinutes + " 分钟",
-                "SENT",
-                null,
-                null,
-                warnEventId,
-                warnTs,
-                true
-            );
-
-            AndroidPermissionBridge.postBackgroundAiNotification(
-                appContext,
-                aiId,
-                aiName + " 提醒你休息一下",
-                copyRes.text,
-                warnTs,
-                warnEventId
-            );
-
-            synchronized (stateLock) {
-                setStateLocked(MonitorState.WARNING_SENT, "已由【" + aiName + "】发送限时前提醒，准备进入宽限倒计时");
-                persistRuntimeLocked();
-            }
-            AppLockStore.appendMonitorLog(appContext, MonitorState.WARNING_SENT.name(), pkg, appName,
-                "WARNING_SENT", "已发送预警通知与聊天消息，宽限期 " + graceSeconds + " 秒", "");
-
-            startDualGraceCountdown(pkg, appName, aiId, aiName, continuousMinutes, thresholdMinutes, graceSeconds, lockDurationMinutes);
-        } catch (Throwable t) {
-            recordFailure(pkg, appName, "PIPELINE_EXCEPTION", t.getClass().getSimpleName() + ": " + t.getMessage());
-            restoreIdleOrMonitoringLocked(pkg);
+        } catch(Exception e) {
+            recordFailure(pkg,appName,"WARNING_ERROR",e.getClass().getSimpleName());
+        } finally {
+            synchronized(stateLock) { if(!waiting && generation==epoch) restoreIdleOrMonitoringLocked(pkg); }
         }
     }
 
@@ -686,176 +517,40 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
             pauseAndClearActiveSession("已开启「今天别打扰我」，取消宽限期锁定");
             return;
         }
+        final long epoch;
+        final String sig;
         synchronized (stateLock) {
-            if (!graceId.equals(pendingGraceId)) {
-                return;
-            }
+            if (graceId.isEmpty() || !graceId.equals(pendingGraceId)) return;
+            epoch=graceEpoch;
+            sig=graceSignature;
             cancelPendingGraceLocked();
         }
-
-        workerExecutor.execute(() -> {
+        workerExecutor.execute(()->{
             try {
-                if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(appContext)
-                    || AppLockStore.isDndToday(appContext)
-                    || !AppLockStore.isMonitoringEnabled(appContext)
-                    || !AppLockStore.isAppLimitEnabled(appContext)
-                    || !AppLockStore.isPackageMonitored(appContext, pkg)) {
-                    recordFailure(pkg, appName, "GRACE_CANCELLED_CONFIG", "宽限期结束，但免打扰开启或配置已关闭");
-                    restoreIdleOrMonitoringLocked(pkg);
+                if (!valid(pkg,aiId,sig,epoch) || !SceneSession.ready(appContext,pkg)) {
+                    recordFailure(pkg,appName,"GRACE_CANCELLED","目标、权限或前台窗口变化，取消锁定");
                     return;
                 }
-
-                if (!isScreenInteractiveAndUnlocked()) {
-                    String msg = "宽限期结束，检测到屏幕已熄灭或锁定，取消锁定【" + appName + "】";
-                    AppLockStore.appendMonitorLog(appContext, MonitorState.IDLE.name(), pkg, appName,
-                        "GRACE_CANCELLED_SCREEN_OFF", msg, "");
-                    lastEventDetail = msg;
-                    restoreIdleOrMonitoringLocked("");
+                JSONObject rule=SceneSession.rule(appContext,pkg);
+                JSONObject cfg=AppLockStore.getConfigObject(appContext);
+                boolean decide=rule.optBoolean("aiDecision");
+                ProactiveNativeExecutor.AppLockCopyResult copy=ProactiveNativeExecutor.generateAppLockCopyNative(
+                    appContext,cfg,SceneSession.manager(cfg,aiId),appName,pkg,thresholdMinutes,
+                    continuousMinutes,rule.optInt("graceSeconds",300),lockDurationMinutes,decide?"decision":"lock");
+                if (decide && !copy.success) {
+                    recordFailure(pkg,appName,"NO_LOCK","管理员未同意或未返回有效决定，保持可用");
                     return;
                 }
-
-                String currentFg = resolveCurrentForegroundPackage();
-                if (!pkg.equals(currentFg)) {
-                    String msg = "宽限期结束，当前真实前台为【" + (currentFg.isEmpty() ? "桌面/未知" : currentFg)
-                        + "】，用户已离开目标应用【" + appName + "】，取消锁定";
-                    AppLockStore.appendMonitorLog(appContext, MonitorState.IDLE.name(), pkg, appName,
-                        "GRACE_CANCELLED_LEFT_APP", msg, "");
-                    ProactiveNativeExecutor.enqueueAppLimitChatAndActivity(
-                        appContext,
-                        aiId,
-                        aiName,
-                        null,
-                        "宽限期结束复查【" + appName + "】",
-                        "宽限期结束前台检查",
-                        "SENT",
-                        null,
-                        null,
-                        "applock_left_" + System.currentTimeMillis(),
-                        System.currentTimeMillis(),
-                        false
-                    );
-                    lastEventDetail = msg;
-                    restoreIdleOrMonitoringLocked(currentFg);
-                    return;
-                }
-
-                if (!AppLockStore.isEnforcementEnabled()) {
-                    String msg = "已达到使用阈值；全屏应用锁定已停用，仅保留提醒，不执行触摸遮罩";
-                    AppLockStore.clearAllActiveLocks(appContext);
-                    AppLockStore.appendMonitorLog(appContext, MonitorState.IDLE.name(), pkg, appName,
-                        "FULLSCREEN_LOCK_DISABLED", msg, "SAFETY_KILL_SWITCH");
-                    lastEventDetail = msg;
-                    restoreIdleOrMonitoringLocked(currentFg);
-                    return;
-                }
-
-                // User is still on the target app! Transition -> LOCKING
-                synchronized (stateLock) {
-                    setStateLocked(MonitorState.LOCKING, "宽限期结束仍停留在【" + appName + "】，正在激活全屏锁定");
-                }
-
-                JSONObject cfg = AppLockStore.getConfigObject(appContext);
-                JSONObject aiManager = findAiManagerById(cfg, aiId);
-                if (aiManager == null) {
-                    aiManager = new JSONObject();
-                    aiManager.put("aiId", aiId);
-                    aiManager.put("aiName", aiName);
-                }
-
-                ProactiveNativeExecutor.AppLockCopyResult lockCopy = ProactiveNativeExecutor.generateAppLockCopyNative(
-                    appContext,
-                    cfg,
-                    aiManager,
-                    appName,
-                    pkg,
-                    thresholdMinutes,
-                    continuousMinutes,
-                    AppLockStore.getGraceSeconds(appContext),
-                    lockDurationMinutes,
-                    "lock"
-                );
-
-                long now = System.currentTimeMillis();
-                long endMs = now + Math.max(1, lockDurationMinutes) * 60_000L;
-                String lockId = "lock_" + now + "_" + Math.abs(pkg.hashCode());
-
-                JSONObject lockObj = new JSONObject();
-                lockObj.put("lockId", lockId);
-                lockObj.put("targetPackage", pkg);
-                lockObj.put("targetAppName", appName);
-                lockObj.put("aiId", aiId);
-                lockObj.put("aiName", aiName);
-                lockObj.put("aiAvatar", AppLockStore.getAiAvatar(appContext, aiId));
-                lockObj.put("reason", lockCopy.text);
-                lockObj.put("lockStartTime", now);
-                lockObj.put("lockEndTime", endMs);
-                lockObj.put("introPlayed", false);
-                lockObj.put("earlyUnlockAllowed", cfg.optBoolean("earlyUnlockAllowed", true));
-                lockObj.put("emergencyExitEnabled", cfg.optBoolean("emergencyExitEnabled", true));
-                lockObj.put("emergencyPin", cfg.optString("emergencyPin", ""));
-
-                AppLockStore.upsertActiveLock(appContext, lockObj);
-                lastLockAt = now;
-
-                // Register OS backup unlock alarm so expiration unlocks even after process kill
-                try {
-                    JSONObject alarmObj = new JSONObject();
-                    alarmObj.put("id", "unlock_" + lockId);
-                    alarmObj.put("aiId", aiId);
-                    alarmObj.put("aiName", aiName);
-                    alarmObj.put("title", "到期解锁 " + appName);
-                    alarmObj.put("message", appName + " 的限时锁定已到期");
-                    alarmObj.put("triggerAtMs", endMs);
-                    alarmObj.put("repeatDaily", false);
-                    alarmObj.put("actionType", "unlock_app_lock");
-                    JSONObject pJson = new JSONObject();
-                    pJson.put("lockId", lockId);
-                    pJson.put("targetPackage", pkg);
-                    alarmObj.put("payloadJson", pJson.toString());
-                    alarmObj.put("enabled", true);
-                    ScheduledAlarmManager.scheduleAlarm(appContext, alarmObj);
-                } catch (Throwable t) {
-                    Log.w(TAG, "schedule backup unlock alarm failed: " + t.getMessage());
-                }
-
-                String lockEventId = "applock_exec_" + lockId;
-                ProactiveNativeExecutor.enqueueAppLimitChatAndActivity(
-                    appContext,
-                    aiId,
-                    aiName,
-                    null,
-                    "限时锁定【" + appName + "】" + lockDurationMinutes + " 分钟",
-                    "宽限期结束仍停留在目标应用（已连续 " + continuousMinutes + " 分钟）",
-                    "SENT",
-                    null,
-                    null,
-                    lockEventId,
-                    now,
-                    false
-                );
-
-                AndroidPermissionBridge.postBackgroundAiNotification(
-                    appContext,
-                    aiId,
-                    appName + " 已被 " + aiName + " 锁定",
-                    lockCopy.text,
-                    now,
-                    lockEventId
-                );
-
-                synchronized (stateLock) {
-                    setStateLocked(MonitorState.LOCKED, "已触发【" + appName + "】全屏锁定（" + lockDurationMinutes + " 分钟）");
-                    persistRuntimeLocked();
-                }
-
-                AppLockStore.appendMonitorLog(appContext, MonitorState.LOCKED.name(), pkg, appName,
-                    "LOCK_ACTIVATED", "成功触发全屏锁定，到期时间戳 " + endMs, "");
-
-                AppLockOverlayController.getInstance(appContext).attach(appContext);
-                AppLockOverlayController.getInstance(appContext).recheckNow();
-            } catch (Throwable t) {
-                recordFailure(pkg, appName, "LOCK_ACTIVATION_ERROR", t.getClass().getSimpleName() + ": " + t.getMessage());
-                restoreIdleOrMonitoringLocked(pkg);
+                mainHandler.post(()->{
+                    if (!valid(pkg,aiId,sig,epoch) || !SceneSession.ready(appContext,pkg)) return;
+                    SceneSession session=new SceneSession(pkg,appName,aiId,aiName,copy.text,sig,lockDurationMinutes);
+                    SceneSession.current=session;
+                    session.launch(appContext);
+                });
+            } catch(Exception e) {
+                recordFailure(pkg,appName,"LOCK_CANCELLED",e.getClass().getSimpleName());
+            } finally {
+                synchronized(stateLock) { if(generation==epoch) restoreIdleOrMonitoringLocked(pkg); }
             }
         });
     }
@@ -875,7 +570,7 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
 
         boolean dispatchedInApp = false;
         InAppAskDispatcher dispatcher = inAppAskDispatcher;
-        if (dispatcher != null && AppLockOverlayController.getInstance(appContext).isMainActivityActuallyForeground()) {
+        if (dispatcher != null && com.aistudio.aiphone.MainActivity.isResumedForAsk()) {
             try {
                 JSONObject payload = new JSONObject();
                 payload.put("askId", askId);
@@ -971,9 +666,9 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
             denyIntent.putExtra(AppLimitAskReceiver.EXTRA_NOTIF_ID, notifId);
             PendingIntent denyPi = PendingIntent.getBroadcast(appContext, notifId * 10 + 2, denyIntent, piFlags);
 
-            String title = aiName + "想在你继续使用后暂时锁定这个APP";
-            String body = "你已连续使用【" + appName + "】达 " + thresholdMinutes + " 分钟。允许 " + aiName
-                + " 提醒并在宽限期后锁定 " + lockDurationMinutes + " 分钟吗？(45秒无操作自动拒绝)";
+            String title=aiName+" 申请本次限时管理";
+            String body="允许读取【"+appName+"】使用时长、后台判断、发送聊天提醒"
+                +(lockDurationMinutes>0?"并在宽限后锁定 "+lockDurationMinutes+" 分钟":"")+"吗？45 秒不回应自动拒绝。";
 
             NotificationCompat.Builder builder = new NotificationCompat.Builder(appContext, ASK_CHANNEL_ID)
                 .setSmallIcon(appContext.getApplicationInfo().icon)
@@ -1015,6 +710,10 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
             if (m == null || !m.optBoolean("exists", true)) continue;
             if (hasExplicitAllowList && !m.optBoolean("inAllowedList", false)) continue;
             String perm = m.optString("appTimeLimitPermission", "ASK");
+            JSONObject permissions=m.optJSONObject("permissions");
+            if (permissions==null || "DENY".equals(permissions.optString("app_awareness","DENY"))
+                || "DENY".equals(permissions.optString("proactive_chat","DENY"))
+                || "DENY".equals(permissions.optString("background_ai_decision","DENY"))) continue;
             if (!"DENY".equalsIgnoreCase(perm)) {
                 return m;
             }
@@ -1037,6 +736,8 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
     private void resetContinuousSession(String reason) {
         synchronized (stateLock) {
             stopTickerLocked();
+            generation++;
+            cancelPendingGraceLocked();
             boolean hadSession = !currentMonitoredPackage.isEmpty();
             String prevPkg = currentMonitoredPackage;
             String prevApp = currentMonitoredAppName;
@@ -1044,7 +745,7 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
             currentMonitoredAppName = "";
             continuousStartElapsedMs = 0L;
             continuousStartWallMs = 0L;
-            if (state == MonitorState.MONITORING || state == MonitorState.THRESHOLD_REACHED) {
+            if (state != MonitorState.IDLE) {
                 setStateLocked(MonitorState.IDLE, reason);
             }
             if (hadSession) {
@@ -1065,6 +766,8 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
         }
         activeAskWaiters.clear();
         packageCooldownUntil.clear();
+        SceneSession.stop();
+        generation++;
 
         synchronized (stateLock) {
             stopTickerLocked();
@@ -1266,9 +969,10 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
                 snap.put("currentMonitoredAppName", currentMonitoredAppName);
                 snap.put("continuousStartAt", continuousStartWallMs);
                 snap.put("continuousElapsedSeconds", elapsedSecs);
-                snap.put("thresholdMinutes", AppLockStore.getThresholdMinutes(appContext));
-                snap.put("graceSeconds", AppLockStore.getGraceSeconds(appContext));
-                snap.put("lockDurationMinutes", AppLockStore.getLockDurationMinutes(appContext));
+                JSONObject rule=SceneSession.rule(appContext,fgPkg);
+                snap.put("thresholdMinutes",rule.optInt("thresholdMinutes",AppLockStore.getThresholdMinutes(appContext)));
+                snap.put("graceSeconds",rule.optInt("graceSeconds",300));
+                snap.put("lockDurationMinutes", rule.optInt("lockDurationMinutes",AppLockStore.getLockDurationMinutes(appContext)));
                 snap.put("monitoredPackagesCount", AppLockStore.getMonitoredPackagesSet(appContext).size());
                 snap.put("pendingGracePackage", pendingGracePackage);
                 snap.put("pendingGraceEndsAt", pendingGraceEndsAt);
