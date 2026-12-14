@@ -14,6 +14,7 @@ export interface ProactiveMessageResult {
 }
 
 export interface ProactiveBridgeOptions {
+  trace?: import('../../types').ProactiveMessageMeta['trace'];
   notifySystem?: boolean;
   triggerSource?: string;
   triggerType?: string;
@@ -79,7 +80,7 @@ class ChatMessageBridge {
     options?: ProactiveBridgeOptions
   ): Promise<ProactiveMessageResult[]> {
     const characters = loadCharacters();
-    const character = characters.find((c) => c.id === aiId) || characters[0];
+    const character = characters.find((c) => c.id === aiId);
     if (!character) return [];
 
     const triggerType = options?.triggerType || options?.triggerSource || 'proactive';
@@ -164,6 +165,7 @@ class ChatMessageBridge {
         turnTotalBubbles: bubbles.length,
         isProactive: true,
         proactiveMeta: {
+          trace:options?.trace,
           episodeId: options?.episodeId,
           stepId: options?.stepId,
           triggerType,

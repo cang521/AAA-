@@ -1,129 +1,87 @@
-/**
- * AgentExecutionStore.ts
- * Unified Execution Record & Persistence for AI Agent tasks, tool calls, and trigger tracking.
- */
-
-export type TriggerSource =
-  | 'USER_MESSAGE'
-  | 'SCHEDULED'
-  | 'SYSTEM_EVENT'
-  | 'SCENE_RULE'
-  | 'AI_DECISION'
-  | 'HYBRID'
-  | 'MANUAL_TEST'
-  | 'FOLLOW_UP'
-  | 'UNKNOWN';
-
-export type DecisionSource = 'AI_AUTONOMOUS' | 'SYSTEM_RULE' | 'USER_INITIATED' | 'HYBRID';
-
-export interface AgentExecutionRecord {
-  runId: string;
-  requestId: string;
-  toolCallId?: string;
-  roleId: string;
-  conversationId: string;
-  messageIds?: string[];
-  triggerSource: TriggerSource;
-  decisionSource: DecisionSource;
+import type { retrieveUnifiedMemories } from '../UnifiedMemoryRetriever';
+import type { ReadName } from './ToolRegistry';
+export type ToolName = ReadName | 'device' | 'save_memory' | 'screen_view' | 'auto_recall';
+export type Metrics = Awaited<ReturnType<typeof retrieveUnifiedMemories>>['metrics'];
+export interface Step {
+  toolCallId: string;
+  name: ToolName;
   startedAt: number;
-  finishedAt?: number;
-  status: 'running' | 'success' | 'failed' | 'timeout' | 'interrupted';
-  toolName?: string;
-  sanitizedArguments?: Record<string, any>;
-  resultSummary?: string;
-  sourceMessageIds?: string[];
-  inputTokens: number;
-  outputTokens: number;
-  cachedTokens: number;
-  totalTokens: number;
-  duration: number; // ms
-  errorCode?: string;
-  errorMessage?: string;
-  triggerConditions?: {
-    scheduledCheckMet?: boolean;
-    dndActive?: boolean;
-    proactiveEnabled?: boolean;
-    offlineMode?: boolean;
-    usageTimeMet?: boolean;
-    permissionGranted?: boolean;
-    sceneRuleMatched?: boolean;
+  duration: number;
+  state: string;
+  metrics?: Metrics;
+}
+export interface Run {
+  runId: string;
+  roleId: string;
+  startedAt: number;
+  duration: number;
+  requests: { id: string; input?: number; output?: number; total?: number }[];
+  steps: Step[];
+}
+export type Live = { key: string; name: ToolName; text: string; failed?: boolean };
+const live = new Map<string, Live>();
+const watchers = new Set<() => void>();
+export function watch(fn: () => void) {
+  watchers.add(fn);
+  return () => {
+    watchers.delete(fn);
   };
 }
-
-const EXECUTION_LOGS_KEY = 'phone_agent_execution_records_v1';
-
-export class AgentExecutionStore {
-  private static instance: AgentExecutionStore;
-  private records: AgentExecutionRecord[] = [];
-  private listeners: Array<() => void> = [];
-
-  private constructor() {
-    this.load();
-  }
-
-  public static getInstance(): AgentExecutionStore {
-    if (!AgentExecutionStore.instance) {
-      AgentExecutionStore.instance = new AgentExecutionStore();
-    }
-    return AgentExecutionStore.instance;
-  }
-
-  private load(): void {
-    if (typeof localStorage === 'undefined') return;
-    try {
-      const raw = localStorage.getItem(EXECUTION_LOGS_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          this.records = parsed;
-        }
-      }
-    } catch (e) {
-      console.warn('Failed to load agent execution records:', e);
-      this.records = [];
-    }
-  }
-
-  private persist(): void {
-    if (typeof localStorage === 'undefined') return;
-    try {
-      const trimmed = this.records.slice(-300); // Keep last 300 records
-      localStorage.setItem(EXECUTION_LOGS_KEY, JSON.stringify(trimmed));
-      this.listeners.forEach((fn) => fn());
-    } catch (e) {
-      console.warn('Failed to persist agent execution records:', e);
-    }
-  }
-
-  public subscribe(listener: () => void): () => void {
-    this.listeners.push(listener);
-    return () => {
-      this.listeners = this.listeners.filter((l) => l !== listener);
-    };
-  }
-
-  public record(record: AgentExecutionRecord): void {
-    const idx = this.records.findIndex((r) => r.runId === record.runId && r.requestId === record.requestId && r.toolCallId === record.toolCallId);
-    if (idx >= 0) {
-      this.records[idx] = { ...this.records[idx], ...record };
-    } else {
-      this.records.unshift(record);
-    }
-    this.persist();
-  }
-
-  public getRecordsForCharacter(roleId: string): AgentExecutionRecord[] {
-    return this.records.filter((r) => r.roleId === roleId);
-  }
-
-  public getRecordByRunId(runId: string): AgentExecutionRecord | undefined {
-    return this.records.find((r) => r.runId === runId);
-  }
-
-  public clearAll(): void {
-    this.records = [];
-    this.persist();
-  }
+export const snapshot = (id: string) => live.get(id);
+function publish(id: string, value?: Live) {
+  if (value) live.set(id, value);
+  else live.delete(id);
+  watchers.forEach((fn) => fn());
 }
-
-export const agentExecutionStore = AgentExecutionStore.getInstance();
+// Persist only small metadata on its owning IndexedDB messages. No second copy of text.
+export function createRun(roleId: string, taskId: string) {
+  const run: Run = {
+    roleId,
+    runId: taskId + '-' + Date.now(),
+    startedAt: Date.now(),
+    duration: 0,
+    requests: [],
+    steps: [],
+  };
+  function request(data: any) {
+    const a = data?.apiLog;
+    const id = a?.requestId || data?.requestId || run.runId + '-' + run.requests.length;
+    if (run.requests.some((v) => v.id === id)) return;
+    const token = (x: unknown) => (typeof x === 'number' && a?.isRealTokens !== false ? x : undefined);
+    run.requests.push({
+      id,
+      input: token(a?.promptTokens),
+      output: token(a?.completionTokens),
+      total: token(a?.totalTokens),
+    });
+  }
+  async function track<T>(
+    name: ToolName,
+    text: string,
+    fn: () => Promise<T>,
+    describe: (r: T) => { state: string; metrics?: Metrics },
+  ) {
+    const startedAt = Date.now(),
+      key = run.runId + '-' + run.steps.length;
+    publish(roleId, { name, key, text });
+    let outcome: { state: string; metrics?: Metrics } = { state: '执行失败' };
+    try {
+      const value = await fn();
+      outcome = describe(value);
+      return value;
+    } finally {
+      run.steps.push({ toolCallId: key, name, startedAt, duration: Date.now() - startedAt, ...outcome });
+      if (snapshot(roleId)?.key === key) {
+        const failed = /失败|不足|超时|拒绝|中断/.test(outcome.state);
+        publish(roleId, { name, key, text: outcome.state, failed });
+        setTimeout(
+          () => {
+            if (snapshot(roleId)?.key === key) publish(roleId);
+          },
+          failed ? 3000 : 1500,
+        );
+      }
+    }
+  }
+  return { run, track, request };
+}
