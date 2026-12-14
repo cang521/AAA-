@@ -32,7 +32,6 @@ import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 
-import com.aistudio.aiphone.applock.AppLockOverlayController;
 import com.aistudio.aiphone.applock.NativeAppLimitMonitor;
 import com.aistudio.aiphone.screen.ScreenSensitivityDetector;
 import com.aistudio.aiphone.screen.ScreenViewErrorCodes;
@@ -667,7 +666,6 @@ public class AiAccessibilityService extends AccessibilityService {
         cleanupEphemeralScreenCache(this);
         refreshImePackagesIfNeeded(true);
         refreshLauncherPackagesIfNeeded(true);
-        AppLockOverlayController.getInstance(this).attach(this);
         NativeAppLimitMonitor.getInstance(this).attach();
         Log.i(TAG, "AiAccessibilityService successfully connected");
     }
@@ -700,13 +698,6 @@ public class AiAccessibilityService extends AccessibilityService {
         // Ignore IME keyboards and strictly non-leaving transient popups (e.g., volume slider/toast),
         // but NEVER ignore SystemUI Notification Shade / Recents / Launcher / PermissionController / Settings.
         if (isIgnoredTransientPackage(pkg, clsName)) {
-            return;
-        }
-
-        // Prevent flicker loop for our own non-Activity overlay views while NEVER ignoring MainActivity switches
-        if (getPackageName().equals(pkg)
-            && !isActivityClassName(clsName)
-            && AppLockOverlayController.getInstance(this).shouldIgnoreOwnPackageWindowEvent()) {
             return;
         }
 
@@ -822,9 +813,7 @@ public class AiAccessibilityService extends AccessibilityService {
             if (activeRoot != null && activeRoot.getPackageName() != null) {
                 String rootPkg = activeRoot.getPackageName().toString().trim();
                 if (!rootPkg.isEmpty()
-                    && !cachedImePackages.contains(rootPkg)
-                    && !(getPackageName().equals(rootPkg)
-                        && AppLockOverlayController.getInstance(this).shouldIgnoreOwnPackageWindowEvent())) {
+                    && !cachedImePackages.contains(rootPkg)) {
                     return rootPkg;
                 }
             }
@@ -857,11 +846,6 @@ public class AiAccessibilityService extends AccessibilityService {
         }
     }
 
-    private boolean isActivityClassName(String clsName) {
-        if (clsName == null || clsName.isEmpty()) return false;
-        String lower = clsName.toLowerCase();
-        return lower.contains("activity") || clsName.equals(getPackageName() + ".MainActivity");
-    }
 
     private boolean isIgnoredSystemUiTitle(String title) {
         if (title == null || title.isEmpty()) return false;
@@ -954,7 +938,6 @@ public class AiAccessibilityService extends AccessibilityService {
         screenshotInFlight.set(false);
         removeNoticeOverlayInternal();
         NativeAppLimitMonitor.getInstance(this).detach();
-        AppLockOverlayController.getInstance(this).detach();
         Log.w(TAG, "AiAccessibilityService interrupted");
     }
 
@@ -967,7 +950,6 @@ public class AiAccessibilityService extends AccessibilityService {
         removeNoticeOverlayInternal();
         cleanupEphemeralScreenCache(this);
         NativeAppLimitMonitor.getInstance(this).detach();
-        AppLockOverlayController.getInstance(this).detach();
         Log.i(TAG, "AiAccessibilityService destroyed");
     }
 }
