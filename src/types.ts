@@ -163,6 +163,7 @@ export type HistorySourceType = 'live' | 'archived' | 'imported';
 export type HistoryImportance = 'P0' | 'P1' | 'P2' | 'P3' | 'P4';
 
 export interface ProactiveMessageMeta {
+  trace?: {origin:string; decision:string; checks:string[]; elapsed?:number; requests:string[]};
   episodeId?: string;
   stepId?: string;
   triggerType?: string;
@@ -305,6 +306,7 @@ export interface ProactivePlanDecision {
 }
 
 export interface ChatMessage {
+  execution?: import('./lib/agent/AgentExecutionStore').Run;
   id: string;
   characterId: string;
   sender: 'user' | 'ai';
