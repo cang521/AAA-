@@ -15,7 +15,6 @@ import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
 
 import com.aistudio.aiphone.alarm.ScheduledAlarmManager;
-import com.aistudio.aiphone.applock.AppLockOverlayController;
 import com.aistudio.aiphone.applock.AppLockStore;
 import com.aistudio.aiphone.applock.NativeAppLimitMonitor;
 import com.aistudio.aiphone.media.ScreenCaptureActivity;
@@ -326,11 +325,7 @@ public final class AiCapabilityGuard {
         } else {
             int restoredAlarms = ScheduledAlarmManager.rescheduleAllOnBoot(appCtx);
             AppLockStore.clearContinuousSessionOnBoot(appCtx);
-            int remainingLocks = AppLockStore.pruneExpiredLocks(appCtx);
-            if (remainingLocks > 0 && AiAccessibilityService.isRunning()) {
-                AppLockOverlayController.getInstance(appCtx).recheckNow();
-            }
-            Log.i(TAG, "reconcileOnBoot: active, alarmsRestored=" + restoredAlarms + ", activeLocks=" + remainingLocks);
+            Log.i(TAG, "reconcileOnBoot: active, alarmsRestored=" + restoredAlarms);
         }
     }
 
@@ -373,17 +368,7 @@ public final class AiCapabilityGuard {
             Log.w(TAG, "NativeAppLimitMonitor pause failed: " + t.getMessage());
         }
 
-        try {
-            AppLockStore.clearActiveLocksOnMasterPause(appCtx);
-        } catch (Throwable t) {
-            Log.w(TAG, "clearActiveLocksOnMasterPause failed: " + t.getMessage());
-        }
-
-        try {
-            AppLockOverlayController.getInstance(appCtx).forceDismissForMasterPause();
-        } catch (Throwable t) {
-            Log.w(TAG, "forceDismissForMasterPause failed: " + t.getMessage());
-        }
+        com.aistudio.aiphone.applock.SceneSession.stop();
 
         try {
             ScreenCaptureService.forceStopAndRelease(appCtx);
@@ -447,7 +432,6 @@ public final class AiCapabilityGuard {
 
         try {
             NativeAppLimitMonitor.getInstance(appCtx).recheckNow();
-            AppLockOverlayController.getInstance(appCtx).recheckNow();
         } catch (Throwable t) {
             Log.w(TAG, "monitor recheck after unpause failed: " + t.getMessage());
         }
