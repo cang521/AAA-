@@ -1,3 +1,4 @@
+import { restoredImageChat, getImageDraft, discardImageDraft } from './lib/chatImagePicker';
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
@@ -133,6 +134,29 @@ export function App() {
 
   const activeAppIdRef = useRef<string | null>(activeAppId);
   activeAppIdRef.current = activeAppId;
+
+  // Retain only the destination, never the chat UI, while the password gate is shown.
+  const lastPrivateChat = useRef<string | null>(restoredImageChat ?? null);
+  const restoreAfterUnlock = useRef(Boolean(restoredImageChat));
+  React.useLayoutEffect(() => {
+    if (securityStatus === 'LOCKED') {
+      restoreAfterUnlock.current = true;
+      return;
+    }
+    if (securityStatus !== 'UNLOCKED' || !restoreAfterUnlock.current) return;
+    restoreAfterUnlock.current = false;
+    const chat = lastPrivateChat.current;
+    if (!chat || !getImageDraft(chat) || pendingNavigation || pendingWechatChatId) return;
+    if (!activeAppId && chat !== restoredImageChat) return;
+    if (!characters.some(c => c.id === chat)) {
+      discardImageDraft(chat);
+      return;
+    }
+    if (!activeAppId || activeAppId === 'wechat') {
+      setActiveAppId('wechat');
+      setPendingWechatChatId(chat);
+    }
+  }, [securityStatus, pendingNavigation, pendingWechatChatId, characters, activeAppId]);
 
   // Startup Security State Machine Resolution
   useEffect(() => {
@@ -804,6 +828,7 @@ export function App() {
                 permissions={permissions}
                 apiConfig={currentEngineConfig}
                 worldBooks={worldBooks}
+                onPrivateChatChange={id => { lastPrivateChat.current = id; }}
                 pendingChatId={pendingWechatChatId}
                 onConsumePendingChatId={() => setPendingWechatChatId(null)}
                 onUpdateCharacters={updateCharacters}
