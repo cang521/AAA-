@@ -629,3 +629,20 @@ export async function recallArchivedHistory(
     return { recalledText: '', matchedCount: 0, durationMs: Date.now() - startTime };
   }
 }
+
+// Archive is a replica. Only return matching live IDs, never resurrect deletions.
+export async function verifiedArchiveIds(characterId: string, rows: ChatMessage[]) {
+  const db = await getArchiveDb();
+  const store = db.transaction(STORE_ARCHIVES, 'readonly').objectStore(STORE_ARCHIVES);
+  const ids = new Set<string>();
+  await Promise.all(rows.map(row => new Promise<void>((resolve,reject) => {
+    const req = store.get(row.id);
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const old = req.result;
+      if (old?.characterId === characterId && old.text === row.text && old.sender === row.sender) ids.add(row.id);
+      resolve();
+    };
+  })));
+  return ids;
+}
