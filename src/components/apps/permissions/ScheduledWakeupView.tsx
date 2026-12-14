@@ -39,7 +39,6 @@ const ACTION_LABELS: Record<ScheduledWakeupActionType, string> = {
   send_notification: '发送系统状态栏通知',
   run_background_care: '触发后台状态评估',
   open_applet_page: '打开小手机指定页面',
-  unlock_app_lock: '到期解锁应用锁',
 };
 
 export const ScheduledWakeupView: React.FC<ScheduledWakeupViewProps> = ({ onBack }) => {
