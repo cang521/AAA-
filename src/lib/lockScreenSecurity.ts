@@ -343,6 +343,7 @@ export class LockScreenSecurityService {
    * Mark as successfully unlocked by user
    */
   public markUnlocked() {
+    this.lastBackgroundTime = 0;
     this.sessionUnlocked = true;
     this.failedAttempts = 0;
     this.cooldownUntil = 0;
@@ -383,16 +384,18 @@ export class LockScreenSecurityService {
     if (!this.config.isLockEnabled) return false;
     if (!this.sessionUnlocked) return true;
 
-    const lastBg = localStorage.getItem(STORAGE_KEY_BG_TIME) || String(this.lastBackgroundTime);
-    if (lastBg && Number(lastBg) > 0) {
-      const elapsed = Date.now() - Number(lastBg);
-      if (elapsed >= this.config.autoLockTimeoutMs) {
-        this.sessionUnlocked = false;
-        try {
-          sessionStorage.removeItem(SESSION_KEY_UNLOCKED);
-        } catch {}
-        return true;
-      }
+    // Consume each background interval once. A second resume event must not
+    // count time spent editing in the foreground against the next picker.
+    let start = this.lastBackgroundTime;
+    this.lastBackgroundTime = 0;
+    try {
+      if (!start) start = Number(localStorage.getItem(STORAGE_KEY_BG_TIME));
+      localStorage.removeItem(STORAGE_KEY_BG_TIME);
+    } catch {}
+    if (start > 0 && Date.now() - start >= this.config.autoLockTimeoutMs) {
+      this.sessionUnlocked = false;
+      try { sessionStorage.removeItem(SESSION_KEY_UNLOCKED); } catch {}
+      return true;
     }
     return false;
   }
