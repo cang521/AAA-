@@ -34,6 +34,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(DiagnosticsPlugin.class);
         registerPlugin(NativeFileExportPlugin.class);
         registerPlugin(NativeChatSafetyPlugin.class);
+        registerPlugin(ChatImagePickerPlugin.class);
         super.onCreate(savedInstanceState);
 
         com.aistudio.aiphone.services.AiAccessibilityService.cleanupEphemeralScreenCache(this);
