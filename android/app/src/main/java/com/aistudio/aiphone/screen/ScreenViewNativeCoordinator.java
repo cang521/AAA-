@@ -5,8 +5,8 @@ import android.os.Build;
 import android.util.Base64;
 import android.util.Log;
 
-import com.aistudio.aiphone.applock.AppLockOverlayController;
 import com.aistudio.aiphone.applock.AppLockStore;
+import com.aistudio.aiphone.applock.SceneSession;
 import com.aistudio.aiphone.proactive.ProactiveBackgroundStore;
 import com.aistudio.aiphone.services.AiAccessibilityService;
 
@@ -286,6 +286,8 @@ public final class ScreenViewNativeCoordinator {
         }
 
         String latestFgPkg = AiAccessibilityService.getLatestForegroundPackage();
+        if (!SceneSession.allows(context,latestFgPkg,"allowScreen") || !SceneSession.allows(context,latestFgPkg,"allowNotification"))
+            return finishError(context,res,startedAt,perm,ScreenViewErrorCodes.PERMISSION_DENIED,"当前场景禁止查看或通知");
         res.foregroundPackage = latestFgPkg;
         res.packageName = latestFgPkg;
 
@@ -341,21 +343,20 @@ public final class ScreenViewNativeCoordinator {
         res.noticeChannel = notice.channelType;
         res.noticeChannelId = notice.channelId;
 
-        // Wait 1500ms so user genuinely sees the heads-up notification, then retract heads-up & hide own overlays before capture
+        // Wait 1500ms so user genuinely sees the heads-up notification, then retract heads-up before capture
         AiAccessibilityService.SingleCaptureResult cap;
-        boolean suspendedOverlay = false;
         try {
             Thread.sleep(PRE_CAPTURE_NOTICE_DISPLAY_MS);
             ScreenViewNoticeManager.retractHeadsUpBeforeCapture(context, res.viewerAiId);
-            suspendedOverlay = AppLockOverlayController.getInstance(context).temporarilySuspendForScreenCapture();
             Thread.sleep(POST_RETRACT_SETTLE_MS);
+            if (!latestFgPkg.equals(AiAccessibilityService.resolveCurrentVisibleAppPackage(context))
+                || !SceneSession.allows(context,latestFgPkg,"allowScreen"))
+                return finishError(context,res,startedAt,perm,ScreenViewErrorCodes.PERMISSION_DENIED,"场景已变化，取消查看");
             cap = AiAccessibilityService.captureSingleFrameBlocking(9_000L);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             ScreenViewNoticeManager.cancelViewingNotice(context, res.viewerAiId);
             return finishError(context, res, startedAt, perm, ScreenViewErrorCodes.CAPTURE_FAILED, "查看提示等待被中断");
-        } finally {
-            AppLockOverlayController.getInstance(context).resumeAfterScreenCapture(suspendedOverlay);
         }
 
         if (!cap.foregroundPackage.isEmpty()) {
