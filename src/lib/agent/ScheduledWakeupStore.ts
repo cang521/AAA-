@@ -25,7 +25,6 @@ export type ScheduledWakeupActionType =
   | 'send_chat_message'
   | 'send_notification'
   | 'run_background_care'
-  | 'unlock_app_lock'
   | 'open_applet_page';
 
 export interface ScheduledWakeupTask {
@@ -41,7 +40,6 @@ export interface ScheduledWakeupTask {
   repeatDaily: boolean;
   actionType: ScheduledWakeupActionType;
   targetAppId?: string;
-  lockId?: string;
   enabled: boolean;
   degraded?: boolean;
   exactAlarmGranted?: boolean;
@@ -119,7 +117,7 @@ class ScheduledWakeupStore {
               triggerAtMs: updated.triggerAtMs,
               repeatDaily: true,
               actionType: updated.actionType,
-              payloadJson: JSON.stringify({ targetAppId: updated.targetAppId, lockId: updated.lockId }),
+              payloadJson: JSON.stringify({ targetAppId: updated.targetAppId }),
               enabled: true,
             },
             { caller: 'user_ui' }
@@ -143,7 +141,7 @@ class ScheduledWakeupStore {
             triggerAtMs: task.triggerAtMs,
             repeatDaily: task.repeatDaily,
             actionType: task.actionType,
-            payloadJson: JSON.stringify({ targetAppId: task.targetAppId, lockId: task.lockId }),
+            payloadJson: JSON.stringify({ targetAppId: task.targetAppId }),
             enabled: true,
           },
           { caller: 'user_ui' }
@@ -163,7 +161,12 @@ class ScheduledWakeupStore {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return [];
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
+      if (!Array.isArray(parsed)) return [];
+      const tasks = parsed.filter(task => task?.actionType !== 'unlock_app_lock');
+      if (tasks.length !== parsed.length) {
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks)); } catch { /* read-only */ }
+      }
+      return tasks;
     } catch {
       return [];
     }
@@ -234,7 +237,6 @@ class ScheduledWakeupStore {
     repeatDaily?: boolean;
     actionType: ScheduledWakeupActionType;
     targetAppId?: string;
-    lockId?: string;
     caller?: BridgeCallerRole;
   }): Promise<{ task: ScheduledWakeupTask; nativeMessage?: string }> {
     const caller: BridgeCallerRole = input.caller || 'user_ui';
@@ -250,7 +252,6 @@ class ScheduledWakeupStore {
       repeatDaily: Boolean(input.repeatDaily),
       actionType: input.actionType,
       targetAppId: input.targetAppId,
-      lockId: input.lockId,
       enabled: true,
       createdAt: Date.now(),
     };
@@ -273,7 +274,6 @@ class ScheduledWakeupStore {
           actionType: task.actionType,
           payloadJson: JSON.stringify({
             targetAppId: task.targetAppId,
-            lockId: task.lockId,
           }),
           enabled: true,
         },
@@ -333,7 +333,7 @@ class ScheduledWakeupStore {
             triggerAtMs: current.triggerAtMs,
             repeatDaily: current.repeatDaily,
             actionType: current.actionType,
-            payloadJson: JSON.stringify({ targetAppId: current.targetAppId, lockId: current.lockId }),
+            payloadJson: JSON.stringify({ targetAppId: current.targetAppId }),
             enabled: true,
           },
           { caller }
@@ -404,7 +404,7 @@ class ScheduledWakeupStore {
         if (task.lastFiredAt && Math.abs(task.lastFiredAt - now) < 60_000) continue;
 
         // Skip if paused (do not execute or backfill; advance repeatDaily or expire one-time cleanly)
-        if (aiCapabilityGuard.isPaused() && task.actionType !== 'unlock_app_lock') {
+        if (aiCapabilityGuard.isPaused()) {
           const skipped = { ...task, lastResult: '已开启「今天别打扰我」，已跳过（不补发）' };
           if (task.repeatDaily) {
             let nextTrigger = task.triggerAtMs;
@@ -441,7 +441,7 @@ class ScheduledWakeupStore {
                 triggerAtMs: updated.triggerAtMs,
                 repeatDaily: true,
                 actionType: updated.actionType,
-                payloadJson: JSON.stringify({ targetAppId: updated.targetAppId, lockId: updated.lockId }),
+                payloadJson: JSON.stringify({ targetAppId: updated.targetAppId }),
                 enabled: true,
               },
               { caller: 'user_ui' }
@@ -521,8 +521,6 @@ class ScheduledWakeupStore {
         contextSummary: `定时唤醒【${ev.title}】`,
         notifySystem: false,
       });
-    } else if (ev.actionType === 'unlock_app_lock' && typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('app_lock_expired_alarm', { detail: { alarmId: ev.alarmId } }));
     }
 
     activityLogger.log({
@@ -538,29 +536,6 @@ class ScheduledWakeupStore {
   }
 
   public async executeWakeupTask(task: ScheduledWakeupTask): Promise<string> {
-    // 1. Expired lock cleanup must ALWAYS run regardless of DND
-    if (task.actionType === 'unlock_app_lock') {
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent('app_lock_expired_alarm', {
-            detail: { alarmId: task.id, lockId: task.lockId },
-          })
-        );
-      }
-      activityLogger.log({
-        aiId: task.aiId,
-        aiName: task.aiName,
-        eventType: 'ACTION_REQUEST',
-        requestedAction: `解锁超时应用锁【${task.title}】`,
-        trigger: '定时唤醒到期解锁',
-        permissionResult: 'ALLOW',
-        executionResult: 'SUCCESS',
-        metadata: { actionId: 'scheduled_alarm_wake', taskId: task.id },
-      });
-      return '已执行到期自动解锁';
-    }
-
-    // 2. Unified Pause Guard Check
     const guard = aiCapabilityGuard.canExecute('scheduled_alarm_wake');
     if (!guard.allowed) {
       const reason = guard.reason || '今天别打扰我总暂停开关开启，跳过定时唤醒';

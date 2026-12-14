@@ -1,10 +1,11 @@
+import { assignedScene, effective, limits } from './ScenePolicy';
 /**
  * AppTimeLimitStore.ts
  *
- * Persistent store for AI timed app limits & active timed locks:
+ * Persistent store for AI timed app limit settings:
  * - Stored in localStorage (`mobile_ai_app_time_limits_v1`)
  * - Single authoritative target app list read directly from `phone_app_usage_monitoring_config_v1` (`monitoredPackages`)
- * - Two-way sync with Android native `AppLockStore.java` / `NativeAppLimitMonitor.java`
+ * - Sync settings to Android native `AppLockStore.java` / `NativeAppLimitMonitor.java`
  * - Handles character deletion/rename gracefully without leaving orphaned locks
  */
 
@@ -23,28 +24,9 @@ export interface AppTimeLimitGlobalRule {
   graceSeconds: number;
   lockDurationMinutes: number;
   earlyUnlockAllowed: boolean;
-  emergencyExitEnabled: boolean;
-  emergencyPin?: string;
 }
 
-/**
- * Runtime lock specification passed to lock activation / preview.
- */
-export interface AppTimeLimitRule {
-  id: string;
-  packageName: string;
-  appName: string;
-  iconDataUrl?: string;
-  thresholdMinutes: number;
-  graceSeconds: number;
-  lockDurationMinutes: number;
-  earlyUnlockAllowed: boolean;
-  emergencyExitEnabled: boolean;
-  emergencyPin?: string;
-  enabled: boolean;
-}
-
-export interface ActiveAppLock {
+export interface LockPreview {
   lockId: string;
   targetPackage: string;
   targetAppName: string;
@@ -56,9 +38,7 @@ export interface ActiveAppLock {
   lockEndTime: number;
   introPlayed: boolean;
   earlyUnlockAllowed: boolean;
-  emergencyExitEnabled: boolean;
-  emergencyPin?: string;
-  isVisualTest?: boolean;
+  timedTest?: boolean;
   visualTestMode?: 'lock' | 'unlock';
 }
 
@@ -70,7 +50,6 @@ export interface AppTimeLimitConfig {
 
 interface PersistedState {
   config: AppTimeLimitConfig;
-  activeLocks: ActiveAppLock[];
 }
 
 type Listener = (state: PersistedState) => void;
@@ -78,11 +57,9 @@ type UsageConfigListener = (cfg: AppUsageMonitoringConfig) => void;
 
 const DEFAULT_GLOBAL_RULE: AppTimeLimitGlobalRule = {
   thresholdMinutes: 30,
-  graceSeconds: 45,
+  graceSeconds: 300,
   lockDurationMinutes: 15,
   earlyUnlockAllowed: true,
-  emergencyExitEnabled: true,
-  emergencyPin: '',
 };
 
 const DEFAULT_CONFIG: AppTimeLimitConfig = {
@@ -185,16 +162,9 @@ class AppTimeLimitStore {
 
   private constructor() {
     this.state = this.readFromStorage();
-    this.pruneExpiredLocks(false);
     this.bindDependencySyncListeners();
     aiCapabilityGuard.registerLifecycleHooks({
       onPauseImmediate: () => {
-        const hadRealLocks = this.state.activeLocks.some((l) => !l.isVisualTest);
-        if (hadRealLocks) {
-          this.state.activeLocks = this.state.activeLocks.filter((l) => Boolean(l.isVisualTest));
-          this.persist();
-          this.notify();
-        }
         void this.syncToNative();
       },
       onUnpauseRecalculate: () => {
@@ -222,11 +192,9 @@ class AppTimeLimitStore {
     const src = raw && typeof raw === 'object' ? raw : {};
     return {
       thresholdMinutes: Math.max(1, Math.min(720, Math.round(Number(src.thresholdMinutes) || 30))),
-      graceSeconds: Math.max(10, Math.min(600, Math.round(Number(src.graceSeconds) || 45))),
+      graceSeconds: Math.max(10, Math.min(600, Math.round(Number(src.graceSeconds) || 300))),
       lockDurationMinutes: Math.max(1, Math.min(720, Math.round(Number(src.lockDurationMinutes) || 15))),
       earlyUnlockAllowed: src.earlyUnlockAllowed !== false,
-      emergencyExitEnabled: src.emergencyExitEnabled !== false,
-      emergencyPin: typeof src.emergencyPin === 'string' ? src.emergencyPin.trim() : '',
     };
   }
 
@@ -235,36 +203,40 @@ class AppTimeLimitStore {
       if (typeof localStorage === 'undefined') {
         return {
           config: { ...DEFAULT_CONFIG, globalRule: { ...DEFAULT_GLOBAL_RULE } },
-          activeLocks: [],
         };
       }
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) {
         return {
           config: { ...DEFAULT_CONFIG, globalRule: { ...DEFAULT_GLOBAL_RULE } },
-          activeLocks: [],
         };
       }
       const parsed = JSON.parse(raw);
       const cfg = parsed?.config || {};
       const legacyFirstRule = Array.isArray(cfg.rules) && cfg.rules.length > 0 ? cfg.rules[0] : null;
       const globalRule = this.sanitizeGlobalRule(cfg.globalRule || legacyFirstRule);
+      if (!parsed.sceneVersion && globalRule.graceSeconds === 45) globalRule.graceSeconds = 300;
       const allowedAiIds = Array.isArray(cfg.allowedAiIds)
         ? cfg.allowedAiIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
         : [];
-      const activeLocks = Array.isArray(parsed?.activeLocks) ? parsed.activeLocks : [];
+      // Retain settings only. Never restore a lock from an older installation.
+      if (parsed?.activeLocks !== undefined || cfg.globalRule?.emergencyPin !== undefined) {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify({
+            sceneVersion: 1, config: {enabled: cfg.enabled !== false, allowedAiIds, globalRule},
+          }));
+        } catch { /* Storage may be read-only. The runtime still discards old locks. */ }
+      }
       return {
         config: {
           enabled: cfg.enabled !== false,
           allowedAiIds,
           globalRule,
         },
-        activeLocks,
       };
     } catch {
       return {
         config: { ...DEFAULT_CONFIG, globalRule: { ...DEFAULT_GLOBAL_RULE } },
-        activeLocks: [],
       };
     }
   }
@@ -272,7 +244,7 @@ class AppTimeLimitStore {
   private persist(): void {
     try {
       if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(this.state));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({...this.state, sceneVersion: 1}));
       }
     } catch {
       // ignore quota errors
@@ -305,7 +277,6 @@ class AppTimeLimitStore {
         allowedAiIds: [...this.state.config.allowedAiIds],
         globalRule: { ...this.state.config.globalRule },
       },
-      activeLocks: this.state.activeLocks.map((l) => ({ ...l })),
     };
   }
 
@@ -317,35 +288,8 @@ class AppTimeLimitStore {
     return { ...this.state.config.globalRule };
   }
 
-  public buildRuntimeRule(packageName: string, appName?: string): AppTimeLimitRule {
-    const gr = this.state.config.globalRule;
-    const pkg = packageName.trim();
-    return {
-      id: 'global_rule',
-      packageName: pkg,
-      appName: (appName || '').trim() || pkg,
-      thresholdMinutes: gr.thresholdMinutes,
-      graceSeconds: gr.graceSeconds,
-      lockDurationMinutes: gr.lockDurationMinutes,
-      earlyUnlockAllowed: gr.earlyUnlockAllowed,
-      emergencyExitEnabled: gr.emergencyExitEnabled,
-      emergencyPin: gr.emergencyPin || '',
-      enabled: this.state.config.enabled,
-    };
-  }
-
   public getMonitoredPackages(): string[] {
     return getAppUsageMonitoringConfig().monitoredPackages;
-  }
-
-  public getActiveLocks(): ActiveAppLock[] {
-    this.pruneExpiredLocks(false);
-    return this.state.activeLocks.map((l) => ({ ...l }));
-  }
-
-  public getActiveLockByPackage(packageName: string): ActiveAppLock | undefined {
-    this.pruneExpiredLocks(false);
-    return this.state.activeLocks.find((l) => l.targetPackage === packageName);
   }
 
   public async setMasterEnabled(enabled: boolean): Promise<void> {
@@ -379,66 +323,6 @@ class AppTimeLimitStore {
     return { ...this.state.config.globalRule };
   }
 
-  public async upsertActiveLock(lock: ActiveAppLock): Promise<void> {
-    if (aiCapabilityGuard.isPaused() && !lock.isVisualTest) {
-      return;
-    }
-    this.pruneExpiredLocks(false);
-    this.state.activeLocks = [
-      ...this.state.activeLocks.filter(
-        (l) => l.lockId !== lock.lockId && l.targetPackage !== lock.targetPackage
-      ),
-      lock,
-    ];
-    this.persist();
-    this.notify();
-    await androidPermissionBridgeClient.activateNativeAppLock(lock);
-  }
-
-  public markLockIntroPlayed(lockId: string): void {
-    let changed = false;
-    this.state.activeLocks = this.state.activeLocks.map((l) => {
-      if (l.lockId === lockId && !l.introPlayed) {
-        changed = true;
-        return { ...l, introPlayed: true };
-      }
-      return l;
-    });
-    if (changed) {
-      this.persist();
-      this.notify();
-      void this.syncToNative();
-    }
-  }
-
-  public async removeActiveLock(lockId: string, withAnimation = true): Promise<void> {
-    const target = this.state.activeLocks.find((l) => l.lockId === lockId);
-    this.state.activeLocks = this.state.activeLocks.filter((l) => l.lockId !== lockId);
-    this.persist();
-    this.notify();
-    await androidPermissionBridgeClient.clearNativeAppLock({
-      lockId,
-      packageName: target?.targetPackage,
-      withAnimation,
-    });
-  }
-
-  public pruneExpiredLocks(syncIfChanged = true): ActiveAppLock[] {
-    const now = Date.now();
-    const expired = this.state.activeLocks.filter((l) => l.lockEndTime <= now);
-    if (expired.length === 0) return [];
-    this.state.activeLocks = this.state.activeLocks.filter((l) => l.lockEndTime > now);
-    this.persist();
-    this.notify();
-    if (syncIfChanged) {
-      void this.syncToNative();
-    }
-    return expired;
-  }
-
-  /**
-   * Reconcile character deletions or renames without leaving orphaned locks or stale names.
-   */
   public syncWithCharacters(characters: AiCharacter[]): void {
     if (!Array.isArray(characters)) return;
     const map = new Map(characters.map((c) => [c.id, c]));
@@ -450,23 +334,7 @@ class AppTimeLimitStore {
       dirty = true;
     }
 
-    const updatedLocks: ActiveAppLock[] = [];
-    for (const lock of this.state.activeLocks) {
-      const char = map.get(lock.aiId);
-      if (!char) {
-        dirty = true;
-        void androidPermissionBridgeClient.clearNativeAppLock({ lockId: lock.lockId, withAnimation: false });
-        continue;
-      }
-      if (char.name !== lock.aiName) {
-        dirty = true;
-        updatedLocks.push({ ...lock, aiName: char.name });
-      } else {
-        updatedLocks.push(lock);
-      }
-    }
     if (dirty) {
-      this.state.activeLocks = updatedLocks;
       this.persist();
       this.notify();
     }
@@ -484,7 +352,6 @@ class AppTimeLimitStore {
   }
 
   public async syncToNative(): Promise<void> {
-    this.pruneExpiredLocks(false);
     try {
       const usageCfg = getAppUsageMonitoringConfig();
       const characters = loadCharacters();
@@ -505,13 +372,21 @@ class AppTimeLimitStore {
           personaSummary: (ch.persona || ch.personality || '').slice(0, 320),
           relationship: (ch.relationship || '').slice(0, 80),
           modelName: ch.modelConfig?.modelName || '',
+          permissions: aiCfg?.permissions || {},
           appTimeLimitPermission: rawLevel,
           exists: true,
           inAllowedList,
         };
       });
 
+      const rules = permissionManager.getAllSceneRules();
+      const packageRules = Object.fromEntries(usageCfg.monitoredPackages.map(pkg => {
+        const rule = effective(rules[assignedScene(pkg, rules)]);
+        const { packages, ...policy } = rule;
+        return [pkg, { ...policy, ...limits(rule, this.state.config.globalRule) }];
+      }));
       const nativeConfig = {
+        packageRules,
         monitoringEnabled: usageCfg.enabled !== false,
         appLimitEnabled: this.state.config.enabled !== false,
         enabled: this.state.config.enabled !== false,
@@ -520,8 +395,6 @@ class AppTimeLimitStore {
         graceSeconds: this.state.config.globalRule.graceSeconds,
         lockDurationMinutes: this.state.config.globalRule.lockDurationMinutes,
         earlyUnlockAllowed: this.state.config.globalRule.earlyUnlockAllowed,
-        emergencyExitEnabled: this.state.config.globalRule.emergencyExitEnabled,
-        emergencyPin: this.state.config.globalRule.emergencyPin || '',
         allowedAiIds: this.state.config.allowedAiIds,
         aiManagers,
         userName: (userProfile?.name || '').trim() || '你',
@@ -539,12 +412,7 @@ class AppTimeLimitStore {
         updatedAt: Date.now(),
       };
 
-      const nativeLocks = this.state.activeLocks.filter((l) => !l.isVisualTest);
-
-      await androidPermissionBridgeClient.syncAppLockState(
-        JSON.stringify(nativeConfig),
-        JSON.stringify(nativeLocks)
-      );
+      await androidPermissionBridgeClient.syncAppLockState(JSON.stringify(nativeConfig));
     } catch {
       // non-fatal on web preview
     }
@@ -552,3 +420,5 @@ class AppTimeLimitStore {
 }
 
 export const appTimeLimitStore = AppTimeLimitStore.getInstance();
+
+permissionManager.subscribe(() => { void appTimeLimitStore.syncToNative(); });

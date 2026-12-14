@@ -1,3 +1,4 @@
+import { sceneAllows } from './ScenePolicy';
 /**
  * ActionExecutor - Action Execution Engine (Phase 1)
  *
@@ -19,8 +20,6 @@ import { androidPermissionBridgeClient } from './AndroidPermissionBridgeClient';
 import { askPromptBridge } from './askPromptBridge';
 import { screenViewPipeline } from './ScreenViewPipeline';
 import { navigationExecutor, NavigationTarget } from './NavigationExecutor';
-import { appTimeLimitStore } from './AppTimeLimitStore';
-import { appLockManager } from './AppLockManager';
 import { loadCharacters } from '../storage';
 
 export interface ActionRequest {
@@ -126,10 +125,11 @@ class ActionExecutor {
     }
 
     // 3. Tier 3: Scene Rules Check
-    const currentScene = permissionManager.getCurrentScene();
+    const fg = androidPermissionBridgeClient.isNativeAndroid() ? await androidPermissionBridgeClient.getForegroundAppStatus() : null;
+    const currentScene = fg ? permissionManager.resolveScene(fg.packageName || '') : permissionManager.getCurrentScene();
     const sceneRule = permissionManager.getSceneRule(currentScene);
 
-    if (actionId === 'screen_view' && !sceneRule.allowScreen) {
+    if (!sceneAllows(sceneRule, actionId)) {
       activityLogger.log({
         aiId,
         aiName,
@@ -138,32 +138,13 @@ class ActionExecutor {
         trigger,
         permissionResult: 'DENY',
         executionResult: 'REJECTED',
-        failureReason: `当前处于【${sceneRule.sceneName}】场景，场景规则禁止查看屏幕`,
+        failureReason: `当前处于【${sceneRule.sceneName}】场景，场景规则禁止此操作`,
         metadata: { currentScene },
       });
       return {
         success: false,
         blockedByTier: 'SCENE_RULE',
-        message: `当前场景禁止查看屏幕。`,
-      };
-    }
-
-    if (actionId === 'proactive_chat' && !sceneRule.allowProactiveMessage) {
-      activityLogger.log({
-        aiId,
-        aiName,
-        eventType: 'ACTION_REQUEST',
-        requestedAction: actionName,
-        trigger,
-        permissionResult: 'DENY',
-        executionResult: 'REJECTED',
-        failureReason: `当前处于【${sceneRule.sceneName}】场景，场景规则禁止主动发送消息`,
-        metadata: { currentScene },
-      });
-      return {
-        success: false,
-        blockedByTier: 'SCENE_RULE',
-        message: `当前场景禁止主动发消息。`,
+        message: actionId==='app_time_limit' ? '限时锁定仅由原生计时器在提醒和宽限期后触发' : '当前场景禁止此操作',
       };
     }
 
@@ -290,30 +271,6 @@ class ActionExecutor {
           };
         }
         executionMessage = `已完成单次屏幕查看：${(result.primaryContent || result.description || '').slice(0, 60)}`;
-      } else if (actionId === 'app_time_limit') {
-        const monitored = appTimeLimitStore.getMonitoredPackages();
-        const pkg = String(payload?.packageName || '').trim() || monitored[0] || '';
-        if (!pkg) {
-          throw new Error('尚未在「应用使用监测」中勾选需要限时管控的目标应用');
-        }
-        if (monitored.length > 0 && !monitored.includes(pkg)) {
-          throw new Error(`应用【${pkg}】不在「应用使用监测」已勾选名单中`);
-        }
-        const rule = appTimeLimitStore.buildRuntimeRule(pkg, String(payload?.appName || pkg));
-        const ai = loadCharacters().find((c) => c.id === aiId) || {
-          id: aiId,
-          name: aiName,
-          avatar: '',
-          wxid: aiId,
-          persona: '',
-        };
-        const lock = await appLockManager.activateLockNow(
-          rule,
-          ai as any,
-          Number(payload?.continuousMinutes) || rule.thresholdMinutes,
-          true
-        );
-        executionMessage = `已激活【${lock.targetAppName}】限时锁定（${rule.lockDurationMinutes} 分钟）`;
       } else {
         const notImplementedMessage = `动作【${actionName || actionId}】尚未接入真实执行器`;
         activityLogger.log({

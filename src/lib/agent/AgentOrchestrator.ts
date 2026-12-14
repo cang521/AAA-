@@ -1,3 +1,4 @@
+import { sceneAllows } from './ScenePolicy';
 import {
   AgentEvent,
   ActionCandidate,
@@ -251,9 +252,9 @@ class AgentOrchestrator {
     let tier3Passed = true;
     let tier3Detail = `当前场景 [${sceneRule.sceneName}] 允许该动作`;
 
-    if (candidate.actionType === 'proactive_chat' && !sceneRule.allowProactiveMessage) {
+    if (!sceneAllows(sceneRule, candidate.actionType)) {
       tier3Passed = false;
-      tier3Detail = `当前场景 [${sceneRule.sceneName}] 场景规则禁止主动发送消息`;
+      tier3Detail = `当前场景 [${sceneRule.sceneName}] 场景规则禁止此操作`;
     } else if (candidate.actionType === 'screen_view' && !sceneRule.allowScreen) {
       tier3Passed = false;
       tier3Detail = `当前场景 [${sceneRule.sceneName}] 场景规则禁止查看屏幕`;
