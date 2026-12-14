@@ -1,0 +1,67 @@
+.ice-live {
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  padding: 3px;
+  background: transparent;
+}
+.ice-status,
+.ice-detail {
+  color: #285574;
+  background: linear-gradient(155deg, #ffffffed, #eaf8fffa);
+  border: 1px solid #cde8f5;
+  box-shadow: 0 3px 12px #008fd315;
+}
+.ice-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 3px 14px;
+  border-radius: 19px;
+  font-size: 13px;
+  max-width: 96%;
+}
+.ice-detail {
+  margin: 8px 0 0;
+  border-radius: 14px;
+  padding: 12px;
+  font-size: 13px;
+  line-height: 1.85;
+  overflow-wrap: anywhere;
+}
+.ice-detail summary,
+.ice-link {
+  cursor: pointer;
+  color: #00629b;
+}
+.ice-detail details {
+  border-top: 1px solid #d5edf8;
+  padding: 5px 0;
+}
+.ice-link {
+  margin: 0 8px 0 0;
+  text-decoration: underline;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ice-status {
+    animation: ice-in 0.2s ease-out;
+  }
+  .ice-status svg {
+    animation: ice-wave 1.6s ease-in-out infinite;
+  }
+  @keyframes ice-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  @keyframes ice-wave {
+    50% {
+      transform: translateX(2px);
+      opacity: 0.7;
+    }
+  }
+}
