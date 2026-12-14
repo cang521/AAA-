@@ -127,6 +127,10 @@
             android:foregroundServiceType="mediaProjection" />
 
         <activity
+            android:name=".applock.SceneBreakActivity" android:exported="false"
+            android:taskAffinity="com.aistudio.aiphone.breakpage" android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+        <activity
             android:name=".media.ScreenCaptureActivity"
             android:exported="false"
             android:excludeFromRecents="true"

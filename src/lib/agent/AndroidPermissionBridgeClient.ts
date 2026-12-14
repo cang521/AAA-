@@ -146,6 +146,7 @@ export interface InstalledAppsListResult {
 }
 
 export interface AndroidPermissionBridgePlugin {
+  requestSceneUnlock(options: {aiId: string; request: string}): Promise<{success:boolean}>;
   setAiPermissionsPaused(options: {
     paused: boolean;
     reason?: string;
@@ -226,36 +227,25 @@ export interface AndroidPermissionBridgePlugin {
   cancelNativeAlarm(options: { alarmId: string }): Promise<{ success: boolean; message?: string }>;
   getNativeAlarmDiagnostics(): Promise<NativeAlarmDiagnostics>;
   consumeFiredNativeAlarms(): Promise<{ events: NativeFiredAlarmEvent[] }>;
-  syncAppLockState(options: { configJson: string; activeLocksJson: string }): Promise<{
+  syncAppLockState(options: { configJson: string }): Promise<{
     success: boolean;
     activeCount?: number;
-    canOverlay?: boolean;
-    message?: string;
-  }>;
-  activateNativeAppLock(options: NativeAppLockPayload): Promise<{
-    success: boolean;
-    canOverlay?: boolean;
-    showing?: boolean;
     message?: string;
   }>;
   showVisualTestAppLock(options: NativeAppLockPayload): Promise<{
     success: boolean;
-    canOverlay?: boolean;
     showing?: boolean;
     message?: string;
   }>;
   simulateNativeAppLimitThreshold(options: {
+    aiId?: string;
+    aiName?: string;
     preferredPackage?: string;
     preferredAppName?: string;
   }): Promise<SimulateAppLimitResult>;
   respondToNativeAppLockAsk(options: {
     askId: string;
     decision: 'ALLOW' | 'DENY';
-  }): Promise<{ success: boolean; message?: string }>;
-  clearNativeAppLock(options: {
-    lockId?: string;
-    packageName?: string;
-    withAnimation?: boolean;
   }): Promise<{ success: boolean; message?: string }>;
   getNativeAppLockStatus(): Promise<NativeAppLockDiagnostics>;
   vibrateDevice(options: { durationMs: number; caller?: BridgeCallerRole }): Promise<{ success: boolean; message?: string }>;
@@ -277,9 +267,6 @@ export interface NativeAppLockPayload {
   lockEndTime: number;
   introPlayed?: boolean;
   earlyUnlockAllowed?: boolean;
-  emergencyExitEnabled?: boolean;
-  emergencyPin?: string;
-  isVisualTest?: boolean;
   visualTestMode?: 'lock' | 'unlock';
 }
 
@@ -315,18 +302,9 @@ export interface AppLimitAskEventPayload {
 
 export interface NativeAppLockDiagnostics {
   isNativeAndroid: boolean;
-  canDisplayOverlay: boolean;
   accessibilityRunning: boolean;
-  overlayGranted: boolean;
-  isShowingOverlay: boolean;
   currentLockedPackage?: string;
   activeCount: number;
-  overlayLifecycleState?: string;
-  activeWindowType?: string;
-  lockAnimationRunning?: boolean;
-  unlockAnimationRunning?: boolean;
-  lastRealForegroundPackage?: string;
-  mainActivityActuallyForeground?: boolean;
   monitorState?: string;
   foregroundPackage?: string;
   foregroundAppName?: string;
@@ -1000,34 +978,26 @@ export class AndroidPermissionBridgeWeb extends WebPlugin implements AndroidPerm
     return { events: [] };
   }
 
-  async syncAppLockState(_options: { configJson: string; activeLocksJson: string }) {
+  async syncAppLockState(_options: { configJson: string }) {
     return {
       success: false,
       activeCount: 0,
-      canOverlay: false,
       message: 'Web 预览环境使用应用内锁定卡片预览，外部 App 覆盖需 Android APK。',
-    };
-  }
-
-  async activateNativeAppLock(_options: NativeAppLockPayload) {
-    return {
-      success: false,
-      canOverlay: false,
-      showing: false,
-      message: 'Web 预览环境无法覆盖宿主外部 App。',
     };
   }
 
   async showVisualTestAppLock(_options: NativeAppLockPayload) {
     return {
       success: false,
-      canOverlay: false,
       showing: false,
       message: 'Web 预览环境使用应用内全屏锁层。',
     };
   }
 
+  async requestSceneUnlock() { return {success:false}; }
   async simulateNativeAppLimitThreshold(_options: {
+    aiId?: string;
+    aiName?: string;
     preferredPackage?: string;
     preferredAppName?: string;
   }): Promise<SimulateAppLimitResult> {
@@ -1042,17 +1012,10 @@ export class AndroidPermissionBridgeWeb extends WebPlugin implements AndroidPerm
     return { success: true, message: 'Web 预览模式已处理' };
   }
 
-  async clearNativeAppLock(_options: { lockId?: string; packageName?: string; withAnimation?: boolean }) {
-    return { success: true, message: 'Web 预览环境已清理锁状态' };
-  }
-
   async getNativeAppLockStatus(): Promise<NativeAppLockDiagnostics> {
     return {
       isNativeAndroid: false,
-      canDisplayOverlay: false,
       accessibilityRunning: false,
-      overlayGranted: false,
-      isShowingOverlay: false,
       activeCount: 0,
       monitorState: 'IDLE',
       logs: [],
@@ -2072,57 +2035,28 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
-  public async syncAppLockState(configJson: string, activeLocksJson: string): Promise<{
+  public async syncAppLockState(configJson: string): Promise<{
     success: boolean;
     activeCount?: number;
-    canOverlay?: boolean;
     message?: string;
   }> {
     if (!this.isNativeAndroid()) {
-      return { success: false, canOverlay: false };
+      return { success: false };
     }
     try {
-      return await AndroidPermissionBridge.syncAppLockState({ configJson, activeLocksJson });
+      return await AndroidPermissionBridge.syncAppLockState({ configJson });
     } catch (e: any) {
       return { success: false, message: e?.message || '同步应用锁状态失败' };
     }
   }
 
-  public async activateNativeAppLock(payload: NativeAppLockPayload): Promise<{
-    success: boolean;
-    canOverlay?: boolean;
-    showing?: boolean;
-    message?: string;
-  }> {
-    if (!payload.isVisualTest) {
-      const guard = aiCapabilityGuard.canExecute('app_time_limit');
-      if (!guard.allowed) {
-        return {
-          success: false,
-          canOverlay: false,
-          showing: false,
-          message: guard.reason || '已开启「今天别打扰我」，应用限时锁定已暂停',
-        };
-      }
-    }
-    if (!this.isNativeAndroid()) {
-      return { success: false, canOverlay: false, message: 'Web 预览模式使用内置锁屏展示' };
-    }
-    try {
-      return await AndroidPermissionBridge.activateNativeAppLock(payload);
-    } catch (e: any) {
-      return { success: false, message: e?.message || '激活原生应用锁失败' };
-    }
-  }
-
   public async showVisualTestAppLock(payload: NativeAppLockPayload): Promise<{
     success: boolean;
-    canOverlay?: boolean;
     showing?: boolean;
     message?: string;
   }> {
     if (!this.isNativeAndroid()) {
-      return { success: false, canOverlay: false, message: 'Web 预览模式将直接展示应用内全屏锁层' };
+      return { success: false, message: 'Web 预览模式将直接展示应用内全屏锁层' };
     }
     try {
       return await AndroidPermissionBridge.showVisualTestAppLock(payload);
@@ -2132,6 +2066,8 @@ export class AndroidPermissionBridgeClient {
   }
 
   public async simulateNativeAppLimitThreshold(options?: {
+    aiId?: string;
+    aiName?: string;
     preferredPackage?: string;
     preferredAppName?: string;
   }): Promise<SimulateAppLimitResult> {
@@ -2152,6 +2088,7 @@ export class AndroidPermissionBridgeClient {
     }
     try {
       return await AndroidPermissionBridge.simulateNativeAppLimitThreshold({
+        aiId: options?.aiId, aiName: options?.aiName,
         preferredPackage: options?.preferredPackage || '',
         preferredAppName: options?.preferredAppName || '',
       });
@@ -2195,29 +2132,11 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
-  public async clearNativeAppLock(options: {
-    lockId?: string;
-    packageName?: string;
-    withAnimation?: boolean;
-  }): Promise<{ success: boolean; message?: string }> {
-    if (!this.isNativeAndroid()) {
-      return { success: true };
-    }
-    try {
-      return await AndroidPermissionBridge.clearNativeAppLock(options);
-    } catch (e: any) {
-      return { success: false, message: e?.message || '解除原生应用锁失败' };
-    }
-  }
-
   public async getNativeAppLockStatus(): Promise<NativeAppLockDiagnostics> {
     if (!this.isNativeAndroid()) {
       return {
         isNativeAndroid: false,
-        canDisplayOverlay: false,
         accessibilityRunning: false,
-        overlayGranted: false,
-        isShowingOverlay: false,
         activeCount: 0,
         monitorState: 'IDLE',
         logs: [],
@@ -2228,10 +2147,7 @@ export class AndroidPermissionBridgeClient {
     } catch {
       return {
         isNativeAndroid: true,
-        canDisplayOverlay: false,
         accessibilityRunning: false,
-        overlayGranted: false,
-        isShowingOverlay: false,
         activeCount: 0,
         monitorState: 'UNKNOWN',
         logs: [],

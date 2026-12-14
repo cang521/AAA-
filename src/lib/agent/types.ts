@@ -136,6 +136,8 @@ export type SceneId =
   | 'custom';           // 自定义场景
 
 export interface SceneRuleConfig {
+  packages?: string[];
+  limit?: Partial<import('./ScenePolicy').SceneLimit>;
   sceneId: SceneId;
   sceneName: string;
   description: string;

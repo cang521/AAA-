@@ -197,80 +197,8 @@ class LocalRuleEngine {
       };
     }
 
-    const minutes = context.foregroundDurationMinutes;
-    const scene = context.currentScene;
-    const appName = context.currentApp;
-
-    // Short video scenario phased thresholds
-    if (scene === 'short_video') {
-      if (minutes >= 60) {
-        return this.generateCandidate(
-          targetChar,
-          'proactive_chat',
-          '短视频超长沉迷强制关怀',
-          `用户在 [${appName}] 连续使用已超 60 分钟`,
-          'high',
-          `${targetChar.name}注意到你已经连续刷了 1 个小时短视频啦，眼睛酸不酸？站起来喝杯水活动一下吧！`
-        );
-      } else if (minutes >= 45) {
-        return this.generateCandidate(
-          targetChar,
-          'proactive_chat',
-          '短视频长时间温和关怀',
-          `用户在 [${appName}] 连续使用已达 45 分钟`,
-          'normal',
-          `已经刷了 45 分钟${appName}啦，要不要停下来深呼吸一下呢？`
-        );
-      } else if (minutes >= 20) {
-        return this.generateCandidate(
-          targetChar,
-          'proactive_chat',
-          '短视频阶段性护眼提醒',
-          `用户在 [${appName}] 连续使用已达 20 分钟`,
-          'low',
-          `看屏幕有一会儿啦，眨眨眼看看远处放松一下哦~`
-        );
-      }
-    }
-
-    // Gaming scenario phased thresholds
-    if (scene === 'gaming') {
-      if (minutes >= 60) {
-        return this.generateCandidate(
-          targetChar,
-          'proactive_chat',
-          '游戏长时间防沉迷提醒',
-          `用户玩游戏 [${appName}] 已达 60 分钟`,
-          'high',
-          `打游戏已经 1 小时了，注意活动手腕和颈椎，不要久坐哦！`
-        );
-      } else if (minutes >= 30) {
-        return this.generateCandidate(
-          targetChar,
-          'floating_bubble',
-          '游戏护眼小贴士',
-          `游戏进行中 30 分钟`,
-          'low'
-        );
-      }
-    }
-
-    // General app
-    if (minutes >= 90) {
-      return this.generateCandidate(
-        targetChar,
-        'proactive_chat',
-        '手机连续使用疲劳关怀',
-        `手机持续使用达 ${minutes} 分钟`,
-        'normal',
-        `连续对着屏幕很久啦，适度休息更高效哦~`
-      );
-    }
-
-    return {
-      passed: false,
-      rejectReason: `当前使用时长 (${minutes} 分钟) 未达到场景 [${scene}] 设定的介入阈值`,
-    };
+    // One scheduler owns time thresholds, cooldown and quotas. No second 20/45/60 minute timer.
+    return {passed:false,rejectReason:'使用时长交由原生场景计时器处理，避免重复提醒'};
   }
 
   private evaluateBattery(

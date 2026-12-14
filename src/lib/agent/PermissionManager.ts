@@ -1,3 +1,4 @@
+import { effective, assignedScene, sceneAllows } from './ScenePolicy';
 /**
  * PermissionManager - Tier 2 (AI Independent Permissions) & Tier 3 (Scene Rules)
  *
@@ -247,7 +248,7 @@ export const DEFAULT_SCENE_RULES: Record<SceneId, SceneRuleConfig> = {
   short_video: {
     sceneId: 'short_video',
     sceneName: '短视频 (抖音/快手等)',
-    description: '刷短视频沉浸娱乐场景，支持设定使用时长分阶段温和介入',
+    description: '按连续使用时间提醒，宽限后可限时锁定',
     allowSense: true,
     allowScreen: true,
     allowProactiveMessage: true,
@@ -443,8 +444,6 @@ class PermissionManager {
             this.sceneRules[sid] = { ...DEFAULT_SCENE_RULES[sid] };
           } else if (sensitiveScenes.has(sid)) {
             this.sceneRules[sid] = { ...this.sceneRules[sid], allowScreen: false };
-          } else {
-            this.sceneRules[sid] = { ...this.sceneRules[sid], allowScreen: true };
           }
         });
         localStorage.setItem(STORAGE_KEYS.SCENE_RULES_SCREEN_MIGRATED, '1');
@@ -707,7 +706,7 @@ class PermissionManager {
     if (!config) return null;
 
     const sysCaps = systemCapabilityManager.getAllStatuses();
-    const sceneRule = this.sceneRules[this.currentScene] || DEFAULT_SCENE_RULES.general_app;
+    const sceneRule = this.getSceneRule(this.currentScene);
 
     const allowedActions: string[] = [];
     const deniedActions: string[] = [];
@@ -728,7 +727,7 @@ class PermissionManager {
       }
 
       // 4-tier check
-      if (level === 'ALLOW' && sysOk) {
+      if (level === 'ALLOW' && sysOk && sceneAllows(sceneRule, item.id)) {
         allowedActions.push(item.id);
       } else {
         deniedActions.push(item.id);
@@ -787,7 +786,9 @@ class PermissionManager {
           view.systemCapabilities[item.requiredCapabilityId] === 'TEMPORARY'
         : true;
       const capHint = item.requiredCapabilityId && !capReady ? '(系统能力未授权)' : '';
-      if (level === 'ALLOW' && capReady) {
+      if (!sceneAllows(view.currentSceneRules,item.id)) {
+        denyLabels.push(item.id==='app_time_limit' ? '直接锁定应用（只能由场景计时触发）' : item.name+'（场景限制）');
+      } else if (level === 'ALLOW' && capReady) {
         allowLabels.push(`${item.name}`);
       } else if (level === 'ASK') {
         askLabels.push(`${item.name}${capHint}`);
@@ -804,7 +805,7 @@ class PermissionManager {
     return [
       `【🔐 角色自身手机权限认知（仅限 ${config.aiName} 本人，严禁窥探或提及他人权限）】:`,
       `- 全局暂停状态（今天别打扰我）：${view.doNotDisturbActive ? '已开启（所有 AI 系统能力、工具调用、看屏、跳转、通知、监测与后台行为均已统一暂停，仅允许普通聊天纯文字回复，今日 24:00 自动恢复）' : '未开启'}`,
-      `- 当前场景模式：${view.currentSceneRules.sceneName}`,
+      `- 当前场景模式：${view.currentSceneRules.allowSense ? view.currentSceneRules.sceneName : '未开放感知'}`,
       `- 你当前【已授权可用】的权限：${allowLabels.length > 0 ? allowLabels.join('、') : '无'}`,
       `- 你当前【每次需询问用户】的权限：${askLabels.length > 0 ? askLabels.join('、') : '无'}`,
       `- 你当前【被禁止或系统未就绪】的权限：${denyLabels.length > 0 ? denyLabels.join('、') : '无'}`,
@@ -824,7 +825,22 @@ class PermissionManager {
   }
 
   public getSceneRule(sceneId: SceneId): SceneRuleConfig {
-    return this.sceneRules[sceneId] || DEFAULT_SCENE_RULES.general_app;
+    return effective(this.sceneRules[sceneId] || DEFAULT_SCENE_RULES.general_app);
+  }
+
+  public resolveScene(pkg: string): SceneId {
+    this.currentScene = assignedScene(pkg, this.sceneRules);
+    return this.currentScene;
+  }
+
+  public assignPackage(pkg: string, id?: SceneId) {
+    for (const rule of Object.values(this.sceneRules)) {
+      const packages = (rule.packages || []).filter(p => p !== pkg);
+      if (rule.sceneId === id) packages.push(pkg);
+      this.sceneRules[rule.sceneId] = { ...rule, packages };
+    }
+    this.persist();
+    this.notify();
   }
 
   public updateSceneRule(sceneId: SceneId, updates: Partial<SceneRuleConfig>): void {

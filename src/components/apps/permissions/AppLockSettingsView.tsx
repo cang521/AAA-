@@ -18,7 +18,6 @@ import {
 import {
   appTimeLimitStore,
   AppTimeLimitConfig,
-  ActiveAppLock,
   subscribeAppUsageMonitoringConfig,
   getAppUsageMonitoringConfig,
 } from '../../../lib/agent/AppTimeLimitStore';
@@ -58,9 +57,6 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
   const [usageConfig, setUsageConfig] = useState<AppUsageMonitoringConfig>(() =>
     getAppUsageMonitoringConfig()
   );
-  const [activeLocks, setActiveLocks] = useState<ActiveAppLock[]>(() =>
-    appTimeLimitStore.getActiveLocks()
-  );
   const [nativeDiag, setNativeDiag] = useState<NativeAppLockDiagnostics | null>(null);
   const [characters, setCharacters] = useState<AiCharacter[]>(() => loadCharacters());
   const [toastMsg, setToastMsg] = useState('');
@@ -81,12 +77,6 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
   );
   const [earlyUnlockAllowed, setEarlyUnlockAllowed] = useState(
     () => appTimeLimitStore.getGlobalRule().earlyUnlockAllowed
-  );
-  const [emergencyExitEnabled, setEmergencyExitEnabled] = useState(
-    () => appTimeLimitStore.getGlobalRule().emergencyExitEnabled
-  );
-  const [emergencyPin, setEmergencyPin] = useState(
-    () => appTimeLimitStore.getGlobalRule().emergencyPin || ''
   );
 
   const showToast = (msg: string) => {
@@ -110,7 +100,6 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
     setCharacters(loadCharacters());
     const unsubStore = appTimeLimitStore.subscribe((snap) => {
       setConfig(snap.config);
-      setActiveLocks(snap.activeLocks);
       const serialized = JSON.stringify(snap.config.globalRule);
       if (serialized !== lastGlobalRuleJsonRef.current) {
         lastGlobalRuleJsonRef.current = serialized;
@@ -118,8 +107,6 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
         setGraceSeconds(String(snap.config.globalRule.graceSeconds));
         setLockDurationMinutes(String(snap.config.globalRule.lockDurationMinutes));
         setEarlyUnlockAllowed(snap.config.globalRule.earlyUnlockAllowed);
-        setEmergencyExitEnabled(snap.config.globalRule.emergencyExitEnabled);
-        setEmergencyPin(snap.config.globalRule.emergencyPin || '');
       }
     });
     const unsubUsage = subscribeAppUsageMonitoringConfig((cfg) => {
@@ -128,7 +115,6 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
     void refreshDiagnostics();
 
     const timer = setInterval(() => {
-      setActiveLocks(appTimeLimitStore.getActiveLocks());
       if (androidPermissionBridgeClient.isNativeAndroid()) {
         void androidPermissionBridgeClient.getNativeAppLockStatus().then(setNativeDiag);
       }
@@ -144,11 +130,9 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
   const handleSaveGlobalRule = async () => {
     const saved = await appTimeLimitStore.updateGlobalRule({
       thresholdMinutes: Math.max(1, parseInt(thresholdMinutes, 10) || 30),
-      graceSeconds: Math.max(10, parseInt(graceSeconds, 10) || 45),
+      graceSeconds: Math.max(10, parseInt(graceSeconds, 10) || 300),
       lockDurationMinutes: Math.max(1, parseInt(lockDurationMinutes, 10) || 15),
       earlyUnlockAllowed,
-      emergencyExitEnabled,
-      emergencyPin: emergencyPin.trim(),
     });
     showToast(
       `已保存全局规则：阈值 ${saved.thresholdMinutes} 分钟 / 宽限 ${saved.graceSeconds} 秒 / 锁定 ${saved.lockDurationMinutes} 分钟`
@@ -240,7 +224,7 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
           <div>
             <h2 className="text-sm font-bold leading-tight">AI 限时锁屏与防沉迷</h2>
             <p className="text-[10px] text-[#5B6B7C] dark:text-zinc-400 leading-tight">
-              Android 原生后台监测 · 全屏锁层与矢量锁扣
+              Android 原生后台监测 · 独立全屏页与矢量锁扣
             </p>
           </div>
         </div>
@@ -261,7 +245,7 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
             <div>
               <h3 className="font-bold">启用 AI 指定应用限时锁定</h3>
               <p className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">
-                完全由 Android 原生后台监测并触发提醒、宽限倒数与全屏锁定，不依赖小手机常驻前台。
+                按场景规则提醒。系统限制后台打开时仅保留通知。
               </p>
             </div>
             <ElasticToggle
@@ -274,18 +258,18 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
 
           <div className="pt-2 border-t border-[#D9EAF7] dark:border-zinc-800 flex items-center justify-between gap-2 flex-wrap text-[10px]">
             <span className="flex items-center gap-1 font-medium">
-              {nativeDiag?.canDisplayOverlay ? (
+              {nativeDiag?.accessibilityRunning ? (
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
               ) : (
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
               )}
               {nativeDiag?.isNativeAndroid
-                ? nativeDiag.canDisplayOverlay
-                  ? `原生全屏锁层已就绪 (${nativeDiag.accessibilityRunning ? '无障碍全屏覆盖' : '悬浮窗全屏覆盖'})`
-                  : '原生全屏锁层未就绪：请先开启无障碍服务或悬浮窗权限'
+                ? nativeDiag.accessibilityRunning
+                  ? `已开启前台识别 · 独立全屏页，无全局触摸遮罩`
+                  : '未开启无障碍，正式模式仅提醒，仍可手动测试'
                 : 'Web 预览环境：已启用全屏矢量锁层预览与流程仿真'}
             </span>
-            {nativeDiag?.isNativeAndroid && !nativeDiag.canDisplayOverlay && (
+            {nativeDiag?.isNativeAndroid && !nativeDiag.accessibilityRunning && (
               <div className="flex gap-1.5">
                 <button
                   onClick={() => void androidPermissionBridgeClient.openSystemSettings('accessibility')}
@@ -293,12 +277,6 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
                 >
                   <ExternalLink className="w-3 h-3" />
                   <span>开启无障碍</span>
-                </button>
-                <button
-                  onClick={() => void androidPermissionBridgeClient.openSystemSettings('floating_window')}
-                  className="px-2 py-1 rounded-lg bg-white dark:bg-zinc-800 border border-[#D9EAF7] dark:border-zinc-700 font-medium cursor-pointer"
-                >
-                  开启悬浮窗
                 </button>
               </div>
             )}
@@ -382,7 +360,7 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
               <StableTextInput
                 value={graceSeconds}
                 onValueChange={setGraceSeconds}
-                placeholder="45"
+                placeholder="300"
                 className="w-full px-2.5 py-1.5 rounded-xl bg-[#F7FBFF] dark:bg-zinc-950 border border-[#D9EAF7] dark:border-zinc-800 text-xs font-mono"
               />
             </div>
@@ -408,31 +386,9 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
               />
               <span>允许提前解锁</span>
             </label>
-            <label className="flex items-center gap-1.5">
-              <ElasticToggle
-                checked={emergencyExitEnabled}
-                onChange={setEmergencyExitEnabled}
-                accent="amber"
-                size="sm"
-                ariaLabel="允许紧急退出"
-              />
-              <span>允许紧急退出</span>
-            </label>
+            <span>紧急解锁始终可用</span>
           </div>
-
-          {emergencyExitEnabled && (
-            <div className="space-y-1">
-              <label className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">
-                紧急退出 PIN（留空则仅二次确认）
-              </label>
-              <StableTextInput
-                value={emergencyPin}
-                onValueChange={setEmergencyPin}
-                placeholder="可选 4~6 位数字 PIN"
-                className="w-full px-2.5 py-1.5 rounded-xl bg-[#F7FBFF] dark:bg-zinc-950 border border-[#D9EAF7] dark:border-zinc-800 text-xs font-mono"
-              />
-            </div>
-          )}
+          <p className="text-xs text-slate-600">允许时，向管理员发送「提前解锁」可申请解除。场景单独设置的时长优先。</p>
 
           <PressableButton
             onClick={() => void handleSaveGlobalRule()}
@@ -483,7 +439,7 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
             <span>分项手动测试工具</span>
           </h3>
           <p className="text-[10px] text-[#5B6B7C] dark:text-zinc-400 leading-relaxed">
-            「测试上锁动画」与「测试解锁动画」直接调用真实全屏锁定层与同一矢量锁具播放约 4 秒动画，结束后自动退出；「模拟达到使用阈值」完整走真实监测名单、AI权限与ASK、提醒文案、宽限期倒数与锁屏链路。
+            「测试上锁动画」与「测试解锁动画」直接调用真实全屏锁定层与同一矢量锁具播放约 4 秒动画，结束后自动退出；「模拟达到使用阈值」立即进入 1 分钟测试，跳过提醒与宽限期，不影响正式计时。
           </p>
           <div className="grid grid-cols-2 gap-2">
             <PressableButton
@@ -513,57 +469,9 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
             className="w-full py-2.5 px-2.5 rounded-xl bg-[#0EA5E9] hover:bg-[#0284C7] dark:bg-sky-600 dark:hover:bg-sky-500 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <Play className="w-3.5 h-3.5 shrink-0" />
-            <span>{isSimulatingThreshold ? '触发中...' : '模拟达到使用阈值'}</span>
+            <span>{isSimulatingThreshold ? '触发中...' : '模拟达到使用阈值 · 立即锁定 1 分钟'}</span>
           </PressableButton>
         </div>
-
-        {/* Active Locks Section */}
-        {activeLocks.length > 0 && (
-          <div className="space-y-2">
-            <h3 className="px-1 text-[11px] font-bold text-[#5B6B7C] dark:text-zinc-400">
-              正在生效中的限时锁定 ({activeLocks.length})
-            </h3>
-            {activeLocks.map((lock) => (
-              <div
-                key={lock.lockId}
-                className="p-3 rounded-2xl bg-[#FEF3C7]/40 dark:bg-amber-500/10 border border-[#FDE68A] dark:border-amber-500/30 space-y-2 text-xs"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <div className="font-bold">
-                      {lock.targetAppName} · 管理员 {lock.aiName}
-                    </div>
-                    <div className="text-[10px] font-mono text-[#B45309] dark:text-amber-300 flex items-center gap-1 mt-0.5">
-                      <Clock className="w-3 h-3" />
-                      剩余 {formatRemaining(lock.lockEndTime)}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <PressableButton
-                      onClick={() => appLockManager.showInAppLockPreview(lock)}
-                      className="px-2.5 py-1 rounded-xl bg-white dark:bg-zinc-800 border border-[#D9EAF7] dark:border-zinc-700 text-[11px] font-bold cursor-pointer"
-                    >
-                      查看锁层
-                    </PressableButton>
-                    <PressableButton
-                      onClick={() =>
-                        void appLockManager.handleLockExpiredOrEarlyUnlock(
-                          lock.lockId,
-                          '管理员已手动提前解除锁定...'
-                        )
-                      }
-                      className="px-2.5 py-1 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                    >
-                      <Unlock className="w-3 h-3" />
-                      <span>提前解锁</span>
-                    </PressableButton>
-                  </div>
-                </div>
-                <p className="text-[11px] text-[#5B6B7C] dark:text-zinc-300">{lock.reason}</p>
-              </div>
-            ))}
-          </div>
-        )}
 
         {/* Real-Time Native Diagnostics Panel */}
         <div className="p-3.5 rounded-2xl bg-white dark:bg-zinc-900 border border-[#D9EAF7] dark:border-zinc-800 space-y-2.5 text-xs">
@@ -593,13 +501,13 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
             <div>
               <span className="text-[#5B6B7C] dark:text-zinc-400">连续已用：</span>
               <span className="font-mono font-semibold">
-                {formatElapsed(nativeDiag?.continuousElapsedSeconds)} / {config.globalRule.thresholdMinutes}m
+                {formatElapsed(nativeDiag?.continuousElapsedSeconds)} / {nativeDiag?.thresholdMinutes ?? config.globalRule.thresholdMinutes}m
               </span>
             </div>
             <div>
-              <span className="text-[#5B6B7C] dark:text-zinc-400">锁层状态：</span>
+              <span className="text-[#5B6B7C] dark:text-zinc-400">限时状态：</span>
               <span className="font-mono font-semibold">
-                {nativeDiag?.overlayLifecycleState || 'IDLE'} ({nativeDiag?.activeWindowType || 'NONE'})
+                {nativeDiag?.currentLockedPackage || '暂无锁定'}
               </span>
             </div>
             <div>

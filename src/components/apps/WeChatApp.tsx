@@ -1154,6 +1154,12 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
       try {
         // Authoritative write to IndexedDB first
         await saveChatMessage(userMsg);
+        // Only an explicit outgoing request in the managing character's chat can ask for release.
+        if (!imageToSend && /^(请|帮我|可以|能不能|麻烦你)?(提前)?(解锁|解除锁定)(一下|吧|吗|好吗)?[。？！!?]*$/.test(cleanText)) {
+          void import('../../lib/agent/AndroidPermissionBridgeClient').then(({AndroidPermissionBridge}) =>
+            AndroidPermissionBridge.requestSceneUnlock({aiId:userMsg.characterId, request:cleanText})
+          ).catch(() => console.warn('本次提前解锁申请未完成'));
+        }
 
         // Clear any prior failure state for this character
         aiReplyTaskManager.clearFailedTask(activeCharacter.id);

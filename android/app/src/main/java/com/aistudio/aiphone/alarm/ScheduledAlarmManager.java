@@ -197,12 +197,8 @@ public final class ScheduledAlarmManager {
                 JSONObject item = list.optJSONObject(i);
                 if (item == null) continue;
                 String id = item.optString("id", "").trim();
-                String actionType = item.optString("actionType", "");
                 if (!id.isEmpty()) {
                     cancelSystemAlarmOnly(context, id);
-                }
-                if ("unlock_app_lock".equals(actionType)) {
-                    continue;
                 }
                 updated.put(item);
             }
@@ -230,12 +226,7 @@ public final class ScheduledAlarmManager {
                     String id = item.optString("id", "").trim();
                     long triggerAtMs = item.optLong("triggerAtMs", 0L);
                     boolean repeatDaily = item.optBoolean("repeatDaily", false);
-                    String actionType = item.optString("actionType", "");
-                    if ("unlock_app_lock".equals(actionType)) {
-                        if (triggerAtMs <= nowMs) {
-                            item.put("enabled", false);
-                        }
-                    } else if (enabled && !id.isEmpty() && triggerAtMs > 0L) {
+                    if (enabled && !id.isEmpty() && triggerAtMs > 0L) {
                         if (triggerAtMs <= nowMs + 1000L) {
                             if (repeatDaily) {
                                 long dayMs = 24L * 60L * 60L * 1000L;
@@ -293,7 +284,12 @@ public final class ScheduledAlarmManager {
             try {
                 String raw = prefs(context).getString(KEY_FIRED_EVENTS_JSON, "[]");
                 prefs(context).edit().putString(KEY_FIRED_EVENTS_JSON, "[]").commit();
-                return new JSONArray(raw);
+                JSONArray items = new JSONArray(raw);
+                for (int i = items.length() - 1; i >= 0; i--) {
+                    JSONObject event = items.optJSONObject(i);
+                    if (event != null && "unlock_app_lock".equals(event.optString("actionType"))) items.remove(i);
+                }
+                return items;
             } catch (Exception e) {
                 return new JSONArray();
             }
@@ -360,7 +356,19 @@ public final class ScheduledAlarmManager {
     private static JSONArray loadAlarmsArray(Context context) {
         try {
             String raw = prefs(context).getString(KEY_ALARMS_JSON, "[]");
-            return new JSONArray(raw);
+            JSONArray items = new JSONArray(raw);
+            // Discard only retired unlock alarms, including those restored after an upgrade.
+            boolean changed = false;
+            for (int i=items.length()-1; i>=0; i--) {
+                JSONObject item = items.optJSONObject(i);
+                if (item == null || !"unlock_app_lock".equals(item.optString("actionType"))) continue;
+                String id = item.optString("id", "");
+                if (!id.isEmpty()) cancelSystemAlarmOnly(context, id);
+                items.remove(i);
+                changed = true;
+            }
+            if (changed) prefs(context).edit().putString(KEY_ALARMS_JSON,items.toString()).apply();
+            return items;
         } catch (Exception e) {
             return new JSONArray();
         }

@@ -1,21 +1,19 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { MessageCircle, Home, ShieldAlert } from 'lucide-react';
-import { appTimeLimitStore } from '../../lib/agent/AppTimeLimitStore';
-import { appLockManager, OverlayViewState } from '../../lib/agent/AppLockManager';
+import { MessageCircle, Home } from 'lucide-react';
+import { appLockManager, BreakPreviewState } from '../../lib/agent/AppLockManager';
 import { androidPermissionBridgeClient } from '../../lib/agent/AndroidPermissionBridgeClient';
 import { PressableButton } from '../ui/interaction';
-import { StableTextInput } from '../common/StableTextInput';
 
-interface AppLockOverlayModalProps {
-  overlayState: OverlayViewState;
+interface SceneBreakPreviewProps {
+  previewState: BreakPreviewState;
   onGoToChat: (aiId: string) => void;
   onGoHome: () => void;
 }
 
 const ANIMATION_DURATION_MS = 4000;
 const QUICK_RESTORE_DURATION_MS = 250;
-const TEST_SETTLE_HOLD_MS = 2200;
-const TEST_FADEOUT_MS = 300;
+const TEST_SETTLE_HOLD_MS = 0;
+const TEST_FADEOUT_MS = 120;
 
 function formatMmSs(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -239,18 +237,15 @@ const VectorPadlockSvg: React.FC<VectorPadlockSvgProps> = ({ frame, isUnlockMode
   );
 };
 
-export const AppLockOverlayModal: React.FC<AppLockOverlayModalProps> = ({
-  overlayState,
+export const SceneBreakPreview: React.FC<SceneBreakPreviewProps> = ({
+  previewState,
   onGoToChat,
   onGoHome,
 }) => {
-  const { lock, mode } = overlayState;
+  const { lock, mode } = previewState;
   const isUnlocking = mode === 'unlocking';
 
   const [remainingMs, setRemainingMs] = useState<number>(() => Math.max(0, lock.lockEndTime - Date.now()));
-  const [showEmergencyBox, setShowEmergencyBox] = useState(false);
-  const [pinInput, setPinInput] = useState('');
-  const [pinError, setPinError] = useState('');
   const hapticFiredRef = useRef(false);
   const completedIntroLockIdRef = useRef<string | null>(null);
 
@@ -300,14 +295,14 @@ export const AppLockOverlayModal: React.FC<AppLockOverlayModalProps> = ({
     const update = () => {
       const rem = Math.max(0, lock.lockEndTime - Date.now());
       setRemainingMs(rem);
-      if (rem <= 0 && mode === 'active' && !lock.isVisualTest) {
-        void appLockManager.handleLockExpiredOrEarlyUnlock(lock.lockId, '');
+      if (rem <= 0 && mode === 'active' && lock.timedTest) {
+        appLockManager.finishTimedPreview(lock.lockId);
       }
     };
     update();
     const timer = setInterval(update, 1000);
     return () => clearInterval(timer);
-  }, [lock.lockId, lock.lockEndTime, lock.isVisualTest, mode]);
+  }, [lock.lockId, lock.lockEndTime, lock.timedTest, mode]);
 
   // Trigger single short vibration cleanly
   const fireSingleHaptic = () => {
@@ -505,9 +500,7 @@ export const AppLockOverlayModal: React.FC<AppLockOverlayModalProps> = ({
           statusAlpha: 0,
           showAnimOverlay: false,
         });
-        if (!lock.isVisualTest) {
-          appTimeLimitStore.markLockIntroPlayed(lock.lockId);
-        } else {
+        if (!lock.timedTest) {
           // Auto-exit preview after showing the settled real lock screen briefly
           testAutoTimer = setTimeout(() => {
             if (cancelled) return;
@@ -537,7 +530,7 @@ export const AppLockOverlayModal: React.FC<AppLockOverlayModalProps> = ({
       cancelAnimationFrame(rafId);
       if (testAutoTimer) clearTimeout(testAutoTimer);
     };
-  }, [lock.lockId, lock.introPlayed, lock.isVisualTest, mode]);
+  }, [lock.lockId, lock.introPlayed, lock.timedTest, mode]);
 
   // Unlock Sequence (~4000ms)
   useEffect(() => {
@@ -674,16 +667,6 @@ export const AppLockOverlayModal: React.FC<AppLockOverlayModalProps> = ({
     };
   }, [mode, lock.lockId]);
 
-  const handleEmergencySubmit = () => {
-    const expected = (lock.emergencyPin || '').trim();
-    if (expected && pinInput.trim() !== expected) {
-      setPinError('紧急退出 PIN 不正确');
-      return;
-    }
-    setPinError('');
-    void appLockManager.handleLockExpiredOrEarlyUnlock(lock.lockId, '');
-  };
-
   return (
     <div
       onClick={(e) => e.stopPropagation()}
@@ -737,11 +720,7 @@ export const AppLockOverlayModal: React.FC<AppLockOverlayModalProps> = ({
           <div className="grid grid-cols-2 gap-3">
             <PressableButton
               onClick={() => {
-                if (lock.isVisualTest) {
-                  appLockManager.dismissVisualTestLock(lock.lockId);
-                } else {
-                  appLockManager.dismissInAppOverlayWithoutUnlock();
-                }
+                appLockManager.dismissVisualTestLock(lock.lockId);
                 onGoToChat(lock.aiId);
               }}
               withRipple
@@ -754,11 +733,7 @@ export const AppLockOverlayModal: React.FC<AppLockOverlayModalProps> = ({
 
             <PressableButton
               onClick={() => {
-                if (lock.isVisualTest) {
-                  appLockManager.dismissVisualTestLock(lock.lockId);
-                  return;
-                }
-                appLockManager.dismissInAppOverlayWithoutUnlock();
+                appLockManager.dismissVisualTestLock(lock.lockId);
                 onGoHome();
                 if (androidPermissionBridgeClient.isNativeAndroid()) {
                   void androidPermissionBridgeClient.goToAndroidHomeScreen({ caller: 'user_ui' });
@@ -771,50 +746,11 @@ export const AppLockOverlayModal: React.FC<AppLockOverlayModalProps> = ({
             </PressableButton>
           </div>
 
-          {!lock.isVisualTest && lock.emergencyExitEnabled && !isUnlocking && (
-            <div className="pt-1 text-center">
-              {!showEmergencyBox ? (
-                <button
-                  onClick={() => setShowEmergencyBox(true)}
-                  className="text-xs text-[#94A3B8] hover:text-[#64748B] dark:text-zinc-500 dark:hover:text-zinc-300 underline cursor-pointer"
-                >
-                  紧急情况退出
-                </button>
-              ) : (
-                <div className="p-3 rounded-2xl bg-[#FFF5F5] dark:bg-rose-950/35 border border-[#F5C2C2] dark:border-rose-500/35 space-y-2 text-left">
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#D94F4F] dark:text-[#EF6464]">
-                    <ShieldAlert className="w-4 h-4" />
-                    <span>紧急解除本次锁定</span>
-                  </div>
-                  {lock.emergencyPin && lock.emergencyPin.trim().length > 0 && (
-                    <StableTextInput
-                      value={pinInput}
-                      onValueChange={setPinInput}
-                      placeholder="输入紧急退出 PIN"
-                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-zinc-900 border border-[#F5C2C2] dark:border-zinc-700 text-xs"
-                    />
-                  )}
-                  {pinError && <p className="text-[11px] text-[#D94F4F] font-bold">{pinError}</p>}
-                  <div className="flex gap-2">
-                    <button
-                      onClick={handleEmergencySubmit}
-                      className="flex-1 py-2 rounded-xl bg-[#E85D5D] hover:bg-[#D94F4F] text-white text-xs font-bold cursor-pointer"
-                    >
-                      确认紧急解锁
-                    </button>
-                    <button
-                      onClick={() => {
-                        setShowEmergencyBox(false);
-                        setPinError('');
-                      }}
-                      className="px-4 py-2 rounded-xl bg-white dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 text-xs border border-zinc-200 dark:border-zinc-700 cursor-pointer"
-                    >
-                      取消
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
+          {lock.timedTest && !isUnlocking && (
+            <button className="block mx-auto p-3 text-sm text-red-700 underline"
+              onClick={() => appLockManager.dismissVisualTestLock(lock.lockId)}>
+              紧急解锁
+            </button>
           )}
         </div>
       </div>

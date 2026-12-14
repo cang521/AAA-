@@ -1,3 +1,4 @@
+import { getAppUsageMonitoringConfig } from './AppTimeLimitStore';
 /**
  * DeviceContextManager - Phone State & Environment Context Provider
  *
@@ -177,9 +178,10 @@ class DeviceContextManager {
       return this.lastForegroundCache;
     }
     const fg = await androidPermissionBridgeClient.getForegroundAppStatus({ caller });
+    permissionManager.resolveScene(fg.available ? fg.packageName || '' : '');
     this.lastForegroundCache = fg;
     this.lastForegroundQueryAt = Date.now();
-    if (fg.available) {
+    if (fg.available && permissionManager.getSceneRule(permissionManager.resolveScene(fg.packageName || '')).allowSense) {
       if (typeof fg.todayScreenTimeMinutes === 'number') {
         this.nativeTotalScreenTimeCache = fg.todayScreenTimeMinutes;
       }
@@ -240,10 +242,11 @@ class DeviceContextManager {
     }
 
     const appPerm = permissionManager.checkAiPermission(aiId, 'app_awareness');
-    const sceneRule = permissionManager.getSceneRule(permissionManager.getCurrentScene());
-    if (appPerm === 'ALLOW' && sceneRule.allowSense) {
+    const usage = getAppUsageMonitoringConfig();
+    if (appPerm === 'ALLOW' && usage.enabled) {
       const fg = await this.getRealForegroundAppCached(false);
-      if (fg.available && fg.appName && fg.packageName) {
+      if (fg.available && fg.appName && fg.packageName && usage.monitoredPackages.includes(fg.packageName)
+          && permissionManager.getSceneRule(permissionManager.resolveScene(fg.packageName)).allowSense) {
         result.foregroundApp = {
           appName: fg.appName,
           packageName: fg.packageName,
@@ -263,7 +266,7 @@ class DeviceContextManager {
 
   public async getContext(options?: { caller?: BridgeCallerRole }): Promise<DeviceContextState> {
     const caller: BridgeCallerRole = options?.caller || 'ai';
-    const currentScene = permissionManager.getCurrentScene();
+    let currentScene = permissionManager.getCurrentScene();
     const isNative = androidPermissionBridgeClient.isNativeAndroid();
 
     if (caller !== 'user_ui' && caller !== 'user_settings' && aiCapabilityGuard.isPaused()) {
@@ -297,10 +300,15 @@ class DeviceContextManager {
 
     if (isNative) {
       const fg = await this.getRealForegroundAppCached(false, { caller });
+      currentScene = permissionManager.resolveScene(fg.packageName || '');
+      const usage=getAppUsageMonitoringConfig();
+      const visible=caller==='user_ui' || caller==='user_settings' ||
+        (fg.available && usage.enabled && usage.monitoredPackages.includes(fg.packageName || '') &&
+          permissionManager.getSceneRule(currentScene).allowSense);
       const now = Date.now();
       let permissionGranted = Boolean(fg.hasUsagePermission);
 
-      if (now - this.lastUsageQueryAt > 30000) {
+      if (visible && now - this.lastUsageQueryAt > 30000) {
         try {
           const perms = await androidPermissionBridgeClient.checkAllPermissions();
           permissionGranted = perms?.['usage_stats'] === 'GRANTED';
@@ -325,13 +333,13 @@ class DeviceContextManager {
         : 0;
 
       return {
-        currentApp: fg.available && fg.appName ? fg.appName : '未读取到前台应用',
-        currentPackageName: fg.available ? fg.packageName : undefined,
+        currentApp: visible && fg.available && fg.appName ? fg.appName : '未读取到前台应用',
+        currentPackageName: visible && fg.available ? fg.packageName : undefined,
         appCategory: currentScene,
-        foregroundDurationMinutes: continuousMins,
-        continuousUsageSeconds: fg.available ? fg.continuousUsageSeconds || 0 : 0,
-        totalScreenTimeMinutes: fg.todayScreenTimeMinutes ?? this.nativeTotalScreenTimeCache,
-        appUsageTimeMinutes: fg.todayTotalMinutes ?? this.nativeAppUsageTimeCache,
+        foregroundDurationMinutes: visible ? continuousMins : 0,
+        continuousUsageSeconds: visible && fg.available ? fg.continuousUsageSeconds || 0 : 0,
+        totalScreenTimeMinutes: !visible ? 0 : fg.todayScreenTimeMinutes ?? this.nativeTotalScreenTimeCache,
+        appUsageTimeMinutes: !visible ? 0 : fg.todayTotalMinutes ?? this.nativeAppUsageTimeCache,
         currentScene,
         batteryLevel: battery.isSupported ? battery.level : 0,
         batterySupported: battery.isSupported,
@@ -343,7 +351,7 @@ class DeviceContextManager {
         timestamp: Date.now(),
         usageStatsPermissionGranted: permissionGranted,
         foregroundSource: fg.source,
-        foregroundAvailable: Boolean(fg.available),
+        foregroundAvailable: visible && Boolean(fg.available),
         foregroundUnavailableReason: fg.unavailableReason,
         batterySource: battery.source,
         batteryUnavailableReason: battery.unavailableReason,

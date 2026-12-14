@@ -544,6 +544,12 @@ class ProactiveGateService {
       return { sent: false, reason: masterGuard.reason };
     }
 
+    const { androidPermissionBridgeClient } = await import('../agent/AndroidPermissionBridgeClient');
+    if (androidPermissionBridgeClient.isNativeAndroid()) {
+      const fg = await androidPermissionBridgeClient.getForegroundAppStatus();
+      const rule=permissionManager.getSceneRule(permissionManager.resolveScene(fg.packageName || ''));
+      if (!rule.allowProactiveMessage) return {sent:false,reason:'当前场景禁止主动消息'};
+    }
     if (!params.isFollowUpStep) {
       const gateResult = this.canSendProactiveMessage(params);
       if (!gateResult.allowed) {

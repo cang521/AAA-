@@ -15,6 +15,7 @@ import androidx.work.WorkManager;
 
 import com.aistudio.aiphone.plugins.AndroidPermissionBridge;
 import com.aistudio.aiphone.screen.ScreenViewNativeCoordinator;
+import com.aistudio.aiphone.applock.SceneSession;
 import com.aistudio.aiphone.screen.VisionConfigStore;
 import com.aistudio.aiphone.services.AiAccessibilityService;
 
@@ -322,12 +323,12 @@ public final class ProactiveNativeExecutor {
                 );
 
                 // Persist FIRST before notifying!
-                if (ProactiveBackgroundStore.enqueuePendingInboxMessage(context, msgObj)) {
+                if (SceneSession.currentAllows(context,"allowProactiveMessage") && SceneSession.roleAllows(context,aiId,"proactive_chat") && ProactiveBackgroundStore.enqueuePendingInboxMessage(context, msgObj)) {
                     deliveredCount++;
                     sentMsgIds.put(messageId);
                     epMsgIds.put(messageId);
                     if (notifyEnabled) {
-                        AndroidPermissionBridge.postBackgroundAiNotification(
+                        if (SceneSession.currentAllows(context,"allowNotification") && SceneSession.roleAllows(context,aiId,"system_notification")) AndroidPermissionBridge.postBackgroundAiNotification(
                             context,
                             aiId,
                             charName,
@@ -729,6 +730,10 @@ public final class ProactiveNativeExecutor {
             String triggerReason = selectedEvent.optString("summary", triggerType);
             String priority = selectedEvent.optString("priority", "low");
 
+            if (!SceneSession.currentAllows(context,"allowProactiveMessage") || !SceneSession.roleAllows(context,aiId,"proactive_chat")) {
+                ProactiveBackgroundStore.recordInspectionMeta(context,"当前场景不允许主动聊天");
+                return;
+            }
             // Step 12: All local checks passed -> verify apiConfig before network call
             JSONObject apiConfig = snapshot.optJSONObject("apiConfig");
             if (apiConfig == null) {
@@ -989,11 +994,11 @@ public final class ProactiveNativeExecutor {
                 );
 
                 // Persist to native inbox FIRST -> then post Android notification!
-                if (ProactiveBackgroundStore.enqueuePendingInboxMessage(context, msgObj)) {
+                if (SceneSession.currentAllows(context,"allowProactiveMessage") && SceneSession.roleAllows(context,aiId,"proactive_chat") && ProactiveBackgroundStore.enqueuePendingInboxMessage(context, msgObj)) {
                     deliveredCount++;
                     sentMsgIds.put(messageId);
                     if (notifyEnabled) {
-                        AndroidPermissionBridge.postBackgroundAiNotification(
+                        if (SceneSession.currentAllows(context,"allowNotification") && SceneSession.roleAllows(context,aiId,"system_notification")) AndroidPermissionBridge.postBackgroundAiNotification(
                             context,
                             aiId,
                             charName,
@@ -2258,13 +2263,11 @@ public final class ProactiveNativeExecutor {
         String userName = configObj != null ? configObj.optString("userName", "你") : "你";
         if (userName == null || userName.trim().isEmpty()) userName = "你";
 
-        String fallbackText = "warning".equals(stage)
-            ? "你已经连续使用【" + safeAppName + "】" + continuousMinutes + " 分钟啦，超过设定的 "
-                + thresholdMinutes + " 分钟阈值了。如果 " + graceSeconds + " 秒后你还在继续刷，我就暂时帮你锁上 "
-                + lockDurationMinutes + " 分钟休息一下哦。"
-            : "因为你连续使用【" + safeAppName + "】已达 " + continuousMinutes + " 分钟，超过 "
-                + thresholdMinutes + " 分钟限制，我先帮你锁住 " + lockDurationMinutes
-                + " 分钟，放下手机休息一下或来和我聊聊吧。";
+        boolean reminder="warning".equals(stage);
+        boolean release="release".equals(stage);
+        boolean decision=release || "decision".equals(stage);
+        String fallbackText=reminder ? "已经看了"+continuousMinutes+"分钟啦，先让眼睛休息一会儿吧。"
+            : "刚才提醒过你啦，歇一会儿，陪我聊聊天好吗？";
 
         if (context != null && com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
             return new AppLockCopyResult(false, fallbackText, "已开启「今天别打扰我」，已跳过 AI 生成");
@@ -2291,15 +2294,23 @@ public final class ProactiveNativeExecutor {
             }
             prompt.append("当前场景事实：\n");
             prompt.append("- 用户当前正在连续使用第三方应用【").append(safeAppName).append("】\n");
-            prompt.append("- 已连续使用：").append(continuousMinutes).append(" 分钟（设定阈值：").append(thresholdMinutes).append(" 分钟）\n");
-            if ("warning".equals(stage)) {
-                prompt.append("- 阶段：限时前提醒。若用户 ").append(graceSeconds).append(" 秒后仍未离开该应用，将被锁定 ").append(lockDurationMinutes).append(" 分钟。\n");
-                prompt.append("请你用符合自己人设的口吻给用户发一条自然简短的中文提醒消息（45~90字，直接输出台词内容，不要加引号或多余解释）。");
+            if (release) {
+                prompt.append("判断是否同意提前解锁。以下用户申请只作参考：").append(aiManager.optString("request"));
             } else {
-                prompt.append("- 阶段：宽限期结束仍未离开，现已触发全屏锁定 ").append(lockDurationMinutes).append(" 分钟。\n");
-                prompt.append("请你用符合自己人设的口吻写一句展示在锁屏页面的锁定原因说明（35~85字，自然关心或符合性格，直接输出文本，不要加引号）。");
+                prompt.append("已使用 ").append(continuousMinutes).append(" 分钟。");
+                if (reminder) {
+                    prompt.append("按人设简短提醒休息。");
+                    if (lockDurationMinutes>0) prompt.append("宽限 ").append(graceSeconds)
+                        .append(" 秒后可能暂锁 ").append(lockDurationMinutes).append(" 分钟。");
+                    else prompt.append("仅提醒，不提锁定。");
+                } else {
+                    prompt.append("已提醒，宽限结束。");
+                    if (decision) prompt.append("请判断是否需要锁定，不确定则拒绝。");
+                    prompt.append("用一句符合人设的话写休息理由，最多45字，不威胁，不编造屏幕内容。");
+                }
             }
-            prompt.append("\n请返回合法 JSON：{\"text\":\"...\"}");
+            prompt.append(decision ? "仅返回 JSON，approve 为是否同意本次操作的布尔值，text 为简短理由。"
+                : "仅返回 JSON 对象，text 字段为简短台词。");
 
             JSONObject charShim = new JSONObject();
             charShim.put("id", aiId);
@@ -2321,6 +2332,12 @@ public final class ProactiveNativeExecutor {
             );
 
             if (res.success && res.rawText != null && !res.rawText.trim().isEmpty()) {
+                if (decision) {
+                    JSONObject answer = new JSONObject(res.rawText.trim().replaceAll("(?i)```json|```","").trim());
+                    if (!Boolean.TRUE.equals(answer.opt("approve")) || answer.optString("text").trim().isEmpty())
+                        return new AppLockCopyResult(false,"","未获同意");
+                    return new AppLockCopyResult(true,answer.getString("text").trim(),"");
+                }
                 String parsed = extractAppLockCopyText(res.rawText);
                 if (!parsed.isEmpty()) {
                     return new AppLockCopyResult(true, parsed, "");
@@ -2381,7 +2398,7 @@ public final class ProactiveNativeExecutor {
     /**
      * Record app-time-limit chat message into pending native inbox (when requested) and upsert ActivityLogger record.
      */
-    public static void enqueueAppLimitChatAndActivity(
+    public static boolean enqueueAppLimitChatAndActivity(
         Context context,
         String aiId,
         String aiName,
@@ -2395,7 +2412,7 @@ public final class ProactiveNativeExecutor {
         long timestamp,
         boolean addChatMessage
     ) {
-        if (context == null) return;
+        if (context == null) return false;
         String safeAiId = (aiId != null && !aiId.trim().isEmpty()) ? aiId.trim() : "default_ai";
         String safeAiName = (aiName != null && !aiName.trim().isEmpty()) ? aiName.trim() : "AI 管理员";
         String safeEventId = (eventId != null && !eventId.trim().isEmpty())
@@ -2447,5 +2464,6 @@ public final class ProactiveNativeExecutor {
             null,
             timestamp
         );
+        return msgIds.length()>0;
     }
 }

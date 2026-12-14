@@ -1,3 +1,5 @@
+import { SceneLimits } from './permissions/SceneLimits';
+import { restricted } from '../../lib/agent/ScenePolicy';
 import React, { useState, useEffect } from 'react';
 import {
   ArrowLeft,
@@ -1490,33 +1492,12 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                       游戏默认保护规则：
                     </div>
                     <p className="text-[10px] text-[#0369A1] dark:text-blue-300/90 leading-relaxed">
-                      允许感知正在游戏与使用时长；允许主动消息与通知；悬浮窗可配；严禁主动抢占前台与外部界面控制，防止对战被强退打断。
+                      允许感知正在游戏与使用时长；允许主动消息与通知；关闭悬浮和应用锁；严禁主动抢占前台与外部界面控制，防止对战被强退打断。
                     </p>
                   </div>
                 )}
 
-                {selectedSceneId === 'short_video' && (
-                  <div className="p-2.5 rounded-xl bg-[#F3E8FF] dark:bg-purple-500/10 border border-[#D8B4FE] dark:border-purple-500/30 text-[11px] text-[#6B21A8] dark:text-purple-200 space-y-2">
-                    <div className="font-semibold flex items-center gap-1">
-                      <Clock className="w-3.5 h-3.5 text-[#9333EA] dark:text-purple-400" />
-                      短视频分阶段温和介入阈值规则：
-                    </div>
-                    <div className="grid grid-cols-2 gap-2 text-[10px] text-[#6B21A8] dark:text-purple-300">
-                      <div className="p-2 rounded-lg bg-white/80 dark:bg-zinc-950/50 border border-[#D8B4FE] dark:border-purple-500/20">
-                        20 分钟: 允许主动发消息
-                      </div>
-                      <div className="p-2 rounded-lg bg-white/80 dark:bg-zinc-950/50 border border-[#D8B4FE] dark:border-purple-500/20">
-                        30 分钟: 允许轻量提醒
-                      </div>
-                      <div className="p-2 rounded-lg bg-white/80 dark:bg-zinc-950/50 border border-[#D8B4FE] dark:border-purple-500/20">
-                        45 分钟: 允许请求打开小手机
-                      </div>
-                      <div className="p-2 rounded-lg bg-white/80 dark:bg-zinc-950/50 border border-[#D8B4FE] dark:border-purple-500/20">
-                        60 分钟: 允许尝试主动提醒介入
-                      </div>
-                    </div>
-                  </div>
-                )}
+                <SceneLimits rule={sceneRules[selectedSceneId]} />
 
                 {/* 8 Configurable Dimensions */}
                 <div className="space-y-2 pt-1">
@@ -1531,7 +1512,8 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                     { key: 'allowExternalControl', label: '是否允许外部界面辅助控制', desc: '通过无障碍服务执行限流锁定或返回桌面' },
                   ].map((dim) => {
                     const rule = sceneRules[selectedSceneId];
-                    const isChecked = Boolean((rule as any)[dim.key]);
+                    const fixed = restricted(selectedSceneId, dim.key);
+                    const isChecked = !fixed && Boolean((rule as any)[dim.key]);
                     return (
                       <div
                         key={dim.key}
@@ -1542,7 +1524,7 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                           <div className="text-[10px] text-[#5B6B7C] dark:text-zinc-400">{dim.desc}</div>
                         </div>
 
-                        <ElasticToggle
+                        {fixed ? <span className="text-xs text-slate-600">保护中</span> : <ElasticToggle
                           checked={isChecked}
                           onChange={(next) => {
                             permissionManager.updateSceneRule(selectedSceneId, {
@@ -1552,7 +1534,7 @@ export const AiPermissionsApp: React.FC<AiPermissionsAppProps> = ({
                           size="sm"
                           accent="sky"
                           ariaLabel={dim.label}
-                        />
+                        />}
                       </div>
                     );
                   })}

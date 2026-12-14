@@ -260,7 +260,7 @@ class ScreenViewPipeline {
       }
     }
 
-    if (!sceneRule.allowScreen) {
+    if (!sceneRule.allowScreen || !sceneRule.allowNotification) {
       return {
         allowed: false,
         requiresAsk: false,
@@ -423,6 +423,10 @@ class ScreenViewPipeline {
       }
     }
 
+    if (!isManualDiagnosticTest && androidPermissionBridgeClient.isNativeAndroid()) {
+      const fg=await androidPermissionBridgeClient.getForegroundAppStatus();
+      permissionManager.resolveScene(fg.packageName || '');
+    }
     if (!skipPermissionCheck) {
       const check = this.getPermissionStatusForAi(aiId, {
         isAutonomous: effectiveAutonomous,

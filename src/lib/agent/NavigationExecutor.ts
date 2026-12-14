@@ -139,6 +139,15 @@ class NavigationExecutor {
       return { success: false, blockedByTier: 'DND_TODAY', message: msg };
     }
 
+    if (!userRequested) {
+      const fg=await androidPermissionBridgeClient.getForegroundAppStatus();
+      const rule=permissionManager.getSceneRule(permissionManager.resolveScene(fg.packageName || ''));
+      const external=target.type==='external_app' || target.type==='home_screen';
+      if ((external && !rule.allowExternalControl) || (!external &&
+          !(document.hidden ? rule.allowForceOpenPhone : rule.allowRequestOpenPhone))) {
+        return {success:false,blockedByTier:'SCENE_RULE',message:'当前场景禁止主动切换页面'};
+      }
+    }
     if (!skipPermissionCheck) {
 
       const aiConfig = permissionManager.getAiConfig(aiId);
