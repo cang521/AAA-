@@ -74,6 +74,8 @@ export interface GateCheckResult {
 }
 
 export interface ProactiveDispatchParams extends GateCheckParams {
+  modelRequestIds?:string[];
+  modelSelected?:boolean;
   proposedText: string;
   explicitMessages?: string[];
   deterministicMessageIds?: string[];
@@ -561,6 +563,7 @@ class ProactiveGateService {
     const runtimeState = loadProactiveRuntimeState();
 
     try {
+      const lastAt=getCharacterProactiveRuntime(params.aiId,runtimeState).lastUserMsgAt;
       const results = await chatMessageBridge.postProactiveMultiBubbleMessage(
         params.aiId,
         params.proposedText,
@@ -569,6 +572,14 @@ class ProactiveGateService {
           notifySystem: typeof params.notifySystem === 'boolean'
             ? params.notifySystem
             : Boolean(settings.systemNotificationsEnabled),
+          trace:{
+            origin:params.isFollowUpStep?'未回复跟进':params.modelSelected?'前台主动检查':params.sourceSystem||'系统事件',
+            decision:params.isFollowUpStep?'按既有计划发送，未重新生成':params.modelSelected?'系统检查后采用模型提案':'未记录决策者',
+            checks:['总暂停检查通过',...(androidPermissionBridgeClient.isNativeAndroid()?['场景允许主动消息']:[]),
+              ...(!params.isFollowUpStep?['主动消息发送检查通过']:[])],
+            elapsed:lastAt?Math.max(0,Date.now()-lastAt):undefined,
+            requests:params.modelRequestIds||[]
+          },
           triggerSource: params.triggerType,
           triggerType: params.triggerType,
           eventId: params.eventId,

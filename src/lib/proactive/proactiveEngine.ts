@@ -852,6 +852,7 @@ class ProactiveEngine {
         // 3. Plan -> Review (with max 1 retry upon local review rejection) -> Execute -> Reflect
         let approvedDecision: ProactivePlanDecision | null = null;
         let lastRequestId: string | undefined;
+        const modelRequestIds=new Set<string>();
         let totalTokenUsed = 0;
         let anyApiCallMade = false;
         let lastApiErrorMessage: string | undefined;
@@ -869,7 +870,7 @@ class ProactiveEngine {
             latestEpisode
           );
 
-          if (generated.requestId) lastRequestId = generated.requestId;
+          if (generated.requestId) {lastRequestId = generated.requestId; modelRequestIds.add(lastRequestId);}
           if (generated.apiCallMade) anyApiCallMade = true;
           if (typeof generated.tokenUsed === 'number' && Number.isFinite(generated.tokenUsed)) {
             totalTokenUsed += generated.tokenUsed;
@@ -1157,6 +1158,7 @@ class ProactiveEngine {
           );
 
           const dispatchRes = await proactiveGate.dispatchProactiveMessage({
+            modelRequestIds:[...modelRequestIds],modelSelected:true,
             aiId: char.id,
             triggerType: selected.triggerType,
             priority: selected.priority,
