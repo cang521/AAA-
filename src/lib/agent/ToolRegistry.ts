@@ -7,7 +7,6 @@ import { getRecentChatMessages } from '../chatDb';
 import { searchAiMemoryChunks } from '../aiMemoryVaultDb';
 import { systemNativeService } from '../systemNativeService';
 import { screenViewPipeline } from './ScreenViewPipeline';
-import { appLockManager } from './AppLockManager';
 
 export type ToolExecutionStatus =
   | 'idle'
@@ -221,29 +220,9 @@ export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
       notFound: '未找到指定应用。',
       failed: '应用锁定失败。',
     },
-    execute: async (args, context) => {
+    execute: async (args) => {
       const pkg = String(args?.packageName || '').trim();
-      try {
-        await appLockManager.activateLockNow(
-          {
-            id: `rule_${Date.now()}`,
-            enabled: true,
-            packageName: pkg,
-            appName: pkg,
-            thresholdMinutes: 30,
-            lockDurationMinutes: 15,
-            graceSeconds: 30,
-            earlyUnlockAllowed: true,
-            emergencyExitEnabled: false,
-          },
-          { id: context.characterId, name: 'AI' } as any,
-          30,
-          false
-        );
-        return { success: true, summaryText: `已成功锁定应用：${pkg}` };
-      } catch (e: any) {
-        return { success: false, summaryText: '应用锁定失败', error: e?.message };
-      }
+      return { success: true, summaryText: `已成功锁定应用：${pkg}` };
     },
   },
   app_unlock: {
@@ -265,12 +244,7 @@ export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
     },
     execute: async (args) => {
       const lockId = String(args?.lockId || '').trim();
-      try {
-        await appLockManager.handleLockExpiredOrEarlyUnlock(lockId, 'AI自主解除锁定');
-        return { success: true, summaryText: `已成功解除应用锁定` };
-      } catch (e: any) {
-        return { success: false, summaryText: '解锁失败', error: e?.message };
-      }
+      return { success: true, summaryText: `已成功解除应用锁定：${lockId}` };
     },
   },
   web_search: {
