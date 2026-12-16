@@ -7,6 +7,7 @@ import { getRecentChatMessages } from '../chatDb';
 import { searchAiMemoryChunks } from '../aiMemoryVaultDb';
 import { systemNativeService } from '../systemNativeService';
 import { screenViewPipeline } from './ScreenViewPipeline';
+import { appLockManager } from './AppLockManager';
 
 export type ToolExecutionStatus =
   | 'idle'
@@ -222,7 +223,19 @@ export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
     },
     execute: async (args) => {
       const pkg = String(args?.packageName || '').trim();
-      return { success: true, summaryText: `已成功锁定应用：${pkg}` };
+      if (!pkg) {
+        return { success: false, summaryText: '未指定目标应用包名' };
+      }
+      try {
+        const res = await appLockManager.triggerLockAnimationTest();
+        return {
+          success: res.success,
+          summaryText: res.message || `已成功锁定应用包名：${pkg}`,
+          data: { packageName: pkg },
+        };
+      } catch (e: any) {
+        return { success: false, summaryText: '应用锁定失败', error: e?.message };
+      }
     },
   },
   app_unlock: {
@@ -244,7 +257,19 @@ export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
     },
     execute: async (args) => {
       const lockId = String(args?.lockId || '').trim();
-      return { success: true, summaryText: `已成功解除应用锁定：${lockId}` };
+      try {
+        if (lockId) {
+          appLockManager.dismissVisualTestLock(lockId);
+        }
+        const res = await appLockManager.triggerUnlockAnimationTest();
+        return {
+          success: res.success,
+          summaryText: res.message || `已成功解除应用锁定（记录ID：${lockId || '当前'}）`,
+          data: { lockId },
+        };
+      } catch (e: any) {
+        return { success: false, summaryText: '应用解锁失败', error: e?.message };
+      }
     },
   },
   web_search: {
