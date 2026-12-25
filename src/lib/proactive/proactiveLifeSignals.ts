@@ -39,8 +39,13 @@ export interface LocalActivitySnapshot {
   unlocked?: boolean;
   lastLockAt?: number;
   lastUnlockAt?: number;
+  lastScreenOnAt?: number;
+  lastScreenOffAt?: number;
   continuousActiveMinutes?: number;
+  currentAppPackage?: string;
   currentAppCategory?: 'game' | 'video' | 'social' | 'work' | 'other' | 'none';
+  currentAppDurationMinutes?: number;
+  previousAppPackage?: string;
   previousAppCategory?: 'game' | 'video' | 'social' | 'work' | 'other' | 'none';
   previousSessionMinutes?: number;
   lastUserChatAt?: number;
@@ -99,19 +104,26 @@ export function detectLifeSignals(
     pause!.allowDynamicReeval !== false &&
     /(睡|晚安|休息|sleep)/i.test(pause!.reason || '');
 
-  // 1. Sleep re-evaluation: AI inferred sleep, yet user stayed active 45m+ in apps
-  if (isAiInferredSleepPause && activeMins >= 45 && canEmit('sleep_reeval', 60 * 60 * 1000)) {
+  // 1. Sleep re-evaluation: AI inferred sleep, yet user stayed active 45m+ in apps (unlocked === true)
+  if (
+    isAiInferredSleepPause &&
+    snapshot.unlocked === true &&
+    activeMins >= 45 &&
+    canEmit('sleep_reeval', 60 * 60 * 1000)
+  ) {
     events.push({
       eventId: `life_sleep_reeval_${Math.floor(now / (60 * 60 * 1000))}`,
       type: 'sleep_reeval',
       summary: `此前推测用户已休息，但用户仍持续活跃使用手机约 ${Math.round(activeMins)} 分钟，可重新评估是否自然关心`,
       detectedAt: now,
       shouldReevalAiSleepPause: true,
+      appCategory: snapshot.currentAppCategory,
       durationMinutes: Math.round(activeMins),
     });
   }
 
-  // 2. Possible wake-up: overnight long lock (>= 5h) + morning window (05:30 - 11:30) + unlocked + active >= 5m
+  // 2. Possible wake-up: overnight long lock (>= 5h) + morning window (05:30 - 11:30) + explicitly unlocked + active >= 5m
+  // Brief screen-on or time-check (< 5m or still locked) MUST NOT trigger wake-up.
   const cal = new Date(now);
   const minsOfDay = cal.getHours() * 60 + cal.getMinutes();
   const isMorningWindow = minsOfDay >= 5 * 60 + 30 && minsOfDay <= 11 * 60 + 30;
@@ -121,7 +133,7 @@ export function detectLifeSignals(
       : 0;
   if (
     isMorningWindow &&
-    snapshot.unlocked &&
+    snapshot.unlocked === true &&
     lockDurationMs >= 5 * 3600 * 1000 &&
     activeMins >= 5 &&
     canEmit('possible_wake_up', 6 * 3600 * 1000)
@@ -136,7 +148,30 @@ export function detectLifeSignals(
     });
   }
 
-  // 3. Game / leisure ended
+  // 3. Long leisure / social / video / game browsing session (>= 30m in same category)
+  const curCat = snapshot.currentAppCategory;
+  const curAppMins =
+    typeof snapshot.currentAppDurationMinutes === 'number' && snapshot.currentAppDurationMinutes > 0
+      ? snapshot.currentAppDurationMinutes
+      : activeMins;
+  if (
+    snapshot.unlocked === true &&
+    (curCat === 'social' || curCat === 'video' || curCat === 'game') &&
+    curAppMins >= 30 &&
+    canEmit('leisure_session_long', 90 * 60 * 1000)
+  ) {
+    const label = curCat === 'game' ? '游戏' : curCat === 'video' ? '视频/短视频' : '社交/图文应用';
+    events.push({
+      eventId: `life_leisure_long_${curCat}_${Math.floor(now / (90 * 60 * 1000))}`,
+      type: 'leisure_session_long',
+      summary: `用户已持续浏览${label}约 ${Math.round(curAppMins)} 分钟`,
+      detectedAt: now,
+      appCategory: curCat,
+      durationMinutes: Math.round(curAppMins),
+    });
+  }
+
+  // 4. Game / leisure ended
   if (
     (snapshot.previousAppCategory === 'game' || snapshot.previousAppCategory === 'video') &&
     (snapshot.previousSessionMinutes || 0) >= 20 &&
@@ -155,11 +190,11 @@ export function detectLifeSignals(
     });
   }
 
-  // 4. Sustained active phone usage without chatting for >= 2h
+  // 5. Sustained active phone usage without chatting for >= 2h (requires explicit unlocked === true)
   const chatGapHours =
     snapshot.lastUserChatAt && snapshot.lastUserChatAt > 0 ? (now - snapshot.lastUserChatAt) / 3600000 : 0;
   if (
-    snapshot.unlocked &&
+    snapshot.unlocked === true &&
     activeMins >= 25 &&
     chatGapHours >= 2 &&
     canEmit('active_no_chat_gap', 2 * 3600 * 1000)

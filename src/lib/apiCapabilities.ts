@@ -470,6 +470,9 @@ export interface ResolvedTextGenerationConfig {
   apiProtocol: ApiProtocolType;
   customHeaders?: Record<string, string>;
   timeoutMs: number;
+  temperature?: number;
+  maxTokens?: number;
+  stream?: boolean;
   thinkingConfig?: ThinkingOutputSettings;
 }
 
@@ -627,6 +630,44 @@ export function resolveTextGenerationConfig(
       ? apiConfig.thinkingConfig
       : undefined;
 
+  const pickFiniteNumber = (...candidates: any[]): number | undefined => {
+    for (const v of candidates) {
+      if (v === undefined || v === null || v === '') continue;
+      const n = Number(v);
+      if (Number.isFinite(n)) return n;
+    }
+    return undefined;
+  };
+
+  const rawTemp = pickFiniteNumber(
+    characterModelConfig?.temperature,
+    nestedText?.temperature,
+    apiConfig?.textTemperature,
+    apiConfig?.temperature
+  );
+  const temperature =
+    rawTemp !== undefined ? Math.min(2, Math.max(0, rawTemp)) : undefined;
+
+  const rawMaxTokens = pickFiniteNumber(
+    characterModelConfig?.maxTokens,
+    nestedText?.maxTokens,
+    apiConfig?.textMaxTokens,
+    apiConfig?.maxTokens
+  );
+  const maxTokens =
+    rawMaxTokens !== undefined && rawMaxTokens > 0
+      ? Math.min(32768, Math.max(64, Math.round(rawMaxTokens)))
+      : undefined;
+
+  const stream =
+    typeof nestedText?.stream === 'boolean'
+      ? nestedText.stream
+      : typeof apiConfig?.textStream === 'boolean'
+      ? apiConfig.textStream
+      : typeof apiConfig?.stream === 'boolean'
+      ? apiConfig.stream
+      : undefined;
+
   return {
     apiKey,
     baseUrl,
@@ -635,6 +676,9 @@ export function resolveTextGenerationConfig(
     apiProtocol,
     customHeaders,
     timeoutMs,
+    ...(temperature !== undefined ? { temperature } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(stream !== undefined ? { stream } : {}),
     thinkingConfig,
   };
 }

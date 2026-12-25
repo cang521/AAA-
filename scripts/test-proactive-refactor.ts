@@ -226,6 +226,13 @@ test('M04-02 migration upgrades legacy factory defaults but preserves custom ove
 
 // ---------------- Module 06: Self-Block Prevention & Upgrade Migration ----------------
 test('M06-01 AI_INFERRED pause does NOT self-block in canSendAfterGeneration', () => {
+  memStore.set(
+    PROACTIVE_SETTINGS_KEY,
+    JSON.stringify({
+      ...DEFAULT_PROACTIVE_SETTINGS,
+      quietHours: { enabled: false, startStr: '23:30', endStr: '08:00' },
+    })
+  );
   applyAiTemporaryPause(60, 'AI本轮后暂停', Date.now(), { sourceAiId: 'char_x', category: 'ai_inferred' });
   const check = proactiveGate.canSendAfterGeneration('char_x', 'medium');
   assert.equal(check.allowed, true, `AI_INFERRED must not self-block: ${check.reason}`);
@@ -370,6 +377,297 @@ test('M08-03 manualDormant stays dormant even after minimal eval or user msg', (
   const st = getCharacterDormancyState('char_m');
   assert.equal(st.manualDormant, true);
   assert.equal(evaluateCharacterDormancy(st, NOW + 3000).allowProactiveEval, false);
+});
+
+// ---------------- 10-Module Refactor: 24 Acceptance Scenarios ----------------
+const { resolveTextGenerationConfig } = await import('../src/lib/apiCapabilities');
+const { resolveCharacterIdentityMode, buildIdentityModeHeader } = await import(
+  '../src/lib/characterIdentity'
+);
+const {
+  resolveCharacterTimeConfig,
+  resolveEffectiveCharacterNow,
+  formatMessageTimestampForPrompt,
+  buildTimePerceptionPromptBlock,
+} = await import('../src/lib/characterTimePerception');
+const { resolveCharacterReplyMode, applyCharacterReplyMode } = await import(
+  '../src/lib/wechatMultiBubble'
+);
+const {
+  validateAndNormalizeProactiveResponse,
+  describeInterventionOutcome,
+} = await import('../src/lib/proactive/proactiveSchema');
+const {
+  upsertOngoingTopic,
+  getActiveOngoingTopics,
+  isTopicClosedOrSuppressed,
+  updateOngoingTopicsFromUserMessage,
+  correlateMultiEventTopics,
+  selectReviewCandidates,
+  recordTopicFeedback,
+  evaluateTopicRestraint,
+  expireStaleTopics,
+} = await import('../src/lib/proactive/ongoingTopicsStore');
+const { buildProactiveMemoryContext } = await import('../src/lib/UnifiedMemoryRetriever');
+const { parseUnifiedChatResponse } = await import('../src/lib/aiReply/turnMetaHelpers');
+
+test('S01-S02 life signals require explicit unlocked=true and never infer wake-up from brief locked screen-on', () => {
+  const locked = detectLifeSignals(
+    {
+      nowMs: NOW,
+      screenOn: true,
+      unlocked: false,
+      lastLockAt: NOW - 8 * HOUR,
+      lastScreenOnAt: NOW - 10000,
+    },
+    {}
+  );
+  assert.equal(locked.some((e) => e.type === 'possible_wake_up' || e.type === 'sleep_reeval'), false);
+
+  const unavailable = detectLifeSignals({ nowMs: NOW, continuousActiveMinutes: 60 }, {});
+  assert.equal(unavailable.some((e) => e.type === 'possible_wake_up' || e.type === 'sleep_reeval'), false);
+});
+
+test('S03 leisure_session_long fires after >=30m unlocked social/video/game session', () => {
+  const events = detectLifeSignals(
+    {
+      nowMs: NOW,
+      unlocked: true,
+      currentAppPackage: 'com.example.video',
+      currentAppCategory: 'video',
+      currentAppDurationMinutes: 45,
+      continuousActiveMinutes: 45,
+    },
+    {}
+  );
+  assert.ok(events.some((e) => e.type === 'leisure_session_long'));
+});
+
+test('S04-S05 all 7 casual phrases do NOT trigger DND; explicit 2h DND matches USER_EXPLICIT', () => {
+  const banned = [
+    '我今天上班',
+    '我明天要工作',
+    '我昨天睡了八个小时',
+    '我准备吃饭',
+    '我好困',
+    '我可能一会儿去睡觉',
+    '你怎么还没有睡觉？',
+  ];
+  for (const phrase of banned) {
+    const r = parseUserBusyPauseIntent(phrase, NOW);
+    assert.equal(r.matched, false, `Casual phrase must NOT trigger DND: ${phrase}`);
+  }
+  const explicit = parseUserBusyPauseIntent('两小时内不要打扰我', NOW);
+  assert.equal(explicit.matched, true);
+  assert.equal(explicit.category, 'explicit_time');
+  assert.ok(explicit.pauseUntilMs && explicit.pauseUntilMs >= NOW + 115 * 60000);
+});
+
+test('S06-S07 WAIT/SKIP/REVIEW_LATER/CLOSE never persist future messages or followUpPlan', () => {
+  for (const rawAction of ['WAIT', 'SKIP', 'REVIEW_LATER', 'CLOSE', 'cancel', 'defer']) {
+    const res = validateAndNormalizeProactiveResponse(
+      {
+        action: rawAction,
+        messages: ['不应保存的未来消息'],
+        followUpPlan: [{ stepId: 'f1', delayMinutes: 15, messages: ['不应存在'] }],
+      },
+      NOW
+    );
+    assert.equal(res.valid, true, `Action ${rawAction} should validate`);
+    assert.deepEqual(res.data?.messages, [], `${rawAction} must strip messages`);
+    assert.deepEqual(res.data?.followUpPlan, [], `${rawAction} must strip followUpPlan`);
+  }
+  const skipOutcome = describeInterventionOutcome('skip');
+  assert.equal(skipOutcome.closesTopic, false);
+  assert.equal(skipOutcome.keepsTopicForReview, true);
+  const reviewOutcome = describeInterventionOutcome('review_later');
+  assert.equal(reviewOutcome.keepsTopicForReview, true);
+  assert.equal(reviewOutcome.closesEpisode, false);
+  const parsedTurn = parseUnifiedChatResponse(
+    JSON.stringify({
+      messages: ['好的'],
+      pauseDecision: { action: 'PAUSE', durationMinutes: 99999, reason: 'test' },
+    })
+  );
+  assert.ok(parsedTurn.pauseDecision && parsedTurn.pauseDecision.durationMinutes <= 1440);
+});
+
+test('S08-S09 unified API config honors character override -> textApiConfig -> global apiConfig', () => {
+  const globalCfg = resolveTextGenerationConfig({
+    providerType: 'openai_compatible',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-test-placeholder',
+    model: 'global-model',
+    temperature: 0.7,
+    maxTokens: 1024,
+  });
+  assert.equal(globalCfg.model, 'global-model');
+  assert.equal(globalCfg.temperature, 0.7);
+  assert.equal(globalCfg.maxTokens, 1024);
+
+  const nestedCfg = resolveTextGenerationConfig(
+    {
+      textApiConfig: {
+        providerType: 'openai_compatible',
+        baseUrl: 'https://nested.example.com/v1',
+        apiKey: 'sk-nested-placeholder',
+        model: 'nested-model',
+        temperature: 0.5,
+        maxTokens: 512,
+      },
+      model: 'flat-model',
+    } as any,
+    { modelName: 'char-model', temperature: 0.3, maxTokens: 2048 }
+  );
+  assert.equal(nestedCfg.model, 'char-model');
+  assert.equal(nestedCfg.temperature, 0.3);
+  assert.equal(nestedCfg.maxTokens, 2048);
+  assert.equal(nestedCfg.baseUrl, 'https://nested.example.com/v1');
+});
+
+test('S10-S11 identityMode separates native_ai from roleplay without leaking human-body claims', () => {
+  assert.equal(resolveCharacterIdentityMode({ persona: '' }), 'native_ai');
+  assert.equal(resolveCharacterIdentityMode({ persona: '高校教师' }), 'roleplay');
+  assert.equal(resolveCharacterIdentityMode({ identityMode: 'native_ai', persona: '高校教师' }), 'native_ai');
+
+  const nativeHeader = buildIdentityModeHeader({
+    mode: 'native_ai',
+    name: '小助手',
+    personality: '温和理性',
+    context: 'chat',
+  });
+  assert.ok(nativeHeader.includes('原生AI') && nativeHeader.includes('不要假装自己是真人'));
+
+  const rpHeader = buildIdentityModeHeader({
+    mode: 'roleplay',
+    name: '林夏',
+    persona: '建筑设计师',
+    context: 'chat',
+  });
+  assert.ok(rpHeader.includes('林夏') && rpHeader.includes('建筑设计师'));
+});
+
+test('S12-S15 time perception modes (realtime / custom / disabled) and dual timestamps stay isolated', () => {
+  const realChar = { timeConfig: { timeMode: 'realtime' as const } };
+  const disabledChar = { timeConfig: { timeMode: 'disabled' as const } };
+  const customBase = new Date(2030, 0, 5, 20, 0, 0).getTime();
+  const customChar = {
+    timeConfig: {
+      timeMode: 'custom' as const,
+      virtualDateTimeMs: customBase,
+      virtualAnchorRealMs: NOW,
+      autoFlow: true,
+      flowRate: 2,
+      paused: false,
+    },
+  };
+
+  assert.equal(resolveCharacterTimeConfig(realChar).timeMode, 'realtime');
+  assert.equal(resolveEffectiveCharacterNow(disabledChar, NOW).effectiveNowMs, null);
+  assert.equal(formatMessageTimestampForPrompt({ timestamp: NOW }, disabledChar), '');
+  const effCustom = resolveEffectiveCharacterNow(customChar, NOW + HOUR);
+  assert.equal(effCustom.isVirtual, true);
+  assert.equal(effCustom.effectiveNowMs, customBase + 2 * HOUR);
+
+  const disabledBlock = buildTimePerceptionPromptBlock({ character: disabledChar, realNowMs: NOW });
+  assert.ok(disabledBlock.includes('已关闭'));
+  const customBlock = buildTimePerceptionPromptBlock({ character: customChar, realNowMs: NOW });
+  assert.ok(customBlock.includes('2030-01-05'));
+});
+
+test('S16-S17 per-character replyMode (split vs whole) isolates characters from global setting', () => {
+  const charWhole = { replySettings: { replyMode: 'whole' as const } };
+  const charSplit = { replySettings: { replyMode: 'split' as const } };
+  const sample = '第一句话！第二句话。第三句话？';
+
+  assert.equal(resolveCharacterReplyMode(charWhole, true), 'whole');
+  assert.equal(resolveCharacterReplyMode(charSplit, false), 'split');
+
+  const wholeOut = applyCharacterReplyMode([sample], sample, charWhole, {
+    maxBubbles: 4,
+    globalFallbackEnabled: true,
+  });
+  assert.equal(wholeOut.length, 1);
+  assert.equal(wholeOut[0], sample);
+
+  const splitOut = applyCharacterReplyMode([sample], sample, charSplit, {
+    maxBubbles: 4,
+    globalFallbackEnabled: false,
+  });
+  assert.ok(splitOut.length >= 2, `Expected split bubbles >= 2, got ${JSON.stringify(splitOut)}`);
+});
+
+test('S18-S19 buildProactiveMemoryContext strictly respects context_care=DENY', async () => {
+  const denied = await buildProactiveMemoryContext({
+    character: { id: 'char_p', name: '测试', memories: ['秘密记忆'] } as any,
+    triggerSummary: '秘密',
+    contextCareAllowed: false,
+  });
+  assert.equal(denied.hitCount, 0);
+  assert.deepEqual(denied.sources, []);
+  assert.ok(denied.formattedPromptBlock.includes('屏蔽'));
+});
+
+test('S20-S24 OngoingTopic completion, TTL expiry, multi-event correlation, single-unreplied restraint, and reactivation', () => {
+  const t1 = upsertOngoingTopic({
+    characterId: 'char_t',
+    title: '周五项目汇报PPT',
+    summary: '准备周五项目汇报的PPT',
+    sourceType: 'chat',
+    priority: 'high',
+    nowMs: NOW,
+  });
+  const t2 = upsertOngoingTopic({
+    characterId: 'char_t',
+    title: '项目汇报演讲稿',
+    summary: '修改项目汇报演讲稿',
+    sourceType: 'life_event',
+    priority: 'medium',
+    nowMs: NOW,
+  });
+  const tOld = upsertOngoingTopic({
+    characterId: 'char_t',
+    title: '旧提醒',
+    summary: '上周过期的提醒',
+    sourceType: 'followup_item',
+    expiresAt: NOW - 1000,
+    nowMs: NOW - HOUR,
+  });
+
+  // Other character isolation
+  assert.equal(getActiveOngoingTopics('char_other', NOW).length, 0);
+
+  // Expiry
+  const expiredCount = expireStaleTopics('char_t', NOW);
+  assert.equal(expiredCount, 1);
+  assert.equal(isTopicClosedOrSuppressed('char_t', tOld.topicId, NOW), true);
+
+  // Multi-event correlation
+  const corr = correlateMultiEventTopics(getActiveOngoingTopics('char_t', NOW));
+  assert.ok(corr.length >= 1, 'Expected correlated topics on shared keywords');
+
+  // Single unreplied greeting / prompt does NOT suppress topic or character (Scenario 21)
+  recordTopicFeedback('char_t', t1.topicId, { prompted: true, ignored: true, nowMs: NOW });
+  assert.equal(evaluateTopicRestraint('char_t', t1.topicId).restrained, false);
+
+  // Repeated ignoring lowers ONLY that topic
+  recordTopicFeedback('char_t', t1.topicId, { prompted: true, ignored: true, nowMs: NOW + 1000 });
+  assert.equal(evaluateTopicRestraint('char_t', t1.topicId).restrained, true);
+  assert.equal(evaluateTopicRestraint('char_t', t2.topicId).restrained, false);
+
+  // Dormant returns [] review candidates (0 extra model calls)
+  assert.equal(selectReviewCandidates('char_t', NOW, { isDormant: true }).length, 0);
+
+  // User re-mention reactivates suppressed topic
+  const react = updateOngoingTopicsFromUserMessage('char_t', 'u_1', '关于周五项目汇报PPT我想再改改', NOW + 2000);
+  assert.ok(react.reactivated.includes(t1.topicId));
+  assert.equal(evaluateTopicRestraint('char_t', t1.topicId).restrained, false);
+
+  // User completion closes topic & stops follow-up (Scenario 20)
+  const done = updateOngoingTopicsFromUserMessage('char_t', 'u_2', '周五项目汇报PPT已经做完了', NOW + 3000);
+  assert.ok(done.completed.includes(t1.topicId));
+  assert.equal(isTopicClosedOrSuppressed('char_t', t1.topicId, NOW + 4000), true);
+  assert.equal(evaluateTopicRestraint('char_t', t1.topicId).restrained, true);
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed`);

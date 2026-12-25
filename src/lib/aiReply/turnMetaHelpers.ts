@@ -8,6 +8,12 @@ export interface UnifiedChatParseResult {
   pauseProactiveMinutes?: number;
   pauseReason?: string;
   clearProactivePause?: boolean;
+  pauseDecision?: {
+    pauseDecision: 'PAUSE' | 'NONE' | 'CLEAR';
+    durationMinutes: number;
+    reason: string;
+    allowDynamicReevaluation: boolean;
+  };
   usedPlainTextFallback: boolean;
 }
 
@@ -119,13 +125,43 @@ export function parseUnifiedChatResponse(rawText: string): UnifiedChatParseResul
     const reasoningSummary = sanitizeUnifiedTextField(
       parsedObj.reasoningSummary ?? parsedObj.reply?.reasoningSummary
     );
-    const rawPauseMinutes = parsedObj.pauseProactiveMinutes;
+    const structuredPause =
+      parsedObj.pauseDecision && typeof parsedObj.pauseDecision === 'object'
+        ? parsedObj.pauseDecision
+        : null;
+    const rawAction = String(
+      structuredPause?.pauseDecision || structuredPause?.action || ''
+    ).toUpperCase();
+    const rawPauseMinutes =
+      structuredPause?.durationMinutes !== undefined
+        ? structuredPause.durationMinutes
+        : parsedObj.pauseProactiveMinutes;
+    // AI-emitted pause duration is always safely capped to <= 1440m (24h)
     const pauseProactiveMinutes =
-      typeof rawPauseMinutes === 'number' && Number.isFinite(rawPauseMinutes) && rawPauseMinutes > 0
-        ? Math.min(10080, Math.max(10, Math.round(rawPauseMinutes)))
+      rawAction !== 'NONE' &&
+      rawAction !== 'CLEAR' &&
+      typeof rawPauseMinutes === 'number' &&
+      Number.isFinite(rawPauseMinutes) &&
+      rawPauseMinutes > 0
+        ? Math.min(1440, Math.max(15, Math.round(rawPauseMinutes)))
         : undefined;
-    const pauseReason = sanitizeUnifiedTextField(parsedObj.pauseReason) || undefined;
-    const clearProactivePause = parsedObj.clearProactivePause === true && !pauseProactiveMinutes;
+    const pauseReason =
+      sanitizeUnifiedTextField(structuredPause?.reason ?? parsedObj.pauseReason) || undefined;
+    const clearProactivePause =
+      (rawAction === 'CLEAR' || parsedObj.clearProactivePause === true) && !pauseProactiveMinutes;
+
+    const pauseDecision =
+      rawAction === 'PAUSE' || rawAction === 'NONE' || rawAction === 'CLEAR'
+        ? {
+            pauseDecision: rawAction as 'PAUSE' | 'NONE' | 'CLEAR',
+            durationMinutes: pauseProactiveMinutes || 0,
+            reason: pauseReason || '',
+            allowDynamicReevaluation:
+              typeof structuredPause?.allowDynamicReevaluation === 'boolean'
+                ? structuredPause.allowDynamicReevaluation
+                : true,
+          }
+        : undefined;
 
     return {
       parsedObj,
@@ -135,6 +171,7 @@ export function parseUnifiedChatResponse(rawText: string): UnifiedChatParseResul
       ...(pauseProactiveMinutes ? { pauseProactiveMinutes } : {}),
       ...(pauseReason ? { pauseReason } : {}),
       ...(clearProactivePause ? { clearProactivePause } : {}),
+      ...(pauseDecision ? { pauseDecision } : {}),
       usedPlainTextFallback: false,
     };
   }

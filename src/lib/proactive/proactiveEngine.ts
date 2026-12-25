@@ -23,11 +23,24 @@ import { detectLifeSignals, markLifeSignalEmitted } from './proactiveLifeSignals
 import {
   validateAndNormalizeProactiveResponse,
   mapStructuredToLegacyAction,
+  describeInterventionOutcome,
 } from './proactiveSchema';
+import {
+  expireStaleTopics,
+  getActiveOngoingTopics,
+  isTopicClosedOrSuppressed,
+  syncOngoingTopicsFromLifeEvents,
+  correlateMultiEventTopics,
+  selectReviewCandidates,
+  recordTopicFeedback,
+  evaluateTopicRestraint,
+} from './ongoingTopicsStore';
+import { buildProactiveMemoryContext } from '../UnifiedMemoryRetriever';
 import {
   scheduleNativeFollowUpStep,
   scheduleNativeFollowUpAt,
   syncProactiveStateToNative,
+  getNativeDeviceLifeState,
 } from './proactiveNativeBridge';
 import {
   loadCharacters,
@@ -512,13 +525,28 @@ class ProactiveEngine {
 
         const candidates: ProactiveTriggerCandidate[] = [];
 
-        // Module 03: Dynamic life signals (strictly zero extra permissions; re-evals AI_INFERRED sleep pause ONLY)
+        // Module 01: Dynamic life signals from REAL native device state (NEVER hardcode unlocked: true)
         if (appAwarenessPerm !== 'DENY' && deviceContext) {
           const activePauseForChar = getActiveProactivePauseState(now.getTime(), char.id);
+          const nativeLife = await getNativeDeviceLifeState();
           const lifeSignals = detectLifeSignals({
             nowMs: now.getTime(),
-            unlocked: true,
-            continuousActiveMinutes: deviceContext.foregroundDurationMinutes || 0,
+            screenOn: nativeLife.available ? nativeLife.screenOn : undefined,
+            unlocked: nativeLife.available ? nativeLife.unlocked : undefined,
+            lastLockAt: nativeLife.available ? nativeLife.lastLockAt : undefined,
+            lastUnlockAt: nativeLife.available ? nativeLife.lastUnlockAt : undefined,
+            lastScreenOnAt: nativeLife.available ? nativeLife.lastScreenOnAt : undefined,
+            lastScreenOffAt: nativeLife.available ? nativeLife.lastScreenOffAt : undefined,
+            currentAppPackage: nativeLife.available ? nativeLife.currentAppPackage : undefined,
+            currentAppCategory: nativeLife.available ? nativeLife.currentAppCategory : undefined,
+            currentAppDurationMinutes: nativeLife.available ? nativeLife.currentAppDurationMinutes : undefined,
+            previousAppPackage: nativeLife.available ? nativeLife.previousAppPackage : undefined,
+            previousAppCategory: nativeLife.available ? nativeLife.previousAppCategory : undefined,
+            previousSessionMinutes: nativeLife.available ? nativeLife.previousSessionMinutes : undefined,
+            continuousActiveMinutes:
+              nativeLife.available && typeof nativeLife.continuousActiveMinutes === 'number'
+                ? nativeLife.continuousActiveMinutes
+                : deviceContext.foregroundDurationMinutes || 0,
             lastUserChatAt: effectiveLastUserAt,
             activeAiPause: activePauseForChar,
           });
@@ -642,10 +670,19 @@ class ProactiveEngine {
           }
         }
 
-        // 4. Follow-up Topics Candidate (gated by context_care)
+        // Module 09: Expire stale ongoing topics for this character (never touches chat history)
+        expireStaleTopics(char.id, now.getTime());
+
+        // 4. Follow-up Topics Candidate (gated by context_care & OngoingTopic validity/restraint)
         if (contextCarePerm !== 'DENY' && settings.followupTopics.enabled) {
           for (const item of settings.followupTopics.items || []) {
             if (item.status === 'pending' && !item.hasFollowedUp && item.targetDateStr <= todayStr) {
+              if (
+                isTopicClosedOrSuppressed(char.id, item.title, now.getTime()) ||
+                evaluateTopicRestraint(char.id, item.title).restrained
+              ) {
+                continue;
+              }
               const eventId = `followup_${item.id}`;
               if (!charRuntime.handledEventIds.includes(eventId)) {
                 candidates.push({
@@ -784,10 +821,18 @@ class ProactiveEngine {
             status: ['pending', 'ongoing', 'waiting'],
             characterId: char.id,
           });
+          syncOngoingTopicsFromLifeEvents(char.id, activeEvents, now.getTime());
 
           const nowMs = Date.now();
           for (const lifeEvt of activeEvents) {
             if (lifeEvt.followUpCount >= 5) continue;
+            if (
+              isTopicClosedOrSuppressed(char.id, `life_${lifeEvt.id}`, nowMs) ||
+              isTopicClosedOrSuppressed(char.id, lifeEvt.title, nowMs) ||
+              evaluateTopicRestraint(char.id, `life_${lifeEvt.id}`).restrained
+            ) {
+              continue;
+            }
             const dueTime = lifeEvt.nextFollowUpAt || lifeEvt.createdAt + 3600000 * 4;
             if (nowMs >= dueTime) {
               const eventId = `life_evt_follow_${lifeEvt.id}_${todayStr}_${char.id}`;
@@ -978,6 +1023,7 @@ class ProactiveEngine {
         let lastApiErrorMessage: string | undefined;
         let lastDecisionOutcome: 'deferred' | 'api_failed' | undefined;
         let lastRejectReason: string | undefined;
+        let generatedMemoryMeta: Record<string, any> | null = null;
         const maxAttempts = 2;
 
         for (let attemptIdx = 0; attemptIdx < maxAttempts; attemptIdx++) {
@@ -989,6 +1035,9 @@ class ProactiveEngine {
             apiConfig,
             latestEpisode
           );
+          if (generated.memoryRetrievalMeta) {
+            generatedMemoryMeta = generated.memoryRetrievalMeta;
+          }
 
           if (generated.requestId) lastRequestId = generated.requestId;
           if (generated.apiCallMade) anyApiCallMade = true;
@@ -1056,14 +1105,31 @@ class ProactiveEngine {
             break;
           }
 
-          if (generated.decision.structuredAction === 'defer') {
+          // Module 10: Handle SKIP / REVIEW_LATER / DEFER (WAIT) distinctly without closing valid topics
+          if (
+            generated.decision.structuredAction === 'defer' ||
+            generated.decision.structuredAction === 'skip' ||
+            generated.decision.structuredAction === 'review_later'
+          ) {
             commitAiPauseIfNeeded();
             if (dormancy.tier === 'minimal_daily') recordMinimalDailyEval(char.id, Date.now());
+            const outcome = describeInterventionOutcome(generated.decision.structuredAction);
             lastDecisionOutcome = 'deferred';
-            lastRejectReason = generated.decision.decisionSummary || '模型决定暂缓发送 (defer)';
+            lastRejectReason =
+              generated.decision.decisionSummary ||
+              `模型决定 ${outcome.mode}（未保存未来预生成消息）`;
             const nowDefer = Date.now();
-            const followUpAtMs = generated.decision.followUpAt || null;
-            const waitExpiresAt = followUpAtMs || generated.decision.nextCheckAt || nowDefer + 90 * 60000;
+            const followUpAtMs =
+              generated.decision.structuredAction === 'skip'
+                ? null
+                : generated.decision.followUpAt || null;
+            const defaultDelayMs =
+              generated.decision.structuredAction === 'review_later'
+                ? 180 * 60000
+                : generated.decision.structuredAction === 'skip'
+                ? 60 * 60000
+                : 90 * 60000;
+            const waitExpiresAt = followUpAtMs || generated.decision.nextCheckAt || nowDefer + defaultDelayMs;
             appendRejectedAttemptToEpisode(
               latestEpisode.episodeId,
               {
@@ -1343,6 +1409,20 @@ class ProactiveEngine {
                 ? [dispatchRes.messageId]
                 : [];
 
+            // Module 10: Track topic-level prompt feedback (never suppresses character on 1 greeting)
+            const topicKey =
+              selected.eventData?.id
+                ? `life_${selected.eventData.id}`
+                : selected.eventData?.topicTitle || selected.eventData?.title || '';
+            if (topicKey && selected.triggerType !== 'greeting') {
+              const priorUnreplied = Boolean(currentEp.sentCount > 0 && !currentEp.answeredAt);
+              recordTopicFeedback(char.id, topicKey, {
+                prompted: true,
+                ignored: priorUnreplied,
+                nowMs: Date.now(),
+              });
+            }
+
             attachMessageIdsToApiLog(lastRequestId, persistedIds);
             activityLogger.upsertByEventId({
               eventId: selected.eventId,
@@ -1358,6 +1438,7 @@ class ProactiveEngine {
               requestId: lastRequestId,
               messageIds: persistedIds,
               episodeId: currentEp.episodeId,
+              metadata: generatedMemoryMeta || undefined,
             });
 
             const evalDecision: BackgroundEvaluationDecision = [
@@ -1740,6 +1821,12 @@ class ProactiveEngine {
     requestId?: string;
     tokenUsed?: number;
     apiCallMade?: boolean;
+    memoryRetrievalMeta?: {
+      evidenceTier: string;
+      sources: string[];
+      hitCount: number;
+      failedSources: string[];
+    };
   }> {
     const requestId = `proactive_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     if (aiCapabilityGuard.isPaused()) {
@@ -1768,6 +1855,17 @@ class ProactiveEngine {
           };
 
       let vaultMemoriesSummary: string | undefined;
+      let memoryContextBlock: string | undefined;
+      let memoryRetrievalMeta:
+        | { evidenceTier: string; sources: string[]; hitCount: number; failedSources: string[] }
+        | undefined;
+      const ongoingTopicsForPrompt = contextCareAllowed
+        ? selectReviewCandidates(character.id, Date.now())
+        : [];
+      const multiEventCorrelations = contextCareAllowed
+        ? correlateMultiEventTopics(getActiveOngoingTopics(character.id, Date.now()))
+        : [];
+
       if (contextCareAllowed) {
         try {
           const chunks = await getAiMemoryChunks(character.id);
@@ -1780,6 +1878,43 @@ class ProactiveEngine {
           }
         } catch {
           vaultMemoriesSummary = undefined;
+        }
+        try {
+          const activeLifeEvts = getLifeEventsSync({
+            status: ['pending', 'ongoing', 'waiting'],
+            characterId: character.id,
+          });
+          const retrievalRes = await buildProactiveMemoryContext({
+            character: sanitizedCharacter,
+            triggerSummary: this.describeCandidate(candidate),
+            contextCareAllowed,
+            authorizedLifeEvents: activeLifeEvts.map((e) => ({
+              title: e.title,
+              summary: e.summary,
+              latestProgress: e.latestProgress,
+              status: e.status,
+            })),
+            ongoingTopics: ongoingTopicsForPrompt.map((t) => ({
+              title: t.title,
+              summary: t.summary,
+              status: t.status,
+            })),
+          });
+          memoryContextBlock = retrievalRes.formattedPromptBlock;
+          memoryRetrievalMeta = {
+            evidenceTier: retrievalRes.evidenceTier,
+            sources: retrievalRes.sources,
+            hitCount: retrievalRes.hitCount,
+            failedSources: retrievalRes.failedSources,
+          };
+        } catch {
+          memoryContextBlock = undefined;
+          memoryRetrievalMeta = {
+            evidenceTier: 'NOT_FOUND',
+            sources: [],
+            hitCount: 0,
+            failedSources: ['unified_memory_retriever'],
+          };
         }
       }
 
@@ -1817,6 +1952,19 @@ class ProactiveEngine {
           apiConfig,
           contextCareAllowed,
           vaultMemoriesSummary,
+          memoryContextBlock,
+          ongoingTopics: ongoingTopicsForPrompt.map((t) => ({
+            topicId: t.topicId,
+            title: t.title,
+            summary: t.summary,
+            status: t.status,
+            priority: t.priority,
+            unrepliedCount: t.unrepliedCount,
+          })),
+          multiEventCorrelations: multiEventCorrelations.map((g) => ({
+            groupId: g.groupId,
+            summary: g.summary,
+          })),
           deviceContextForAi,
         }),
       });
@@ -1931,6 +2079,7 @@ class ProactiveEngine {
         requestId: respRequestId,
         tokenUsed: respTokenUsed,
         apiCallMade: apiInvoked,
+        memoryRetrievalMeta,
       };
     } catch (e: any) {
       const msg = String(e?.message || '');

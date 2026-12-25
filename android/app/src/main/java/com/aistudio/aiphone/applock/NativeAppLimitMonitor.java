@@ -137,6 +137,14 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
         public void onReceive(Context context, Intent intent) {
             if (intent == null) return;
             String action = intent.getAction();
+            long nowMs = System.currentTimeMillis();
+            if (Intent.ACTION_SCREEN_OFF.equals(action)
+                || Intent.ACTION_SCREEN_ON.equals(action)
+                || Intent.ACTION_USER_PRESENT.equals(action)) {
+                com.aistudio.aiphone.proactive.ProactiveBackgroundStore.recordDeviceScreenEvent(
+                    appContext, action, nowMs
+                );
+            }
             if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                 resetContinuousSession("屏幕关闭，停止并清零连续使用计时");
             } else if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
@@ -216,8 +224,12 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
     private void handleForegroundChanged(String rawPkg) {
         String pkg = rawPkg != null ? rawPkg.trim() : "";
 
+        boolean interactiveUnlocked = isScreenInteractiveAndUnlocked();
         // Never reset continuous timing when screen is off -> reset instead so screen-off never counts
-        if (!isScreenInteractiveAndUnlocked()) {
+        if (!interactiveUnlocked) {
+            com.aistudio.aiphone.proactive.ProactiveBackgroundStore.recordForegroundTransition(
+                appContext, "", false, System.currentTimeMillis()
+            );
             resetContinuousSession("息屏或锁屏状态，重置连续计时");
             return;
         }
@@ -231,6 +243,11 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
             pauseAndClearActiveSession("已开启「今天别打扰我」，暂停应用限时监测");
             return;
         }
+
+        // Record real foreground transition for life-state perception (zero polling)
+        com.aistudio.aiphone.proactive.ProactiveBackgroundStore.recordForegroundTransition(
+            appContext, pkg, true, System.currentTimeMillis()
+        );
 
         // Check active lock first
         if (!pkg.equals(currentMonitoredPackage) && !currentMonitoredPackage.isEmpty()) {

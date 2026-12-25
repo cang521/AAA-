@@ -298,6 +298,34 @@ public final class ProactiveNativeExecutor {
      * Execute a pre-generated unreplied follow-up step (+15m -> +60m after previous).
      * Performs ALL 9 local pre-send checks natively and makes ZERO AI API calls!
      */
+    /** Cancel a pending follow-up step cleanly when blocked by global pause (never leave stuck pending). */
+    public static void cancelFollowUpStepOnGlobalPause(
+        Context context,
+        String episodeId,
+        String aiId,
+        String stepId,
+        String reason
+    ) {
+        if (context == null || episodeId == null || stepId == null) return;
+        try {
+            long now = System.currentTimeMillis();
+            JSONArray episodes = ProactiveBackgroundStore.loadNativeEpisodes(context);
+            for (int i = 0; i < episodes.length(); i++) {
+                JSONObject ep = episodes.optJSONObject(i);
+                if (ep != null && episodeId.equals(ep.optString("episodeId", ""))) {
+                    markFollowUpStepTerminal(
+                        context, episodes, i, ep, stepId, "cancelled",
+                        reason != null ? reason : "已开启「今天别打扰我」，取消定时追问", now
+                    );
+                    break;
+                }
+            }
+            ProactiveBackgroundStore.recordInspectionMeta(context, "已开启「今天别打扰我」，取消定时追问");
+        } catch (Throwable t) {
+            Log.w(TAG, "cancelFollowUpStepOnGlobalPause warning: " + t.getClass().getSimpleName());
+        }
+    }
+
     public static void executePreGeneratedFollowUpStep(
         Context context,
         String episodeId,
@@ -306,7 +334,7 @@ public final class ProactiveNativeExecutor {
     ) {
         if (context == null || episodeId == null || aiId == null || stepId == null) return;
         if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
-            ProactiveBackgroundStore.recordInspectionMeta(context, "已开启「今天别打扰我」，跳过定时追问");
+            cancelFollowUpStepOnGlobalPause(context, episodeId, aiId, stepId, "已开启「今天别打扰我」，取消定时追问");
             return;
         }
         if (!ProactiveBackgroundStore.tryAcquireExecutionLock(context)) {
@@ -711,6 +739,8 @@ public final class ProactiveNativeExecutor {
                     || !"DENY".equalsIgnoreCase(aiContextCarePermissions.optString(aiId, "ALLOW"));
                 boolean batteryAllowed = aiBatteryPermissions == null
                     || !"DENY".equalsIgnoreCase(aiBatteryPermissions.optString(aiId, "ALLOW"));
+                boolean appAwarenessAllowed = aiAppAwarenessPermissions == null
+                    || !"DENY".equalsIgnoreCase(aiAppAwarenessPermissions.optString(aiId, "ALLOW"));
 
                 JSONArray ctxTypes = new JSONArray();
                 ctxTypes.put("chat_history");
@@ -794,11 +824,14 @@ public final class ProactiveNativeExecutor {
                     charRuntime,
                     lifeEvents,
                     weatherSnapshot,
+                    deviceLifeState,
+                    ProactiveBackgroundStore.getEffectivePauseForCharacter(context, aiId, now),
                     explicitEventId,
                     todayStr,
                     now,
                     contextCareAllowed,
                     batteryAllowed,
+                    appAwarenessAllowed,
                     dormancyCode
                 );
 
@@ -836,6 +869,15 @@ public final class ProactiveNativeExecutor {
                 int weight = "high".equals(priority) ? 3 : ("medium".equals(priority) ? 2 : 1);
 
                 JSONObject effPause = ProactiveBackgroundStore.getEffectivePauseForCharacter(context, aiId, now);
+                // Module 02: Dynamic re-evaluation ONLY for AI_INFERRED sleep pauses (never USER_MANUAL / USER_EXPLICIT)
+                if (effPause != null
+                    && effPause.optLong("pausedUntil", 0L) > now
+                    && ProactiveBackgroundStore.PAUSE_SOURCE_AI_INFERRED.equals(effPause.optString("source", ""))
+                    && effPause.optBoolean("allowDynamicReeval", true)
+                    && candidate.optBoolean("shouldReevalAiSleepPause", false)) {
+                    ProactiveBackgroundStore.clearCharacterAiInferredPause(context, aiId, "life_state_reeval:" + triggerType);
+                    effPause = null;
+                }
                 String blockReason = null;
                 if (quotaExhausted) {
                     blockReason = "【Gate 拦截】AI 模型配额冷却保护中 (429)";
@@ -1348,14 +1390,83 @@ public final class ProactiveNativeExecutor {
         JSONObject charRuntime,
         JSONArray lifeEvents,
         JSONObject weatherSnapshot,
+        JSONObject deviceLifeState,
+        JSONObject activePauseForChar,
         String explicitEventId,
         String todayStr,
         long now,
         boolean contextCareAllowed,
         boolean batteryAllowed,
+        boolean appAwarenessAllowed,
         int dormancyCode
     ) {
         try {
+            // 0. Real device life-state signals (event-driven, zero polling, NEVER fake unlocked: true)
+            if (appAwarenessAllowed && deviceLifeState != null) {
+                boolean hasUnlocked = deviceLifeState.has("unlocked") && deviceLifeState.optBoolean("unlocked", false);
+                long activeMins = deviceLifeState.optLong("continuousActiveMinutes", 0L);
+                long curAppMins = deviceLifeState.optLong("currentAppDurationMinutes", 0L);
+                String curCat = deviceLifeState.optString("currentAppCategory", "none");
+                String prevCat = deviceLifeState.optString("previousAppCategory", "none");
+                int prevMins = deviceLifeState.optInt("previousSessionMinutes", 0);
+                long lastLockAt = deviceLifeState.optLong("lastLockAt", 0L);
+                long lastUnlockAt = deviceLifeState.optLong("lastUnlockAt", 0L);
+
+                // 0a. AI_INFERRED sleep pause dynamic re-eval (active >= 45m while explicitly unlocked)
+                if (hasUnlocked && activeMins >= 45L && activePauseForChar != null
+                    && activePauseForChar.optLong("pausedUntil", 0L) > now
+                    && ProactiveBackgroundStore.PAUSE_SOURCE_AI_INFERRED.equals(activePauseForChar.optString("source", ""))
+                    && activePauseForChar.optBoolean("allowDynamicReeval", true)) {
+                    String pauseR = activePauseForChar.optString("reason", "");
+                    if (pauseR.contains("睡") || pauseR.contains("晚安") || pauseR.contains("休息") || pauseR.toLowerCase(Locale.US).contains("sleep")) {
+                        JSONObject evt = new JSONObject();
+                        evt.put("triggerType", "life_signal");
+                        evt.put("priority", "high");
+                        evt.put("shouldReevalAiSleepPause", true);
+                        evt.put("eventId", "life_sleep_reeval_" + aiId + "_" + (now / 3600_000L));
+                        evt.put("summary", "此前推测用户已休息，但真实检测到手机仍解锁活跃约 " + activeMins + " 分钟，需重新评估是否自然关心");
+                        return evt;
+                    }
+                }
+
+                // 0b. Possible morning wake-up (overnight lock >= 5h + morning window + unlocked + active >= 5m)
+                Calendar wakeCal = Calendar.getInstance();
+                wakeCal.setTimeInMillis(now);
+                int minsOfDay = wakeCal.get(Calendar.HOUR_OF_DAY) * 60 + wakeCal.get(Calendar.MINUTE);
+                boolean isMorning = minsOfDay >= 5 * 60 + 30 && minsOfDay <= 11 * 60 + 30;
+                long lockDurMs = (lastLockAt > 0L && lastUnlockAt > lastLockAt) ? (lastUnlockAt - lastLockAt) : 0L;
+                if (isMorning && hasUnlocked && lockDurMs >= 5L * 3600_000L && activeMins >= 5L) {
+                    JSONObject evt = new JSONObject();
+                    evt.put("triggerType", "life_signal");
+                    evt.put("priority", "high");
+                    evt.put("shouldReevalAiSleepPause", true);
+                    evt.put("eventId", "life_wakeup_" + aiId + "_" + todayStr);
+                    evt.put("summary", "夜间锁屏约 " + Math.round(lockDurMs / 3600_000.0) + " 小时后早晨解锁并持续活跃 " + activeMins + " 分钟，可能已起床");
+                    return evt;
+                }
+
+                // 0c. Game / video ended after >= 20m session
+                if (("game".equals(prevCat) || "video".equals(prevCat)) && prevMins >= 20 && !prevCat.equals(curCat)) {
+                    JSONObject evt = new JSONObject();
+                    evt.put("triggerType", "life_signal");
+                    evt.put("priority", "medium");
+                    evt.put("eventId", "life_leisure_end_" + aiId + "_" + (now / (30L * 60_000L)));
+                    evt.put("summary", "用户刚结束约 " + prevMins + " 分钟的" + ("game".equals(prevCat) ? "游戏" : "影音娱乐") + "使用");
+                    return evt;
+                }
+
+                // 0d. Long leisure / social / video browsing (>= 30m)
+                if (hasUnlocked && ("social".equals(curCat) || "video".equals(curCat) || "game".equals(curCat)) && curAppMins >= 30L) {
+                    String catLabel = "game".equals(curCat) ? "游戏" : ("video".equals(curCat) ? "视频/短视频" : "社交/图文应用");
+                    JSONObject evt = new JSONObject();
+                    evt.put("triggerType", "life_signal");
+                    evt.put("priority", "medium");
+                    evt.put("eventId", "life_leisure_long_" + curCat + "_" + aiId + "_" + (now / (90L * 60_000L)));
+                    evt.put("summary", "用户已持续浏览" + catLabel + "约 " + curAppMins + " 分钟");
+                    return evt;
+                }
+            }
+
             // 1. Weather alert snapshot
             JSONObject weatherCfg = settings.optJSONObject("weather");
             if (weatherCfg != null && weatherCfg.optBoolean("enabled", false) && weatherSnapshot != null) {
@@ -1543,11 +1654,26 @@ public final class ProactiveNativeExecutor {
         boolean contextCareAllowed = aiContextCarePermissions == null
             || !"DENY".equalsIgnoreCase(aiContextCarePermissions.optString(aiId, "ALLOW"));
 
-        sb.append("你正在扮演微信好友【").append(charName).append("】。\n");
-        sb.append("人设：").append(character.optString("persona", "")).append("\n");
-        sb.append("性格口吻：").append(character.optString("personality", "自然亲切")).append("\n");
+        String personaText = character.optString("persona", "");
+        String personalityText = character.optString("personality", "自然亲切");
         String rel = character.optString("relationship", "");
-        if (!rel.isEmpty()) sb.append("与用户关系：").append(rel).append("\n");
+        String identityMode = character.optString("identityMode", "");
+        if (identityMode.isEmpty()) {
+            identityMode = personaText.trim().isEmpty() ? "native_ai" : "roleplay";
+        }
+        if ("native_ai".equals(identityMode)) {
+            sb.append("你正在以真实 AI 的身份通过微信向用户发起主动对话或关心（原生AI模式）。\n");
+            sb.append("你的名字：").append(charName).append("\n");
+            if (!rel.isEmpty()) sb.append("与用户的关系：").append(rel).append("\n");
+            if (!personaText.trim().isEmpty()) sb.append("个性化设定参考（在不违背真实AI原则的前提下保留）：").append(personaText).append("\n");
+            sb.append("性格口吻：").append(personalityText).append("\n");
+            sb.append("原生AI原则：保持温暖自然有个性，不要变成冷冰冰的客服；不要假装真人或编造物理位置/肉体/线下活动，除非明确要求不要加身体动作描写；严格区分事实、记忆、推断与想象。\n");
+        } else {
+            sb.append("你正在扮演微信好友【").append(charName).append("】。\n");
+            sb.append("人设：").append(personaText).append("\n");
+            sb.append("性格口吻：").append(personalityText).append("\n");
+            if (!rel.isEmpty()) sb.append("与用户关系：").append(rel).append("\n");
+        }
         if (contextCareAllowed) {
             JSONArray memories = character.optJSONArray("memories");
             if (memories != null && memories.length() > 0) {
@@ -1567,11 +1693,37 @@ public final class ProactiveNativeExecutor {
             if (!vaultSummary.isEmpty()) {
                 sb.append("专属记忆库摘要：").append(vaultSummary).append("\n");
             }
+            JSONArray ongoingTopics = character.optJSONArray("ongoingTopics");
+            if (ongoingTopics != null && ongoingTopics.length() > 0) {
+                sb.append("当前持续话题：\n");
+                for (int i = 0; i < ongoingTopics.length(); i++) {
+                    JSONObject tp = ongoingTopics.optJSONObject(i);
+                    if (tp == null) continue;
+                    String tTitle = tp.optString("title", "").trim();
+                    if (tTitle.isEmpty()) continue;
+                    sb.append("- [").append(tp.optString("status", "active"))
+                        .append("] ").append(tTitle)
+                        .append("：").append(tp.optString("summary", "")).append("\n");
+                }
+            }
         } else {
             sb.append("长期记忆：已按用户权限屏蔽（context_care=DENY）\n");
         }
         sb.append("用户昵称：").append(userName).append("\n");
-        sb.append("当前真实时间：").append(timeStr).append("\n");
+        JSONObject timeCfg = character.optJSONObject("timeConfig");
+        String timeMode = timeCfg != null ? timeCfg.optString("timeMode", "realtime") : "realtime";
+        if ("disabled".equals(timeMode)) {
+            sb.append("时间感知：已关闭（不要引用现实早晚时间进行问候）\n");
+        } else if ("custom".equals(timeMode)) {
+            long vMs = timeCfg.optLong("virtualDateTimeMs", 0L);
+            if (vMs > 0L) {
+                sb.append("角色独立虚拟时间：").append(new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(new Date(vMs))).append("\n");
+            } else {
+                sb.append("当前真实时间：").append(timeStr).append("\n");
+            }
+        } else {
+            sb.append("当前真实时间：").append(timeStr).append("\n");
+        }
         sb.append("本次真实触发事件：[").append(triggerEvent.optString("triggerType", "")).append("] ")
             .append(triggerEvent.optString("summary", "")).append("\n\n");
 
@@ -1882,12 +2034,16 @@ public final class ProactiveNativeExecutor {
             if (apiProtocol.isEmpty()) apiProtocol = apiConfig.optString("textApiProtocol", "").trim().toLowerCase(Locale.US);
             if (apiProtocol.isEmpty()) apiProtocol = apiConfig.optString("apiProtocol", "").trim().toLowerCase(Locale.US);
 
-            String model = character.optString("modelName", "").trim();
+            JSONObject charModelCfg = character != null ? character.optJSONObject("modelConfig") : null;
+            String model = charModelCfg != null ? charModelCfg.optString("modelName", "").trim() : "";
+            if (model.isEmpty() && character != null) {
+                model = character.optString("modelName", "").trim();
+            }
             if (model.isEmpty() && textApiCfg != null) {
                 model = textApiCfg.optString("model", "").trim();
             }
             if (model.isEmpty()) {
-                model = apiConfig.optString("textModel", "gemini-2.5-flash").trim();
+                model = apiConfig.optString("textModel", "").trim();
             }
             result.provider = provider;
             result.model = model;
@@ -1895,6 +2051,32 @@ public final class ProactiveNativeExecutor {
                 result.success = false;
                 result.errorType = "MISSING_API_KEY";
                 return result;
+            }
+            if (model.isEmpty()) {
+                result.success = false;
+                result.errorType = "MISSING_MODEL";
+                return result;
+            }
+
+            double temperature = 0.7;
+            if (charModelCfg != null && charModelCfg.has("temperature") && !charModelCfg.isNull("temperature")) {
+                temperature = Math.max(0.0, Math.min(2.0, charModelCfg.optDouble("temperature", 0.7)));
+            } else if (textApiCfg != null && textApiCfg.has("temperature") && !textApiCfg.isNull("temperature")) {
+                temperature = Math.max(0.0, Math.min(2.0, textApiCfg.optDouble("temperature", 0.7)));
+            } else if (apiConfig.has("temperature") && !apiConfig.isNull("temperature")) {
+                temperature = Math.max(0.0, Math.min(2.0, apiConfig.optDouble("temperature", 0.7)));
+            }
+
+            int maxTokens = 0;
+            if (charModelCfg != null && charModelCfg.has("maxTokens") && !charModelCfg.isNull("maxTokens")) {
+                maxTokens = charModelCfg.optInt("maxTokens", 0);
+            } else if (textApiCfg != null && textApiCfg.has("maxTokens") && !textApiCfg.isNull("maxTokens")) {
+                maxTokens = textApiCfg.optInt("maxTokens", 0);
+            } else if (apiConfig.has("maxTokens") && !apiConfig.isNull("maxTokens")) {
+                maxTokens = apiConfig.optInt("maxTokens", 0);
+            }
+            if (maxTokens > 0) {
+                maxTokens = Math.max(64, Math.min(32768, maxTokens));
             }
 
             String protocolMode;
@@ -1931,7 +2113,8 @@ public final class ProactiveNativeExecutor {
 
                 JSONObject part = new JSONObject().put("text", prompt);
                 JSONObject content = new JSONObject().put("role", "user").put("parts", new JSONArray().put(part));
-                JSONObject genCfg = new JSONObject().put("temperature", 0.7).put("responseMimeType", "application/json");
+                JSONObject genCfg = new JSONObject().put("temperature", temperature).put("responseMimeType", "application/json");
+                if (maxTokens > 0) genCfg.put("maxOutputTokens", maxTokens);
                 JSONObject body = new JSONObject()
                     .put("contents", new JSONArray().put(content))
                     .put("generationConfig", genCfg);
@@ -1951,8 +2134,8 @@ public final class ProactiveNativeExecutor {
                 JSONObject msg = new JSONObject().put("role", "user").put("content", prompt);
                 JSONObject body = new JSONObject()
                     .put("model", model)
-                    .put("max_tokens", 1024)
-                    .put("temperature", 0.7)
+                    .put("max_tokens", maxTokens > 0 ? maxTokens : 1024)
+                    .put("temperature", temperature)
                     .put("messages", new JSONArray().put(msg));
                 requestBody = body.toString();
             } else {
@@ -1971,7 +2154,9 @@ public final class ProactiveNativeExecutor {
                 JSONObject body = new JSONObject()
                     .put("model", model)
                     .put("messages", new JSONArray().put(msg))
-                    .put("temperature", 0.7);
+                    .put("temperature", temperature)
+                    .put("stream", false);
+                if (maxTokens > 0) body.put("max_tokens", maxTokens);
                 requestBody = body.toString();
             }
 

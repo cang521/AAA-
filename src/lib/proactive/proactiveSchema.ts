@@ -30,7 +30,14 @@ export interface SchemaValidationResult {
   error?: string;
 }
 
-const VALID_STRUCTURED_ACTIONS = new Set<ProactiveStructuredAction>(['send', 'defer', 'cancel', 'close']);
+const VALID_STRUCTURED_ACTIONS = new Set<ProactiveStructuredAction>([
+  'send',
+  'defer',
+  'skip',
+  'review_later',
+  'cancel',
+  'close',
+]);
 const VALID_EVENT_STATUSES = new Set<ProactiveEventStatus>([
   'waiting_for_user',
   'scheduled',
@@ -123,11 +130,16 @@ function mapAction(rawAction: unknown): ProactiveStructuredAction | null {
   if (VALID_STRUCTURED_ACTIONS.has(lower as ProactiveStructuredAction)) {
     return lower as ProactiveStructuredAction;
   }
-  // Backward compatibility mapping from legacy actions
+  // Backward compatibility mapping from legacy & uppercase intervention modes
   const upper = rawAction.trim().toUpperCase();
-  if (upper === 'SEND_NEW' || upper === 'CONTINUE' || upper === 'CHANGE_DIRECTION') return 'send';
-  if (upper === 'WAIT') return 'defer';
-  if (upper === 'END_EPISODE') return 'close';
+  if (upper === 'SEND' || upper === 'SEND_NEW' || upper === 'CONTINUE' || upper === 'CHANGE_DIRECTION') {
+    return 'send';
+  }
+  if (upper === 'WAIT' || upper === 'DEFER') return 'defer';
+  if (upper === 'SKIP') return 'skip';
+  if (upper === 'REVIEW_LATER') return 'review_later';
+  if (upper === 'CANCEL') return 'cancel';
+  if (upper === 'CLOSE' || upper === 'END_EPISODE') return 'close';
   return null;
 }
 
@@ -138,8 +150,63 @@ export function mapStructuredToLegacyAction(
   if (structuredAction === 'send') {
     return priorSentCount > 0 ? 'CONTINUE' : 'SEND_NEW';
   }
-  if (structuredAction === 'defer') return 'WAIT';
+  if (structuredAction === 'defer' || structuredAction === 'skip' || structuredAction === 'review_later') {
+    return 'WAIT';
+  }
   return 'END_EPISODE';
+}
+
+export function describeInterventionOutcome(structuredAction: ProactiveStructuredAction): {
+  mode: 'SEND' | 'WAIT' | 'SKIP' | 'CLOSE' | 'REVIEW_LATER';
+  closesEpisode: boolean;
+  closesTopic: boolean;
+  keepsTopicForReview: boolean;
+  savesFutureMessages: boolean;
+} {
+  switch (structuredAction) {
+    case 'send':
+      return {
+        mode: 'SEND',
+        closesEpisode: false,
+        closesTopic: false,
+        keepsTopicForReview: true,
+        savesFutureMessages: false,
+      };
+    case 'defer':
+      return {
+        mode: 'WAIT',
+        closesEpisode: false,
+        closesTopic: false,
+        keepsTopicForReview: true,
+        savesFutureMessages: false,
+      };
+    case 'skip':
+      return {
+        mode: 'SKIP',
+        closesEpisode: false,
+        closesTopic: false,
+        keepsTopicForReview: true,
+        savesFutureMessages: false,
+      };
+    case 'review_later':
+      return {
+        mode: 'REVIEW_LATER',
+        closesEpisode: false,
+        closesTopic: false,
+        keepsTopicForReview: true,
+        savesFutureMessages: false,
+      };
+    case 'cancel':
+    case 'close':
+    default:
+      return {
+        mode: 'CLOSE',
+        closesEpisode: true,
+        closesTopic: true,
+        keepsTopicForReview: false,
+        savesFutureMessages: false,
+      };
+  }
 }
 
 function normalizeFollowUpPlan(rawPlan: unknown): ProactiveFollowUpStep[] {
@@ -258,8 +325,10 @@ export function validateAndNormalizeProactiveResponse(
     eventStatus = obj.eventStatus.trim() as ProactiveEventStatus;
   } else if (action === 'send') {
     eventStatus = followUpPlan.length > 0 ? 'waiting_for_user' : 'completed';
-  } else if (action === 'defer') {
+  } else if (action === 'defer' || action === 'review_later') {
     eventStatus = followUpAt ? 'scheduled' : 'waiting_for_user';
+  } else if (action === 'skip') {
+    eventStatus = 'waiting_for_user';
   } else if (action === 'cancel') {
     eventStatus = 'cancelled';
   } else {

@@ -271,3 +271,60 @@ export function calculateTypingDelay(
     return Math.min(1250, Math.max(450, base + charCount * perChar));
   }
 }
+
+/**
+ * Module 07: Per-character reply delivery mode ('split' | 'whole').
+ * Legacy characters without explicit replySettings inherit global getMultiBubbleConfig().enabled.
+ */
+export function resolveCharacterReplyMode(
+  character?: { replySettings?: { replyMode?: 'split' | 'whole' } } | null,
+  globalFallbackEnabled?: boolean
+): 'split' | 'whole' {
+  const mode = character?.replySettings?.replyMode;
+  if (mode === 'split' || mode === 'whole') {
+    return mode;
+  }
+  const fallback =
+    typeof globalFallbackEnabled === 'boolean'
+      ? globalFallbackEnabled
+      : getMultiBubbleConfig().enabled;
+  return fallback ? 'split' : 'whole';
+}
+
+/**
+ * Apply per-character split vs whole formatting WITHOUT letting global multi-bubble split 'whole' replies.
+ */
+export function applyCharacterReplyMode(
+  serverMessages: string[],
+  cleanRawText: string,
+  character?: { replySettings?: { replyMode?: 'split' | 'whole' } } | null,
+  options?: { maxBubbles?: number; forceWhole?: boolean; globalFallbackEnabled?: boolean }
+): string[] {
+  const maxBubbles = options?.maxBubbles ?? getMultiBubbleConfig().maxBubbles;
+  const mode = options?.forceWhole
+    ? 'whole'
+    : resolveCharacterReplyMode(character, options?.globalFallbackEnabled);
+
+  const nonEmptyMsgs = (serverMessages || []).map((m) => String(m || '').trim()).filter(Boolean);
+  const raw = (cleanRawText || '').trim();
+
+  if (mode === 'whole') {
+    // Preserve normal newlines and paragraphs in a SINGLE bubble
+    if (nonEmptyMsgs.length > 1) {
+      return [nonEmptyMsgs.join('\n')];
+    }
+    if (nonEmptyMsgs.length === 1) {
+      return [nonEmptyMsgs[0]];
+    }
+    return raw ? [raw] : [];
+  }
+
+  // 'split' mode: preserve natural semantic splits
+  if (nonEmptyMsgs.length > 1) {
+    return nonEmptyMsgs.slice(0, maxBubbles);
+  }
+  const source = nonEmptyMsgs.length === 1 ? nonEmptyMsgs[0] : raw;
+  if (!source) return [];
+  return splitMessageIntoSentenceBubbles(source, { maxBubbles });
+}
+

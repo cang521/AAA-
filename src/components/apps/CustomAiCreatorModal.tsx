@@ -13,7 +13,7 @@ import {
   Brain,
   Cpu,
 } from 'lucide-react';
-import { AiCharacter } from '../../types';
+import { AiCharacter, AiIdentityMode } from '../../types';
 import { ensureAiMemoryVault } from '../../lib/aiMemoryVaultDb';
 import { DEFAULT_AI_AVATAR } from '../../lib/storage';
 import { generateNotificationAvatarThumbnail } from '../../lib/notificationAvatar';
@@ -39,6 +39,7 @@ export const CustomAiCreatorModal: React.FC<CustomAiCreatorModalProps> = ({
   const [avatar, setAvatar] = useState(DEFAULT_AI_AVATAR);
   const [customAvatarUrl, setCustomAvatarUrl] = useState('');
   const [persona, setPersona] = useState('');
+  const [identityMode, setIdentityMode] = useState<'auto' | AiIdentityMode>('auto');
   const [personality, setPersonality] = useState('');
   const [greeting, setGreeting] = useState('');
   const [tagsInput, setTagsInput] = useState('');
@@ -166,12 +167,16 @@ export const CustomAiCreatorModal: React.FC<CustomAiCreatorModalProps> = ({
         // Non-blocking: lazy backfill will retry when needed
       }
 
+      const resolvedIdentityMode: AiIdentityMode =
+        identityMode === 'auto' ? (finalPersona ? 'roleplay' : 'native_ai') : identityMode;
+
       const newChar: AiCharacter = {
         id: `char_custom_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         name: finalName,
         wxid: finalWxid,
         avatar: finalAvatar,
         notificationAvatar,
+        identityMode: resolvedIdentityMode,
         persona: finalPersona,
         personality: finalPersonality,
         relationship: finalRelationship,
@@ -369,6 +374,41 @@ export const CustomAiCreatorModal: React.FC<CustomAiCreatorModalProps> = ({
             </div>
           </div>
 
+          {/* Section 2.5: AI Identity Mode */}
+          <div className="space-y-1.5">
+            <label className="wx-primary-text text-[11px] font-semibold text-zinc-300 flex items-center gap-1">
+              <Sparkles className="w-3.5 h-3.5 text-emerald-400 wx-green-text" />
+              <span>AI 身份模式</span>
+            </label>
+            <div className="grid grid-cols-3 gap-1.5">
+              {(
+                [
+                  { id: 'auto', label: '自动判断' },
+                  { id: 'native_ai', label: '原生AI模式' },
+                  { id: 'roleplay', label: '角色扮演模式' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setIdentityMode(opt.id)}
+                  className={`py-1.5 px-2 rounded-xl text-[10px] font-medium border transition cursor-pointer ${
+                    identityMode === opt.id
+                      ? 'wx-btn-primary bg-emerald-600/90 border-emerald-500 text-white'
+                      : 'wx-btn-secondary bg-zinc-800 border-zinc-700 text-zinc-300 hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <p className="wx-muted-text text-[10px] text-zinc-400 leading-relaxed">
+              {identityMode === 'native_ai' || (identityMode === 'auto' && !persona.trim())
+                ? '原生AI模式：保留真实AI身份，不强制扮演人类或虚构日常；仅使用你填写的语气、记忆与关系偏好。'
+                : '角色扮演模式：严格按下方人设、身份、背景与性格参与对话。'}
+            </p>
+          </div>
+
           {/* Section 3: AI Persona (Background, Identity, Story) */}
           <div>
             <div className="flex items-center justify-between mb-1">
@@ -381,7 +421,7 @@ export const CustomAiCreatorModal: React.FC<CustomAiCreatorModalProps> = ({
             <StableTextarea
               ref={personaRef}
               rows={3}
-              placeholder="自由输入身份、经历、家庭背景、社会关系、过往经历以及与用户的故事背景……支持较长设定内容。"
+              placeholder="留空则默认原生AI模式；如需角色扮演，可自由输入身份、经历、背景故事……"
               value={persona}
               onValueChange={setPersona}
               className="wx-modal-input w-full px-3 py-2 rounded-xl bg-zinc-800 border border-zinc-700 text-white focus:outline-none focus:border-emerald-500 leading-relaxed text-xs placeholder-zinc-500"

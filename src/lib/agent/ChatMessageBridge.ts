@@ -3,7 +3,11 @@ import { loadCharacters } from '../storage';
 import { updateCharacterByIdIfExists } from '../characterPersistence';
 import { hasChatMessage, saveChatMessage } from '../chatDb';
 import { sanitizeReplyText } from '../thinkCleaner';
-import { splitMessageIntoSentenceBubbles, calculateTypingDelay, getMultiBubbleConfig } from '../wechatMultiBubble';
+import {
+  applyCharacterReplyMode,
+  calculateTypingDelay,
+  getMultiBubbleConfig,
+} from '../wechatMultiBubble';
 import { nativeNotificationService } from '../NativeNotificationService';
 import { looksLikeRawJsonLeak } from '../proactive/proactiveSchema';
 import { isMessageIdExecuted, markMessageIdExecuted } from '../proactive/proactiveStore';
@@ -88,21 +92,34 @@ class ChatMessageBridge {
 
     let bubbles: string[] = [];
     if (Array.isArray(options?.explicitMessages) && options.explicitMessages.length > 0) {
-      bubbles = options.explicitMessages
+      const cleanedExplicit = options.explicitMessages
         .map((m) => sanitizeReplyText(m || '').trim())
-        .filter((s) => s.length > 0 && !looksLikeRawJsonLeak(s))
-        .slice(0, 3);
+        .filter((s) => s.length > 0 && !looksLikeRawJsonLeak(s));
+      bubbles = applyCharacterReplyMode(
+        cleanedExplicit,
+        cleanedExplicit.join('\n'),
+        character,
+        {
+          maxBubbles: 3,
+          forceWhole: isSingleBubbleEvent,
+          globalFallbackEnabled: multiBubbleConfig.enabled,
+        }
+      );
     } else {
       const cleanRawText = sanitizeReplyText(rawText || '').trim();
       if (!cleanRawText || looksLikeRawJsonLeak(cleanRawText)) {
         return [];
       }
-      const shouldSplit = multiBubbleConfig.enabled && !isSingleBubbleEvent;
-      const rawBubbles = shouldSplit
-        ? splitMessageIntoSentenceBubbles(cleanRawText, {
-            maxBubbles: Math.min(3, multiBubbleConfig.maxBubbles || 3),
-          })
-        : [cleanRawText];
+      const rawBubbles = applyCharacterReplyMode(
+        [],
+        cleanRawText,
+        character,
+        {
+          maxBubbles: Math.min(3, multiBubbleConfig.maxBubbles || 3),
+          forceWhole: isSingleBubbleEvent,
+          globalFallbackEnabled: multiBubbleConfig.enabled,
+        }
+      );
 
       bubbles = rawBubbles
         .map((b) => sanitizeReplyText(b).trim())

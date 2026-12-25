@@ -43,6 +43,11 @@ import { persistApiLog } from '../apiLogger';
 import { androidPermissionBridgeClient } from '../agent/AndroidPermissionBridgeClient';
 import { syncVisionConfigToNative } from '../apiConfigStore';
 import { aiCapabilityGuard, getLocalDateStr } from '../agent/AiCapabilityGuard';
+import { resolveTextGenerationConfig } from '../apiCapabilities';
+import { resolveCharacterIdentityMode } from '../characterIdentity';
+import { resolveCharacterTimeConfig } from '../characterTimePerception';
+import { resolveCharacterReplyMode } from '../wechatMultiBubble';
+import { getActiveOngoingTopics } from './ongoingTopicsStore';
 
 interface ProactiveBackgroundPluginInterface {
   ensureHourlyWorkerRegistered(options: { enabled: boolean }): Promise<{
@@ -84,6 +89,26 @@ interface ProactiveBackgroundPluginInterface {
     lastHeartbeatAt?: number;
     lastInspectionAt?: number;
     lastInspectionSummary?: string;
+    backgroundLimitsNote?: string;
+  }>;
+  getDeviceLifeState?(): Promise<{
+    available: boolean;
+    paused?: boolean;
+    nowMs?: number;
+    screenOn?: boolean;
+    unlocked?: boolean;
+    lastLockAt?: number;
+    lastUnlockAt?: number;
+    lastScreenOnAt?: number;
+    lastScreenOffAt?: number;
+    currentAppPackage?: string;
+    currentAppCategory?: 'game' | 'video' | 'social' | 'work' | 'other' | 'none';
+    currentAppDurationMinutes?: number;
+    previousAppPackage?: string;
+    previousAppCategory?: 'game' | 'video' | 'social' | 'work' | 'other' | 'none';
+    previousSessionMinutes?: number;
+    continuousActiveMinutes?: number;
+    hasLiveScreenState?: boolean;
   }>;
 }
 
@@ -274,10 +299,41 @@ export async function syncProactiveStateToNative(opts?: {
         persona: (ch.persona || '').slice(0, 900),
         personality: (ch.personality || '').slice(0, 300),
         relationship: (ch.relationship || '').slice(0, 150),
+        identityMode: resolveCharacterIdentityMode(ch),
+        timeConfig: resolveCharacterTimeConfig(ch),
+        replySettings: {
+          replyMode: resolveCharacterReplyMode(ch),
+        },
         modelName: ch.modelConfig?.modelName || '',
+        modelConfig: ch.modelConfig
+          ? {
+              modelName: ch.modelConfig.modelName || undefined,
+              temperature:
+                typeof ch.modelConfig.temperature === 'number' && Number.isFinite(ch.modelConfig.temperature)
+                  ? ch.modelConfig.temperature
+                  : undefined,
+              maxTokens:
+                typeof ch.modelConfig.maxTokens === 'number' && Number.isFinite(ch.modelConfig.maxTokens)
+                  ? ch.modelConfig.maxTokens
+                  : undefined,
+              systemPromptPrefix: ch.modelConfig.systemPromptPrefix || undefined,
+            }
+          : undefined,
         maxSearchableMessages: ch.maxSearchableMessages || 100,
         memories: leanMemories,
         vaultSummary,
+        ongoingTopics: contextCarePerm !== 'DENY'
+          ? getActiveOngoingTopics(ch.id)
+              .slice(0, 6)
+              .map((t) => ({
+                topicId: t.topicId,
+                title: (t.title || '').slice(0, 60),
+                summary: (t.summary || '').slice(0, 120),
+                status: t.status,
+                priority: t.priority,
+                unrepliedCount: t.unrepliedCount || 0,
+              }))
+          : [],
         recentMessages: leanMsgs,
       });
     }
@@ -334,13 +390,33 @@ export async function syncProactiveStateToNative(opts?: {
       runtimeState,
       lifeEvents: lifeEvents.slice(0, 20),
       weatherSnapshot,
-      apiConfig: {
-        textProvider: apiConfig?.textProvider || apiConfig?.textApiConfig?.provider || 'gemini',
-        textBaseUrl: apiConfig?.textBaseUrl || apiConfig?.textApiConfig?.baseUrl || '',
-        textApiKey: apiConfig?.textApiKey || apiConfig?.textApiConfig?.apiKey || '',
-        textModel: apiConfig?.textModel || apiConfig?.textApiConfig?.model || 'gemini-2.5-flash',
-        customHeaders: apiConfig?.customHeaders || {},
-      },
+      apiConfig: (() => {
+        const resolved = resolveTextGenerationConfig(apiConfig);
+        return {
+          textProvider: resolved.providerType,
+          textApiProtocol: resolved.apiProtocol,
+          textBaseUrl: resolved.baseUrl,
+          textApiKey: resolved.apiKey,
+          textModel: resolved.model,
+          customHeaders: resolved.customHeaders || {},
+          timeoutMs: resolved.timeoutMs,
+          ...(resolved.temperature !== undefined ? { temperature: resolved.temperature } : {}),
+          ...(resolved.maxTokens !== undefined ? { maxTokens: resolved.maxTokens } : {}),
+          ...(resolved.stream !== undefined ? { stream: resolved.stream } : {}),
+          textApiConfig: {
+            provider: resolved.providerType,
+            apiProtocol: resolved.apiProtocol,
+            baseUrl: resolved.baseUrl,
+            apiKey: resolved.apiKey,
+            model: resolved.model,
+            customHeaders: resolved.customHeaders || {},
+            timeoutMs: resolved.timeoutMs,
+            ...(resolved.temperature !== undefined ? { temperature: resolved.temperature } : {}),
+            ...(resolved.maxTokens !== undefined ? { maxTokens: resolved.maxTokens } : {}),
+            ...(resolved.stream !== undefined ? { stream: resolved.stream } : {}),
+          },
+        };
+      })(),
     };
 
     await ProactiveBackground.syncState({ snapshotJson: JSON.stringify(snapshot) });
@@ -843,4 +919,41 @@ export async function getBackgroundEvaluationServiceStatus(): Promise<NativeBack
     };
   }
 }
+
+export interface NativeDeviceLifeState {
+  available: boolean;
+  paused?: boolean;
+  nowMs?: number;
+  screenOn?: boolean;
+  unlocked?: boolean;
+  lastLockAt?: number;
+  lastUnlockAt?: number;
+  lastScreenOnAt?: number;
+  lastScreenOffAt?: number;
+  currentAppPackage?: string;
+  currentAppCategory?: 'game' | 'video' | 'social' | 'work' | 'other' | 'none';
+  currentAppDurationMinutes?: number;
+  previousAppPackage?: string;
+  previousAppCategory?: 'game' | 'video' | 'social' | 'work' | 'other' | 'none';
+  previousSessionMinutes?: number;
+  continuousActiveMinutes?: number;
+  hasLiveScreenState?: boolean;
+}
+
+/**
+ * Query real Android device lifecycle state (screen on/off, lock/unlock, app transitions).
+ * Returns { available: false } in web preview or when unavailable — NEVER fabricates unlocked: true.
+ */
+export async function getNativeDeviceLifeState(): Promise<NativeDeviceLifeState> {
+  if (!isAndroidNativeRuntime() || typeof ProactiveBackground.getDeviceLifeState !== 'function') {
+    return { available: false };
+  }
+  try {
+    const res = await ProactiveBackground.getDeviceLifeState();
+    return res && res.available ? res : { available: false };
+  } catch {
+    return { available: false };
+  }
+}
+
 

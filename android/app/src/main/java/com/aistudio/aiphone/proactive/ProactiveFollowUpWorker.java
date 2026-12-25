@@ -32,14 +32,24 @@ public class ProactiveFollowUpWorker extends Worker {
     @Override
     public Result doWork() {
         try {
-            if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(getApplicationContext())) {
-                return Result.success();
-            }
             String mode = getInputData().getString(KEY_MODE);
             String episodeId = getInputData().getString(KEY_EPISODE_ID);
             String aiId = getInputData().getString(KEY_AI_ID);
             String stepId = getInputData().getString(KEY_STEP_ID);
             String eventId = getInputData().getString(KEY_EVENT_ID);
+
+            if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(getApplicationContext())) {
+                if (MODE_FOLLOWUP_STEP.equals(mode)) {
+                    ProactiveNativeExecutor.cancelFollowUpStepOnGlobalPause(
+                        getApplicationContext(),
+                        episodeId,
+                        aiId,
+                        stepId,
+                        "已开启「今天别打扰我」，取消定时追问"
+                    );
+                }
+                return Result.success();
+            }
 
             if (MODE_FOLLOWUP_STEP.equals(mode)) {
                 ProactiveNativeExecutor.executePreGeneratedFollowUpStep(

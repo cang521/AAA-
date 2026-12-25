@@ -351,6 +351,24 @@ public class ProactiveBackgroundPlugin extends Plugin {
         ret.put("lastHeartbeatAt", AiBackgroundEvaluationService.getLastHeartbeatAt());
         ret.put("lastInspectionAt", ProactiveBackgroundStore.getLastInspectionAt(context));
         ret.put("lastInspectionSummary", ProactiveBackgroundStore.getLastInspectionSummary(context));
+        ret.put("backgroundLimitsNote", "受 Android Doze、厂商省电策略或用户强行停止影响，后台唤醒可能延迟");
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getDeviceLifeState(PluginCall call) {
+        try {
+            Context context = getContext().getApplicationContext();
+            JSONObject life = ProactiveBackgroundStore.getDeviceLifeState(context, System.currentTimeMillis());
+            JSObject ret = JSObject.fromJSONObject(life);
+            ret.put("available", true);
+            ret.put("paused", com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context));
+            call.resolve(ret);
+        } catch (Throwable t) {
+            JSObject ret = new JSObject();
+            ret.put("available", false);
+            ret.put("error", t.getClass().getSimpleName());
+            call.resolve(ret);
+        }
     }
 }

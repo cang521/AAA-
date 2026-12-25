@@ -22,6 +22,15 @@ import type { ThinkingOutputSettings } from './src/types';
 import { applyOverlengthContextProtection, STANDARD_CONTEXT_LIMIT } from './src/lib/contextWindow';
 import { serializeForwardBundleForAi } from './src/lib/forward/forwardBundleService';
 import {
+  buildIdentityModeHeader,
+  resolveCharacterIdentityMode,
+} from './src/lib/characterIdentity';
+import {
+  buildTimePerceptionPromptBlock,
+  formatMessageTimestampForPrompt,
+  resolveCharacterTimeConfig,
+} from './src/lib/characterTimePerception';
+import {
   classifyMemoryCategoryAndTier,
   isDuplicateMemory,
   isPseudoMemory,
@@ -4029,9 +4038,16 @@ app.post('/api/gemini/weather-proactive-care', async (req, res) => {
   const selectedModel = weatherCfg.model;
 
   try {
-    const prompt = `你正在扮演微信好友【${character.name}】(微信号: ${character.wxid})。
-人设背景与说话口吻：
-${character.persona}
+    const weatherIdentityHeader = buildIdentityModeHeader({
+      mode: resolveCharacterIdentityMode(character),
+      name: character.name,
+      wxid: character.wxid,
+      persona: character.persona,
+      personality: character.personality,
+      relationship: character.relationship,
+      context: 'weather',
+    });
+    const prompt = `${weatherIdentityHeader}
 
 对话人（你的微信好友）：
 - 姓名/昵称：${userProfile?.name || '小清'}
@@ -4143,10 +4159,17 @@ app.post('/api/gemini/app-lock-reason', async (req, res) => {
   const safeLockMinutes = Math.max(1, Number(lockDurationMinutes) || 15);
 
   try {
+    const lockIdentityHeader = buildIdentityModeHeader({
+      mode: resolveCharacterIdentityMode(character),
+      name: character.name,
+      wxid: character.wxid,
+      persona: character.persona || '体贴认真、口吻自然的好友',
+      personality: character.personality,
+      relationship: character.relationship,
+      context: 'applock',
+    });
     const prompt = normalizedStage === 'warning'
-      ? `你正在扮演微信好友兼手机管理员【${character.name}】。
-人设性格与说话风格：
-${character.persona || '体贴认真、口吻自然的好友'}
+      ? `${lockIdentityHeader}
 用户昵称：${userProfile?.name || '你'}
 
 【当前触发的限时管理状态】：
@@ -4158,9 +4181,7 @@ ${character.persona || '体贴认真、口吻自然的好友'}
 1. 用符合你人设的自然微信口吻发送一条「限时前提醒/温柔督促」消息（1~2句话，总字数 20~80 字）。
 2. 明确提到【${safeAppName}】以及已经连续用了 ${safeContinuous} 分钟，提醒对方再不休息就只能暂时锁起来。
 3. 严禁模板化说教、严禁输出 JSON 或多余标签，直接输出消息文本。`
-      : `你正在扮演用户的手机管理员兼角色【${character.name}】。
-人设性格与说话风格：
-${character.persona || '体贴认真、口吻自然的好友'}
+      : `${lockIdentityHeader}
 用户昵称：${userProfile?.name || '你'}
 
 【当前锁屏卡片状态】：
@@ -5001,12 +5022,19 @@ app.post('/api/gemini/chat', async (req, res) => {
   const selectedModel = textGenConfig.model;
 
   try {
-    // Construct rich contextual system prompt
-    let contextPrompt = `你正在扮演仿真微信中的 AI 角色。
-角色名称：${character.name} (微信号: ${character.wxid})
-${character.relationship ? `与用户的关系：${character.relationship}\n` : ''}
-身份背景与经历设定：${character.persona}
-${character.personality ? `性格特征与口吻习惯：${character.personality}\n` : ''}
+    // Construct rich contextual system prompt (Module 05 identity mode + Module 06 time mode)
+    const chatIdentityMode = resolveCharacterIdentityMode(character);
+    const chatTimeConfig = resolveCharacterTimeConfig(character);
+    const chatIdentityHeader = buildIdentityModeHeader({
+      mode: chatIdentityMode,
+      name: character.name,
+      wxid: character.wxid,
+      persona: character.persona,
+      personality: character.personality,
+      relationship: character.relationship,
+      context: 'chat',
+    });
+    let contextPrompt = `${chatIdentityHeader}
 ${character.modelConfig?.systemPromptPrefix ? `【前置核心原则】：${character.modelConfig.systemPromptPrefix}\n` : ''}
 ${(() => {
   const tiered = selectTieredMemoriesForPrompt({
@@ -5026,15 +5054,21 @@ ${recalledMemoriesSummary ? `\n${recalledMemoriesSummary}\n` : ''}
 - 聊天偏好：${userProfile?.preferences || '无特别指示'}
 `;
 
-    // Inject Real Native Phone System Time & Location Context
+    // Inject Real Native Phone System Time & Location Context ONLY when timeMode !== 'disabled'
     const now = new Date();
     const dynamicTimeStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
     const currentNativeTime = systemTime || `${dynamicTimeStr} (设备本地时区)`;
     const currentNativeLoc = aiPermissionsPaused ? undefined : locationCity || realDeviceContext?.locationCity || weatherInfo?.city;
-    contextPrompt += `\n【📱 Android 手机原生底层感知·真实时间与环境】:
+    if (chatTimeConfig.timeMode === 'realtime') {
+      contextPrompt += `\n【📱 Android 手机原生底层感知·真实时间与环境】:
 - 手机系统本地真实时间：${currentNativeTime}
 - 手机物理位置/城市：${aiPermissionsPaused ? '已开启「今天别打扰我」，定位与环境感知已暂停' : currentNativeLoc ? currentNativeLoc : '当前未授权手机定位或未选择城市'}
 `;
+    } else if (chatTimeConfig.timeMode === 'custom') {
+      contextPrompt += `\n${buildTimePerceptionPromptBlock({ character, realNowMs: now.getTime() })}\n`;
+    } else {
+      contextPrompt += `\n${buildTimePerceptionPromptBlock({ character, realNowMs: now.getTime() })}\n`;
+    }
 
     // Inject WorldBook if character is associated and permission is enabled
     if (permissions?.appAccess?.worldBookData !== false) {
@@ -5299,17 +5333,18 @@ ${JSON.stringify(svStructuredObs, null, 2)}
   "pauseProactiveMinutes": 0,
   "pauseReason": "",
   "clearProactivePause": false,
+  "pauseDecision": { "pauseDecision": "NONE", "durationMinutes": 0, "reason": "", "allowDynamicReevaluation": true },
   "toolCall": null,
   "actions": []
 }
 
 各字段严格规范：
 1. "messages"：常规回复必填 1~4 条符合你人设口吻的微信回复文本数组；**仅当本轮通过 "toolCall" 调用 view_current_screen_once 时设为 []**。本字段中只能放发给用户的微信聊天台词，绝对不要混入心理活动、推理说明或 JSON 字段。
-2. "innerThought"：必填，角色视角（第一人称）的真实心理活动。
-   - 必须结合角色人设、与用户的关系、长期记忆以及当前对话，写出角色此刻真实的情绪波动、心理反应以及没有直接对用户说出口的想法（可以包含轻微顾虑、心动、别扭、在意、忍住没问的话等真实感细节）。
-   - 必须贴合角色设定；除非角色本身设定就是自我认知为AI，否则严禁出现“作为AI”“根据人设我需要”等机械出戏的元叙述。
+2. "innerThought"：必填，第一人称的真实心理活动。
+   - 必须结合角色/AI设定、与用户的关系、长期记忆以及当前对话，写出此刻真实的情绪波动、心理反应以及没有直接对用户说出口的想法。
+   - ${chatIdentityMode === 'native_ai' ? '当前为原生AI模式：自然保留温暖与个性，不要假装自己是真人或编造线下肉体经历。' : '必须贴合角色设定，保持角色一致性。'}
 3. "reasoningSummary"：必填，简洁、自然、易读的中文推理摘要。
-   - 简明说明 AI 如何理解用户本轮消息意图、调用了哪些关键人设/记忆/时间上下文、以及为什么作出当前回复策略。
+   - 简明说明如何理解用户本轮消息意图、调用了哪些关键设定/记忆/时间上下文、以及为什么作出当前回复策略。
    - 只输出清晰易懂的判断依据摘要即可，不要输出冗长套话，也不要编造或模仿隐藏推理链标签。
 4. "memoryOperations"：${
         allowMemoryInReply
@@ -5330,11 +5365,11 @@ ${JSON.stringify(svStructuredObs, null, 2)}
    - 严禁填写“无”“正常”“暂无”等占位值；玩笑/角色扮演夸张台词不要写入。`
           : `当前已关闭自动生活状态提取，本字段必须始终输出 {}。`
       }
-6. "pauseProactiveMinutes" / "pauseReason" / "clearProactivePause"（单次同步主动消息临时免打扰判断，默认 0、""、false）：
-   - **禁止仅凭裸关键词触发免打扰**！否定句（如“今天不上班”）、疑问句（如“你在上班吗”“你怎么还没睡觉”）、过去时（如“我睡了八个小时”“已经下班了”）、玩笑或假设句必须保持 "pauseProactiveMinutes": 0。
-   - 仅当用户在**当前语义下明确要求暂时不要打扰**，或**当前正在进行不宜被打扰的活动且预计持续一段时间**（如“别打扰我，3小时后再联系”-> 180，“我现在先去睡了，明早见”-> 420，“准备开会一小时别找我”-> 60）时，才设置正整数 "pauseProactiveMinutes"（15~1440，若用户明确说超过24小时可按其约定填写）与简短 "pauseReason"。
-   - 当用户明确表示“下班了 / 睡醒了 / 不忙了 / 有空了 / 可以聊了 / 解除免打扰”时，设置 "clearProactivePause": true 且 "pauseProactiveMinutes": 0。
-   - 其他所有普通对话保持 "pauseProactiveMinutes": 0、"pauseReason": ""、"clearProactivePause": false。
+6. "pauseDecision"（单次同步主动消息临时免打扰决策，默认 NONE / 0）：
+   - **禁止仅凭裸关键词触发免打扰**！“我今天上班”“我明天要工作”“我昨天睡了八个小时”“我准备吃饭”“我好困”“我可能一会儿去睡觉”“你怎么还没有睡觉？”等普通陈述/疑问/过去时/假设句必须保持 pauseDecision="NONE", durationMinutes=0。
+   - 仅当结合语境判断用户当前明确不宜被打扰且预计持续一段时间时，设置 { "pauseDecision": "PAUSE", "durationMinutes": 15~1440, "reason": "简短原因", "allowDynamicReevaluation": true }。AI 自主设置的暂停绝不会覆盖或延长用户明确指定的免打扰。
+   - 当用户在本对话明确表示“忙完了/不忙了/下班了/睡醒了/可以聊了”时，设置 "pauseDecision": "CLEAR"（仅解除当前角色的 AI 推测暂停，不影响其他角色）。
+   - 其他普通对话保持 pauseDecision="NONE", durationMinutes=0。
 7. "actions"：无画图指令时必须为 []。
 `;
     } else {
@@ -5441,32 +5476,42 @@ ${JSON.stringify(svStructuredObs, null, 2)}
     const lastChatTimeStr = lastMs ? formatFullDateTime(lastMs) : '无历史记录';
     const currentChatTimeStr = formatFullDateTime(currentMs);
 
-    contextPrompt += `\n【⏰ 真实聊天时间感知与时间间隔】:
-- 当前设备/消息真实时间：${currentChatTimeStr}
+    if (chatTimeConfig.timeMode === 'realtime') {
+      contextPrompt += `\n【⏰ 真实聊天时间感知与时间间隔】:
+- 当前 AI 回复生成时间：${formatFullDateTime(Date.now())}
+- 用户最新消息实际发送时间：${currentChatTimeStr}
 - 上次与该角色对话时间：${lastChatTimeStr}
 - 两次对话真实时间差：${gapSummary}
 `;
 
-    if (isLongTimeGap) {
-      contextPrompt += `【⚠️ 跨时间段与长间隔交互准则】：
+      if (isLongTimeGap) {
+        contextPrompt += `【⚠️ 跨时间段与长间隔交互准则】：
 1. 距离上一次对话已间隔较长时间。在过去聊天中如果提到过当时的‘明天’、‘后天’等计划（如“明天要面试”、“后天去开会”），请在心智中意识到这些事件在现实时间线中**可能已经发生或成为过去**，切勿将过去计划当作未发生的未来，也不要幻想未发生的事件。
-2. 请自然感知到时间跨度（根据人设自然问候，如“好久不见啦”、“这几天忙什么呢”或关心此前计划“前几天你说起的那个面试怎么样了？”），保持亲切贴切的真人口吻。
+2. 请自然感知到时间跨度（自然问候或关心此前计划），保持亲切贴切的口吻。
 `;
-    } else {
-      contextPrompt += `【连续对话准则】：间隔极短，保持紧凑连贯的微信日常交流节奏。\n`;
+      } else {
+        contextPrompt += `【连续对话准则】：间隔极短，保持紧凑连贯的微信日常交流节奏。\n`;
+      }
     }
 
     const contents = [];
     if (cleanedHistory && cleanedHistory.length > 0) {
       cleanedHistory.forEach((msg: any) => {
-        const msgTime = formatFullDateTime(msg.timestamp || msg.createdAt || msg.time);
+        const msgTimePrefix = formatMessageTimestampForPrompt(msg, character);
+        const msgTime = msgTimePrefix.trim();
         if (msg.type === 'offline_session_event' && msg.offlineEventData) {
           const ev = msg.offlineEventData;
-          const startStr = formatFullDateTime(ev.startedAt || msg.timestamp);
-          const endStr = formatFullDateTime(ev.endedAt || msg.timestamp);
-          contents.push(
-            `[${startStr}—${endStr}] [共同线下经历事件 · 场景: ${ev.sceneName || ev.title}${ev.location ? ` @ ${ev.location}` : ''} · 共${ev.durationMinutes || 1}分钟]: ${ev.summary || msg.text || ''}`
-          );
+          if (chatTimeConfig.timeMode === 'disabled') {
+            contents.push(
+              `[共同线下经历事件 · 场景: ${ev.sceneName || ev.title}${ev.location ? ` @ ${ev.location}` : ''}]: ${ev.summary || msg.text || ''}`
+            );
+          } else {
+            const startStr = formatFullDateTime(ev.startedAt || msg.timestamp);
+            const endStr = formatFullDateTime(ev.endedAt || msg.timestamp);
+            contents.push(
+              `[${startStr}—${endStr}] [共同线下经历事件 · 场景: ${ev.sceneName || ev.title}${ev.location ? ` @ ${ev.location}` : ''} · 共${ev.durationMinutes || 1}分钟]: ${ev.summary || msg.text || ''}`
+            );
+          }
           return;
         }
 
@@ -5482,7 +5527,7 @@ ${JSON.stringify(svStructuredObs, null, 2)}
               ? '[AI此前尝试生成图片但未能成功]'
               : `[AI此前生成了一张图片：${semanticDesc}]`;
           const captionPart = msg.text ? `${msg.text} ` : '';
-          contents.push(`[${msgTime}] ${character.name}: ${captionPart}${statusNote}`);
+          contents.push(`${msgTimePrefix}${character.name}: ${captionPart}${statusNote}`);
           return;
         }
 
@@ -5499,26 +5544,26 @@ ${JSON.stringify(svStructuredObs, null, 2)}
           const recText = (msg.detectedText || '').trim();
           const isFailed = msg.recognitionStatus === 'failed' || msg.imageAnalysisStatus === 'failed';
           if (recDesc && !isFailed) {
-            let imgBlock = `[${msgTime}] ${senderLabel}发送了一张图片。\n图片内容：${recDesc}`;
+            let imgBlock = `${msgTimePrefix}${senderLabel}发送了一张图片。\n图片内容：${recDesc}`;
             if (recText) imgBlock += `\n图片文字：${recText}`;
             if (msg.text) imgBlock += `\n用户附言：${msg.text}`;
             contents.push(imgBlock);
           } else if (isFailed) {
             contents.push(
-              `[${msgTime}] ${senderLabel}发送了一张图片（图片识别失败，无法看到画面内容）。${msg.text ? ` 用户附言：${msg.text}` : ''}`
+              `${msgTimePrefix}${senderLabel}发送了一张图片（图片识别失败，无法看到画面内容）。${msg.text ? ` 用户附言：${msg.text}` : ''}`
             );
           } else {
-            contents.push(`[${msgTime}] ${senderLabel}: ${msg.text || ''} [图片附件]`);
+            contents.push(`${msgTimePrefix}${senderLabel}: ${msg.text || ''} [图片附件]`);
           }
           return;
         }
 
         if (msg.type === 'forward_bundle' || msg.messageType === 'forward_bundle' || msg.forwardBundle) {
-          contents.push(`[${msgTime}] ${senderLabel}: ${serializeForwardBundleForAi(msg.forwardBundle)}`);
+          contents.push(`${msgTimePrefix}${senderLabel}: ${serializeForwardBundleForAi(msg.forwardBundle)}`);
           return;
         }
 
-        let msgStr = `[${msgTime}] ${senderLabel}: ${msg.text || ''}`;
+        let msgStr = `${msgTimePrefix}${senderLabel}: ${msg.text || ''}`;
         if (msg.imageUrl) {
           const desc = (msg.imageDescription || msg.imageAnalysis || '').trim();
           msgStr += ` [图片附件${desc ? `: ${desc}` : ''}]`;
@@ -5526,8 +5571,11 @@ ${JSON.stringify(svStructuredObs, null, 2)}
         contents.push(msgStr);
       });
     }
-    const currentUserTime = formatFullDateTime(req.body.userMessageTimestamp || Date.now());
-    let currentMsgStr = `[${currentUserTime}] ${userProfile?.name || '用户'}: ${userMessage || ''}`;
+    const currentUserPrefix = formatMessageTimestampForPrompt(
+      { sentAt: req.body.userMessageTimestamp || Date.now() },
+      character
+    );
+    let currentMsgStr = `${currentUserPrefix}${userProfile?.name || '用户'}: ${userMessage || ''}`;
     if (req.body.currentImageAnalysis) {
       currentMsgStr += `\n${req.body.currentImageAnalysis}`;
     }
@@ -5701,6 +5749,12 @@ ${JSON.stringify(svStructuredObs, null, 2)}
     let pauseProactiveMinutes = 0;
     let pauseReason = '';
     let clearProactivePause = false;
+    let pauseDecision: {
+      pauseDecision: 'PAUSE' | 'NONE' | 'CLEAR';
+      durationMinutes: number;
+      reason: string;
+      allowDynamicReevaluation: boolean;
+    } | undefined;
     let finalBubbles: string[] = [];
     let innerThought = '';
     let reasoningSummary = '';
@@ -5910,17 +5964,50 @@ ${JSON.stringify(svStructuredObs, null, 2)}
         if (typeof parsedObj.contextSummaryPatch === 'string' && parsedObj.contextSummaryPatch.trim()) {
           contextSummaryPatch = parsedObj.contextSummaryPatch.trim().slice(0, 400);
         }
+        const rawStructPause =
+          parsedObj.pauseDecision && typeof parsedObj.pauseDecision === 'object'
+            ? parsedObj.pauseDecision
+            : null;
+        const rawPauseAction = String(
+          rawStructPause?.pauseDecision || rawStructPause?.action || ''
+        ).toUpperCase();
+        const rawPauseMins =
+          rawStructPause?.durationMinutes !== undefined
+            ? rawStructPause.durationMinutes
+            : parsedObj.pauseProactiveMinutes;
         if (
-          typeof parsedObj.pauseProactiveMinutes === 'number' &&
-          Number.isFinite(parsedObj.pauseProactiveMinutes) &&
-          parsedObj.pauseProactiveMinutes > 0
+          rawPauseAction !== 'NONE' &&
+          rawPauseAction !== 'CLEAR' &&
+          typeof rawPauseMins === 'number' &&
+          Number.isFinite(rawPauseMins) &&
+          rawPauseMins > 0
         ) {
-          pauseProactiveMinutes = Math.min(10080, Math.max(10, Math.round(parsedObj.pauseProactiveMinutes)));
+          // Always cap AI-inferred duration to finite 24h (1440m)
+          pauseProactiveMinutes = Math.min(1440, Math.max(15, Math.round(rawPauseMins)));
         }
-        if (typeof parsedObj.pauseReason === 'string' && parsedObj.pauseReason.trim()) {
-          pauseReason = parsedObj.pauseReason.trim().slice(0, 80);
+        const rawReasonStr =
+          typeof rawStructPause?.reason === 'string' && rawStructPause.reason.trim()
+            ? rawStructPause.reason
+            : typeof parsedObj.pauseReason === 'string'
+            ? parsedObj.pauseReason
+            : '';
+        if (rawReasonStr.trim()) {
+          pauseReason = rawReasonStr.trim().slice(0, 80);
         }
-        clearProactivePause = parsedObj.clearProactivePause === true && pauseProactiveMinutes === 0;
+        clearProactivePause =
+          (rawPauseAction === 'CLEAR' || parsedObj.clearProactivePause === true) &&
+          pauseProactiveMinutes === 0;
+        if (rawPauseAction === 'PAUSE' || rawPauseAction === 'NONE' || rawPauseAction === 'CLEAR') {
+          pauseDecision = {
+            pauseDecision: rawPauseAction as 'PAUSE' | 'NONE' | 'CLEAR',
+            durationMinutes: pauseProactiveMinutes,
+            reason: pauseReason,
+            allowDynamicReevaluation:
+              typeof rawStructPause?.allowDynamicReevaluation === 'boolean'
+                ? rawStructPause.allowDynamicReevaluation
+                : true,
+          };
+        }
         if (allowMemoryInReply) {
           const rawMemoryOps = Array.isArray(parsedObj.memoryOperations)
             ? parsedObj.memoryOperations
@@ -6053,6 +6140,7 @@ ${JSON.stringify(svStructuredObs, null, 2)}
       pauseProactiveMinutes,
       pauseReason,
       clearProactivePause,
+      ...(pauseDecision ? { pauseDecision } : {}),
       ...(contextSummaryPatch ? { contextSummaryPatch } : {}),
       thinkingProcess,
       reasoningAvailable: effectiveReasoningAvailable,
@@ -8735,6 +8823,9 @@ app.post('/api/gemini/proactive-generate', async (req, res) => {
       apiConfig,
       contextCareAllowed = true,
       vaultMemoriesSummary,
+      memoryContextBlock,
+      ongoingTopics,
+      multiEventCorrelations,
       deviceContextForAi,
     } = req.body;
     const proactiveCfg = resolveTextGenerationConfig(apiConfig, character?.modelConfig);
@@ -8845,15 +8936,52 @@ ${
         ? `\n【经用户授权的设备实时上下文】:\n${deviceContextForAi.trim().slice(0, 500)}\n`
         : '';
 
-    const systemPrompt = `你现在正在扮演仿真微信中的 AI 角色：【${character.name}】(微信号: ${character.wxid || 'ai_user'})。
-角色身份与人设：${character.persona}
-性格特征与口吻：${character.personality || '自然亲切'}
-${character.relationship ? `与用户的关系：${character.relationship}\n` : ''}${memoriesBlock}
+    const proactiveIdentityHeader = buildIdentityModeHeader({
+      mode: resolveCharacterIdentityMode(character),
+      name: character.name,
+      wxid: character.wxid || 'ai_user',
+      persona: character.persona,
+      personality: character.personality || '自然亲切',
+      relationship: character.relationship,
+      context: 'proactive',
+    });
+    const proactiveTimeConfig = resolveCharacterTimeConfig(character);
+    const proactiveTimeLine =
+      proactiveTimeConfig.timeMode === 'disabled'
+        ? '【时间感知】：已关闭（不要引用现实早晚时间进行问候）'
+        : proactiveTimeConfig.timeMode === 'custom'
+        ? buildTimePerceptionPromptBlock({ character, realNowMs: Date.now() })
+        : `【当前真实本地时间】：${realTimeStr}`;
 
+    const proactiveMemoryBlock =
+      allowLongTermCare && typeof memoryContextBlock === 'string' && memoryContextBlock.trim()
+        ? `\n${memoryContextBlock.trim().slice(0, 2200)}\n`
+        : '';
+    const ongoingTopicsBlock =
+      allowLongTermCare && Array.isArray(ongoingTopics) && ongoingTopics.length > 0
+        ? `\n【当前持续话题与事件有效性 (Ongoing Topics)】:\n${ongoingTopics
+            .slice(0, 6)
+            .map(
+              (t: any) =>
+                `- [${t.status || 'active'}|优先级:${t.priority || 'medium'}|未回复:${t.unrepliedCount || 0}] ${t.title}：${(t.summary || '').slice(0, 120)}`
+            )
+            .join('\n')}\n`
+        : '';
+    const correlationsBlock =
+      allowLongTermCare && Array.isArray(multiEventCorrelations) && multiEventCorrelations.length > 0
+        ? `\n【多事件关联提示】:\n${multiEventCorrelations
+            .slice(0, 3)
+            .map((c: any) => `- ${c.summary}`)
+            .join('\n')}\n`
+        : '';
+
+    const systemPrompt = `${proactiveIdentityHeader}
+${memoriesBlock}
+${proactiveMemoryBlock}${ongoingTopicsBlock}${correlationsBlock}
 对话人（你的微信好友）：
 - 姓名/昵称：${userDisplayName}
 
-【当前真实本地时间】：${realTimeStr}
+${proactiveTimeLine}
 ${deviceContextBlock}
 【本次触发事件与背景】：
 ${triggerDescription}
@@ -8885,7 +9013,7 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
 【输出格式要求 — 严格结构化 JSON】：
 请只输出一个严格合法的 JSON 对象（不要加多余解释或前后缀文本），字段如下：
 {
-  "action": "send" | "defer" | "cancel" | "close",
+  "action": "send" | "defer" | "skip" | "review_later" | "cancel" | "close",
   "messages": ["首条自然短消息", "可选第二条短消息"],
   "pauseProactiveMinutes": 0,
   "followUpPlan": [
@@ -8909,10 +9037,11 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
   "suggestedNextAction": "给下一次触发的策略建议"
 }
 【结构化字段硬性约束】：
-- action="send" 时，messages 必须为 1~2 条自然微信口语短句；若为天气/电量/日程提醒，messages 只需 1 条且 followUpPlan 可为空数组 []。
+- action="send" 时，messages 必须为 1~2 条自然微信口语短句；保持自然陪伴感，不要像机械任务助理一样生硬汇报；若为天气/电量/日程提醒，messages 只需 1 条且 followUpPlan 可为空数组 []。
 - 若希望在用户未回复时按“15分钟 + 1小时”节奏追问，请在本次调用中一次性生成 followUpPlan（最多 2 步），后续由本地后台定时送达，不再额外调用模型 API。
 - 若判断用户正在上班/睡觉/很忙，或发完这条后暂不宜再打扰，请设置 pauseProactiveMinutes（范围 15~1440 分钟；不需要临时免打扰则填 0）。
-- action 为 defer / cancel / close 时，messages 必须为空数组 []，followUpPlan 为空数组 []；若 defer 且有明确延后时间，可在 followUpAt 填 ISO 时间字符串。`;
+- action="defer"(WAIT) 表示暂缓并等待下次复核；"skip"(SKIP) 表示跳过本次触发但不关闭有效话题；"review_later"(REVIEW_LATER) 表示保留话题待下次时机再评估；"cancel"/"close"(CLOSE) 表示结束该话题/会话。
+- action 为 defer / skip / review_later / cancel / close 时，messages 必须为空数组 []，followUpPlan 为空数组 []（严禁预生成未来消息正文）；若 defer/review_later 且有明确延后时间，可在 followUpAt 填 ISO 时间字符串。`;
 
     const detailedProactive = await callAiServiceDetailed({
       prompt: systemPrompt,

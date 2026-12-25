@@ -65,9 +65,27 @@ export interface WidgetConfig {
   timeOffset?: number; // Offset in hours relative to UTC (e.g. 8 for GMT+8)
 }
 
+export type AiIdentityMode = 'native_ai' | 'roleplay';
+export type AiTimeMode = 'realtime' | 'custom' | 'disabled';
+export type CharacterReplyMode = 'split' | 'whole';
+
+export interface CharacterTimeConfig {
+  timeMode: AiTimeMode;
+  virtualDateTimeMs?: number;
+  virtualAnchorRealMs?: number;
+  autoFlow?: boolean;
+  flowRate?: number;
+  paused?: boolean;
+}
+
+export interface CharacterReplySettings {
+  replyMode: CharacterReplyMode;
+}
+
 export interface AiCharacterModelConfig {
   modelName?: string;
   temperature?: number;
+  maxTokens?: number;
   systemPromptPrefix?: string;
 }
 
@@ -140,6 +158,9 @@ export interface AiCharacter {
   relationship?: string;
   createdAt?: number;
   isCustom?: boolean;
+  identityMode?: AiIdentityMode;
+  timeConfig?: CharacterTimeConfig;
+  replySettings?: CharacterReplySettings;
   modelConfig?: AiCharacterModelConfig;
   customBackground?: string;
   enableMenstrualCare?: boolean;
@@ -184,7 +205,54 @@ export type ProactiveAction =
   | 'WAIT'
   | 'END_EPISODE';
 
-export type ProactiveStructuredAction = 'send' | 'defer' | 'cancel' | 'close';
+export type ProactiveStructuredAction =
+  | 'send'
+  | 'defer'
+  | 'skip'
+  | 'review_later'
+  | 'cancel'
+  | 'close';
+
+export type ProactiveInterventionMode = 'SEND' | 'WAIT' | 'SKIP' | 'CLOSE' | 'REVIEW_LATER';
+
+export type OngoingTopicStatus =
+  | 'active'
+  | 'completed'
+  | 'cancelled'
+  | 'expired'
+  | 'uncertain';
+
+export interface OngoingTopic {
+  topicId: string;
+  characterId: string;
+  title: string;
+  summary: string;
+  status: OngoingTopicStatus;
+  sourceType: 'chat' | 'life_event' | 'agreement' | 'followup_item' | 'proactive';
+  sourceMessageIds: string[];
+  keywords: string[];
+  priority: 'high' | 'medium' | 'low';
+  createdAt: number;
+  updatedAt: number;
+  lastMentionedAt: number;
+  expiresAt?: number;
+  nextReviewAt?: number;
+  followUpCount: number;
+  unrepliedCount: number;
+  suppressedByIgnore?: boolean;
+  lastOutcome?: string;
+}
+
+export interface ProactiveTopicFeedback {
+  topicKey: string;
+  characterId: string;
+  unrepliedCount: number;
+  ignoredCount: number;
+  lastPromptedAt?: number;
+  lastRepliedAt?: number;
+  explicitlyRefused?: boolean;
+  completed?: boolean;
+}
 
 export type ProactiveEventStatus =
   | 'waiting_for_user'
@@ -342,6 +410,9 @@ export interface ChatMessage {
   provider?: string;
   model?: string;
   timestamp: number;
+  sentAt?: number;
+  generatedAt?: number;
+  virtualSentAt?: number;
   thinkingProcess?: string;
   innerThought?: string;
   reasoningSummary?: string;

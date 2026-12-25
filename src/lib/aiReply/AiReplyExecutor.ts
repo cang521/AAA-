@@ -17,7 +17,12 @@ import { getCompactActiveLifeEventsForPrompt, applyLifeStatePatchFromReply } fro
 import { applyMemoryOperationsFromReply } from '../memoryExtractor';
 import { NativeNotificationService } from '../NativeNotificationService';
 import { sanitizeReplyText } from '../thinkCleaner';
-import { splitMessageIntoSentenceBubbles, calculateTypingDelay, getMultiBubbleConfig } from '../wechatMultiBubble';
+import {
+  applyCharacterReplyMode,
+  calculateTypingDelay,
+  getMultiBubbleConfig,
+} from '../wechatMultiBubble';
+import { resolveEffectiveCharacterNow } from '../characterTimePerception';
 import { loadFromStorage, loadCharacters, loadApiConfig } from '../storage';
 import { evaluateWeatherContext, evaluateMenstrualContext, evaluateWorldBookContext } from './contextEvaluator';
 import { AiReplyTask, AiReplyTaskStatus } from './AiReplyTaskStore';
@@ -597,27 +602,27 @@ export async function executeAiReplyTask(
     throw new Error('模型返回空内容，无法生成有效回复');
   }
 
-  const shouldSplit = multiBubbleConfig.enabled;
-  const rawBubbles = shouldSplit
-    ? serverMessages.length > 1
-      ? serverMessages.slice(0, multiBubbleConfig.maxBubbles)
-      : serverMessages.length === 1
-      ? splitMessageIntoSentenceBubbles(serverMessages[0], { maxBubbles: multiBubbleConfig.maxBubbles })
-      : cleanRawText.trim()
-      ? splitMessageIntoSentenceBubbles(cleanRawText, { maxBubbles: multiBubbleConfig.maxBubbles })
-      : []
-    : cleanRawText.trim()
-    ? [cleanRawText]
-    : [];
+  const rawBubbles = applyCharacterReplyMode(
+    serverMessages,
+    cleanRawText,
+    activeCharacter,
+    {
+      maxBubbles: multiBubbleConfig.maxBubbles,
+      globalFallbackEnabled: multiBubbleConfig.enabled,
+    }
+  );
 
   const bubbles = rawBubbles.map((b) => sanitizeReplyText(b)).filter((s) => s.trim().length > 0);
   if (bubbles.length === 0 && generateImageActions.length === 0) {
     throw new Error('模型未生成有效文本气泡');
   }
 
+  const aiReplyGeneratedAt = Date.now();
+  const effectiveTimeInfo = resolveEffectiveCharacterNow(activeCharacter, aiReplyGeneratedAt);
+  const aiVirtualSentAt = effectiveTimeInfo.isVirtual ? effectiveTimeInfo.effectiveNowMs || undefined : undefined;
   const assignedTurnId =
     task.turnId ||
-    'turn_ai_' + activeCharacter.id + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+    'turn_ai_' + activeCharacter.id + '_' + aiReplyGeneratedAt + '_' + Math.random().toString(36).slice(2, 6);
   const totalTurnBubbles = bubbles.length + generateImageActions.length;
 
   const buildGeneratedImageMessage = (
@@ -628,6 +633,7 @@ export async function executeAiReplyTask(
     const bubbleIndex = bubbles.length + idx;
     const msgId = `msg_img_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
     const attachThinkingHere = bubbles.length === 0 && idx === 0 && hasAnyTurnMeta;
+    const bubbleTimestamp = Date.now() + bubbleIndex * 20;
     return {
       id: msgId,
       characterId: activeCharacter.id,
@@ -641,7 +647,10 @@ export async function executeAiReplyTask(
       negativePrompt: act.negativePrompt || '',
       generationStatus: 'pending',
       generationRequestId: `imggen_${assignedTurnId}_${idx}`,
-      timestamp: Date.now() + bubbleIndex * 20,
+      timestamp: bubbleTimestamp,
+      sentAt: bubbleTimestamp,
+      generatedAt: aiReplyGeneratedAt,
+      virtualSentAt: aiVirtualSentAt,
       turnId: assignedTurnId,
       turnBubbleIndex: bubbleIndex,
       turnTotalBubbles: totalTurnBubbles,
@@ -659,24 +668,30 @@ export async function executeAiReplyTask(
 
   if (task.isReroll && task.replaceMessageIds && task.replaceMessageIds.length > 0) {
     // Reroll turn replacement: All bubbles + generated image cards share the same assignedTurnId.
-    const newTextMessages: ChatMessage[] = bubbles.map((bubbleText, i) => ({
-      id: 'msg_' + Date.now() + '_' + i + '_' + Math.random().toString(36).slice(2, 6),
-      characterId: activeCharacter.id,
-      sender: 'ai',
-      text: bubbleText,
-      messageType: 'text',
-      timestamp: Date.now() + i * 15,
-      turnId: assignedTurnId,
-      turnBubbleIndex: i,
-      turnTotalBubbles: totalTurnBubbles,
-      isRefreshed: true,
-      thinkingProcess: i === 0 && rawThinking ? rawThinking : undefined,
-      innerThought: i === 0 && innerThought ? innerThought : undefined,
-      reasoningSummary: i === 0 && reasoningSummary ? reasoningSummary : undefined,
-      reasoningAvailable,
-      reasoningSource,
-      reasoningStatus,
-    }));
+    const newTextMessages: ChatMessage[] = bubbles.map((bubbleText, i) => {
+      const bubbleTs = Date.now() + i * 15;
+      return {
+        id: 'msg_' + Date.now() + '_' + i + '_' + Math.random().toString(36).slice(2, 6),
+        characterId: activeCharacter.id,
+        sender: 'ai',
+        text: bubbleText,
+        messageType: 'text',
+        timestamp: bubbleTs,
+        sentAt: bubbleTs,
+        generatedAt: aiReplyGeneratedAt,
+        virtualSentAt: aiVirtualSentAt,
+        turnId: assignedTurnId,
+        turnBubbleIndex: i,
+        turnTotalBubbles: totalTurnBubbles,
+        isRefreshed: true,
+        thinkingProcess: i === 0 && rawThinking ? rawThinking : undefined,
+        innerThought: i === 0 && innerThought ? innerThought : undefined,
+        reasoningSummary: i === 0 && reasoningSummary ? reasoningSummary : undefined,
+        reasoningAvailable,
+        reasoningSource,
+        reasoningStatus,
+      };
+    });
 
     const newImageMessages: ChatMessage[] = generateImageActions.map((act, idx) =>
       buildGeneratedImageMessage(act, idx, true)
@@ -717,13 +732,17 @@ export async function executeAiReplyTask(
         await new Promise((resolve) => setTimeout(resolve, delay));
       }
 
+      const bubbleTs = Date.now() + i * 15;
       const bubbleMsg: ChatMessage = {
         id: 'msg_' + Date.now() + '_' + i + '_' + Math.random().toString(36).slice(2, 6),
         characterId: activeCharacter.id,
         sender: 'ai',
         text: bubbleText,
         messageType: 'text',
-        timestamp: Date.now() + i * 15,
+        timestamp: bubbleTs,
+        sentAt: bubbleTs,
+        generatedAt: aiReplyGeneratedAt,
+        virtualSentAt: aiVirtualSentAt,
         turnId: assignedTurnId,
         turnBubbleIndex: i,
         turnTotalBubbles: totalTurnBubbles,
@@ -842,74 +861,75 @@ export async function executeAiReplyTask(
     try {
       const pauseNowMs = Date.now();
       const sourceMsgId = task.currentTurnMessageIds?.[0];
+      const structuredPause =
+        data.pauseDecision && typeof data.pauseDecision === 'object' ? data.pauseDecision : null;
+      const structuredAction = String(structuredPause?.pauseDecision || structuredPause?.action || '').toUpperCase();
+      const rawModelPauseMinutes =
+        structuredPause?.durationMinutes !== undefined
+          ? structuredPause.durationMinutes
+          : data.pauseProactiveMinutes;
       const modelPauseMinutes =
-        typeof data.pauseProactiveMinutes === 'number' && Number.isFinite(data.pauseProactiveMinutes)
-          ? Math.round(data.pauseProactiveMinutes)
+        typeof rawModelPauseMinutes === 'number' && Number.isFinite(rawModelPauseMinutes)
+          ? Math.round(rawModelPauseMinutes)
           : 0;
       const modelPauseReason =
-        typeof data.pauseReason === 'string' && data.pauseReason.trim()
+        typeof structuredPause?.reason === 'string' && structuredPause.reason.trim()
+          ? structuredPause.reason.trim().slice(0, 80)
+          : typeof data.pauseReason === 'string' && data.pauseReason.trim()
           ? data.pauseReason.trim().slice(0, 80)
           : undefined;
-      const modelClearPause = data.clearProactivePause === true;
+      const modelClearPause =
+        structuredAction === 'CLEAR' || data.clearProactivePause === true;
+      const modelRequestsPause =
+        structuredAction === 'PAUSE'
+          ? modelPauseMinutes > 0
+          : structuredAction === 'NONE'
+          ? false
+          : modelPauseMinutes > 0;
 
       const explicitFree = isExplicitUserFreeIntent(effectiveUserMessage);
+      const isGlobalManualClear =
+        /(解除免打扰|取消免打扰|关闭免打扰|不用免打扰|恢复主动消息|全部解除)/.test(
+          effectiveUserMessage
+        );
       const parsedBusy = parseUserBusyPauseIntent(effectiveUserMessage, pauseNowMs);
 
-      if (explicitFree || (modelClearPause && !parsedBusy.matched && modelPauseMinutes <= 0)) {
+      if (isGlobalManualClear) {
+        // Explicit global DND cancel clears global & character pauses
         clearTemporaryPause();
+      } else if (explicitFree || (modelClearPause && !parsedBusy.matched && !modelRequestsPause)) {
+        // Casual "我忙完了" / "不忙了" spoken in one character's chat clears ONLY that character's AI_INFERRED pause!
+        const { clearCharacterAiInferredPause } = await import('../proactive/proactiveStore');
+        clearCharacterAiInferredPause(activeCharacter.id);
       } else {
         if (parsedBusy.matched && parsedBusy.pauseUntilMs) {
           applyUserTemporaryPause(
             parsedBusy.pauseUntilMs,
-            parsedBusy.reason || modelPauseReason || '用户表示暂时没空',
+            parsedBusy.reason || modelPauseReason || '用户明确要求暂时免打扰',
             pauseNowMs,
             {
               sourceMessageId: sourceMsgId,
               sourceAiId: activeCharacter.id,
-              category: parsedBusy.category || 'busy',
+              category: parsedBusy.category || 'explicit_time',
+              source: 'USER_EXPLICIT',
             }
           );
         }
 
-        if (modelPauseMinutes > 0) {
-          const modelTargetUntil = pauseNowMs + modelPauseMinutes * 60000;
-          if (parsedBusy.matched && parsedBusy.isExplicitUserDuration) {
-            // Never shorten explicit user-stated duration; only allow extending if model parsed even longer
-            if (parsedBusy.pauseUntilMs && modelTargetUntil > parsedBusy.pauseUntilMs) {
-              applyUserTemporaryPause(
-                modelTargetUntil,
-                modelPauseReason || parsedBusy.reason || '用户明确约定免打扰时长',
-                pauseNowMs,
-                {
-                  sourceMessageId: sourceMsgId,
-                  sourceAiId: activeCharacter.id,
-                  category: parsedBusy.category || 'explicit_time',
-                }
-              );
+        // AI_INFERRED pauses NEVER promote to USER_EXPLICIT regardless of durationMinutes,
+        // and NEVER extend or override an explicit user-stated duration!
+        if (modelRequestsPause && !(parsedBusy.matched && parsedBusy.isExplicitUserDuration)) {
+          const cappedMinutes = Math.min(1440, Math.max(15, modelPauseMinutes));
+          applyAiTemporaryPause(
+            cappedMinutes,
+            modelPauseReason || '对话中识别到用户需要暂时休息/免打扰',
+            pauseNowMs,
+            {
+              sourceMessageId: sourceMsgId,
+              sourceAiId: activeCharacter.id,
+              category: 'ai_inferred',
             }
-          } else if (modelPauseMinutes > 1440) {
-            applyUserTemporaryPause(
-              modelTargetUntil,
-              modelPauseReason || '用户明确约定免打扰时长',
-              pauseNowMs,
-              {
-                sourceMessageId: sourceMsgId,
-                sourceAiId: activeCharacter.id,
-                category: parsedBusy.category || 'explicit_time',
-              }
-            );
-          } else {
-            applyAiTemporaryPause(
-              modelPauseMinutes,
-              modelPauseReason || '对话中识别到用户需要免打扰',
-              pauseNowMs,
-              {
-                sourceMessageId: sourceMsgId,
-                sourceAiId: activeCharacter.id,
-                category: parsedBusy.category || 'ai_inferred',
-              }
-            );
-          }
+          );
         }
       }
     } catch (dndErr) {

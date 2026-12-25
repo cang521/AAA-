@@ -110,6 +110,10 @@ import {
   ForwardBundlePayload,
   ReasoningSource,
   MemoryConsolidationPlan,
+  AiIdentityMode,
+  AiTimeMode,
+  CharacterReplyMode,
+  CharacterTimeConfig,
 } from '../../types';
 import { ImagePickerModal } from '../ImagePickerModal';
 import { CustomAiCreatorModal } from './CustomAiCreatorModal';
@@ -163,7 +167,16 @@ import {
   getMultiBubbleConfig,
   saveMultiBubbleConfig,
   MultiBubbleConfig,
+  resolveCharacterReplyMode,
+  applyCharacterReplyMode,
 } from '../../lib/wechatMultiBubble';
+import { resolveCharacterIdentityMode } from '../../lib/characterIdentity';
+import {
+  resolveCharacterTimeConfig,
+  resolveEffectiveCharacterNow,
+  formatLocalDateTime,
+} from '../../lib/characterTimePerception';
+import { syncProactiveStateToNative } from '../../lib/proactive/proactiveNativeBridge';
 import { nativeNotificationService } from '../../lib/NativeNotificationService';
 import { aiCapabilityGuard } from '../../lib/agent/AiCapabilityGuard';
 import { StableTextInput } from '../common/StableTextInput';
@@ -615,6 +628,13 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
   const [editedModelName, setEditedModelName] = useState('');
   const [editedAvatar, setEditedAvatar] = useState('');
   const [editedMaxSearchableMessages, setEditedMaxSearchableMessages] = useState('100');
+  const [editedIdentityMode, setEditedIdentityMode] = useState<AiIdentityMode>('roleplay');
+  const [editedTimeMode, setEditedTimeMode] = useState<AiTimeMode>('realtime');
+  const [editedVirtualDateTimeStr, setEditedVirtualDateTimeStr] = useState('');
+  const [editedVirtualAutoFlow, setEditedVirtualAutoFlow] = useState(true);
+  const [editedVirtualFlowRate, setEditedVirtualFlowRate] = useState(1);
+  const [editedVirtualPaused, setEditedVirtualPaused] = useState(false);
+  const [editedReplyMode, setEditedReplyMode] = useState<CharacterReplyMode>('split');
   const [editedMenstrualCareEnabled, setEditedMenstrualCareEnabled] = useState(true);
   const [editedRomanticState, setEditedRomanticState] = useState<AiRomanticState | null>(null);
   const [isSavingAiSettings, setIsSavingAiSettings] = useState(false);
@@ -926,6 +946,19 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
       setEditedModelName(activeCharacter.modelConfig?.modelName || '');
       setEditedAvatar(activeCharacter.avatar || '');
       setEditedMaxSearchableMessages(String(activeCharacter.maxSearchableMessages ?? 100));
+      setEditedIdentityMode(resolveCharacterIdentityMode(activeCharacter));
+      const resolvedTimeCfg = resolveCharacterTimeConfig(activeCharacter);
+      setEditedTimeMode(resolvedTimeCfg.timeMode);
+      const baseVirtualMs = resolvedTimeCfg.virtualDateTimeMs ?? Date.now();
+      const d = new Date(baseVirtualMs);
+      const pad2 = (n: number) => String(n).padStart(2, '0');
+      setEditedVirtualDateTimeStr(
+        `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+      );
+      setEditedVirtualAutoFlow(resolvedTimeCfg.autoFlow !== false);
+      setEditedVirtualFlowRate(resolvedTimeCfg.flowRate || 1);
+      setEditedVirtualPaused(Boolean(resolvedTimeCfg.paused));
+      setEditedReplyMode(resolveCharacterReplyMode(activeCharacter, multiBubbleConfig.enabled));
       setEditedMenstrualCareEnabled(activeCharacter.menstrualCare?.enabled !== false);
       setEditedRomanticState(buildCharacterRomanticDefault(activeCharacter));
       void getEffectiveRomanticState(activeCharacter).then((rs) => {
@@ -1281,10 +1314,10 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
     }
   ) => {
     const cleanRawText = sanitizeReplyText(rawText);
-    const shouldSplit = multiBubbleConfig.enabled;
-    const rawBubbles = shouldSplit
-      ? splitMessageIntoSentenceBubbles(cleanRawText, { maxBubbles: multiBubbleConfig.maxBubbles })
-      : [cleanRawText];
+    const rawBubbles = applyCharacterReplyMode([cleanRawText], cleanRawText, character, {
+      maxBubbles: multiBubbleConfig.maxBubbles,
+      globalFallbackEnabled: multiBubbleConfig.enabled,
+    });
 
     const bubbles = rawBubbles.map((b) => sanitizeReplyText(b)).filter((s) => s.trim().length > 0);
 
@@ -1297,14 +1330,21 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
       : 'none';
     const reasoningStatus: ChatMessage['reasoningStatus'] = reasoningAvailable ? 'available' : 'empty';
     const turnId = options?.turnId || `turn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const generatedAtMs = Date.now();
+    const effTime = resolveEffectiveCharacterNow(character, generatedAtMs);
+    const virtualSentAtMs = effTime.isVirtual ? effTime.effectiveNowMs || undefined : undefined;
 
     if (bubbles.length === 1) {
+      const sentAtMs = Date.now();
       const aiMsg: ChatMessage = {
-        id: 'msg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+        id: 'msg_' + sentAtMs + '_' + Math.random().toString(36).slice(2, 6),
         characterId: character.id,
         sender: 'ai',
         text: bubbles[0],
-        timestamp: Date.now(),
+        timestamp: sentAtMs,
+        sentAt: sentAtMs,
+        generatedAt: generatedAtMs,
+        virtualSentAt: virtualSentAtMs,
         thinkingProcess: reasoningAvailable ? trimmedThinking : undefined,
         reasoningAvailable,
         reasoningSource,
@@ -1354,12 +1394,16 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
         await new Promise((resolve) => setTimeout(resolve, delay));
       }
 
+      const bubbleSentAt = Date.now() + i * 15;
       const bubbleMsg: ChatMessage = {
         id: 'msg_' + Date.now() + '_' + i + '_' + Math.random().toString(36).slice(2, 6),
         characterId: character.id,
         sender: 'ai',
         text: bubbleText,
-        timestamp: Date.now() + i * 15,
+        timestamp: bubbleSentAt,
+        sentAt: bubbleSentAt,
+        generatedAt: generatedAtMs,
+        virtualSentAt: virtualSentAtMs,
         thinkingProcess: i === 0 && reasoningAvailable ? trimmedThinking : undefined,
         reasoningAvailable,
         reasoningSource,
@@ -4488,6 +4532,152 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                   决定该角色可向前检索多少条本地聊天记录。大量记录会在本地搜索，只把相关片段发送给模型，不会每轮直接上传全部记录。
                 </p>
               </div>
+
+              {/* Module 05: Per-Character AI Identity Mode */}
+              <div className="wx-sub-card p-3 rounded-2xl bg-zinc-850 border border-zinc-750 space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="wx-primary-text font-medium text-zinc-200">AI 身份模式</label>
+                  <span className="wx-muted-text text-[10px] text-zinc-400">仅作用于当前 AI</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      { id: 'native_ai', label: '原生AI模式' },
+                      { id: 'roleplay', label: '角色扮演模式' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setEditedIdentityMode(opt.id)}
+                      className={`py-1.5 px-2.5 rounded-xl text-[11px] font-medium border transition cursor-pointer ${
+                        editedIdentityMode === opt.id
+                          ? 'wx-btn-primary bg-emerald-600/90 border-emerald-500 text-white'
+                          : 'wx-btn-secondary bg-zinc-800 border-zinc-700 text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="wx-muted-text text-[10px] text-zinc-400 leading-relaxed">
+                  {editedIdentityMode === 'native_ai'
+                    ? '保留真实AI身份，不强制扮演人类、不虚构现实日常活动；仍保留个性化语气、关系偏好与记忆。'
+                    : '按人设背景、身份与性格进行角色扮演对话。'}
+                </p>
+              </div>
+
+              {/* Module 06: Per-Character Time Perception */}
+              <div className="wx-sub-card p-3 rounded-2xl bg-zinc-850 border border-zinc-750 space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="wx-primary-text font-medium text-zinc-200">时间感知</label>
+                  <span className="wx-muted-text text-[10px] text-zinc-400">按角色独立保存</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'realtime', label: '自主感知' },
+                      { id: 'custom', label: '自定义时间' },
+                      { id: 'disabled', label: '关闭时间感知' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setEditedTimeMode(opt.id)}
+                      className={`py-1.5 px-1.5 rounded-xl text-[10px] font-medium border transition cursor-pointer ${
+                        editedTimeMode === opt.id
+                          ? 'wx-btn-primary bg-emerald-600/90 border-emerald-500 text-white'
+                          : 'wx-btn-secondary bg-zinc-800 border-zinc-700 text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="wx-muted-text text-[10px] text-zinc-400 leading-relaxed">
+                  {editedTimeMode === 'realtime'
+                    ? '自动获取真实时间与消息间隔，区分你的发送时间与AI回复开始时间。'
+                    : editedTimeMode === 'custom'
+                    ? '为该角色设定独立虚拟时间，不改动手机系统时间，也不影响其他AI。'
+                    : '不再向模型注入真实时间或消息时间戳，仅保留对话顺序。'}
+                </p>
+                {editedTimeMode === 'custom' && (
+                  <div className="space-y-2 pt-1.5 border-t border-zinc-800">
+                    <div className="flex items-center gap-2">
+                      <span className="wx-secondary-text text-[10px] text-zinc-400 shrink-0">虚拟时间</span>
+                      <input
+                        type="datetime-local"
+                        value={editedVirtualDateTimeStr}
+                        onChange={(e) => setEditedVirtualDateTimeStr(e.target.value)}
+                        className="wx-modal-input flex-1 px-2 py-1 rounded-lg bg-zinc-800 border border-zinc-700 text-white text-[11px] font-mono focus:outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-2 text-[10px]">
+                      <label className="flex items-center gap-1.5 text-zinc-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={editedVirtualAutoFlow}
+                          onChange={(e) => setEditedVirtualAutoFlow(e.target.checked)}
+                        />
+                        <span>自动流逝</span>
+                      </label>
+                      <label className="flex items-center gap-1.5 text-zinc-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={editedVirtualPaused}
+                          onChange={(e) => setEditedVirtualPaused(e.target.checked)}
+                        />
+                        <span>暂停</span>
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <span className="text-zinc-400">流速</span>
+                        <select
+                          value={editedVirtualFlowRate}
+                          onChange={(e) => setEditedVirtualFlowRate(Number(e.target.value) || 1)}
+                          className="wx-modal-input px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-white text-[10px]"
+                        >
+                          <option value={0.5}>0.5x</option>
+                          <option value={1}>1x</option>
+                          <option value={2}>2x</option>
+                          <option value={6}>6x</option>
+                          <option value={24}>24x</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {[
+                        { label: '推进+1小时', deltaMs: 3600_000 },
+                        { label: '推进+1天', deltaMs: 24 * 3600_000 },
+                      ].map((btn) => (
+                        <button
+                          key={btn.label}
+                          type="button"
+                          onClick={() => {
+                            const parsed = new Date(editedVirtualDateTimeStr).getTime();
+                            const nextMs = (Number.isFinite(parsed) ? parsed : Date.now()) + btn.deltaMs;
+                            const d = new Date(nextMs);
+                            const pad2 = (n: number) => String(n).padStart(2, '0');
+                            setEditedVirtualDateTimeStr(
+                              `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+                            );
+                          }}
+                          className="wx-btn-secondary px-2 py-1 rounded-lg bg-zinc-800 border border-zinc-700 text-[10px] text-zinc-200 hover:text-white cursor-pointer"
+                        >
+                          {btn.label}
+                        </button>
+                      ))}
+                      <span className="wx-muted-text text-[10px] text-zinc-500 ml-auto truncate">
+                        {formatLocalDateTime(
+                          Number.isFinite(new Date(editedVirtualDateTimeStr).getTime())
+                            ? new Date(editedVirtualDateTimeStr).getTime()
+                            : Date.now()
+                        ).slice(5, 16)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Chat Display Settings: Per-AI Message Font Size + Live Preview */}
@@ -4916,36 +5106,45 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
               )}
             </div>
 
-            {/* Multi-Bubble Messaging Settings (一句话发一条消息，分句连发) */}
+            {/* Module 07: Per-Character Message Send Mode (分段发送 vs 整体发送) */}
             <div className="wx-sub-card p-3.5 rounded-2xl bg-zinc-850 border border-zinc-750 space-y-2.5 text-xs">
               <div className="flex items-center justify-between">
                 <div className="wx-primary-text flex items-center gap-1.5 text-emerald-300 font-semibold">
                   <MessageSquarePlus className="wx-green-text w-4 h-4 text-emerald-400" />
-                  <span>真人打字分句连发（一句话一条消息）</span>
+                  <span>消息发送方式</span>
                 </div>
-                <button
-                  onClick={() => {
-                    const next = !multiBubbleConfig.enabled;
-                    const updated = saveMultiBubbleConfig({ enabled: next });
-                    setMultiBubbleConfig(updated);
-                  }}
-                  className={`w-11 h-6 rounded-full transition-colors relative cursor-pointer ${
-                    multiBubbleConfig.enabled ? 'wx-toggle-on bg-emerald-500' : 'wx-toggle-off bg-zinc-700'
-                  }`}
-                >
-                  <div
-                    className={`w-4 h-4 rounded-full bg-white transition-transform absolute top-1 ${
-                      multiBubbleConfig.enabled ? 'right-1' : 'left-1'
+                <span className="wx-muted-text text-[10px] text-zinc-400">仅作用于当前 AI</span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                {(
+                  [
+                    { id: 'split', label: '分段发送' },
+                    { id: 'whole', label: '整体发送' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setEditedReplyMode(opt.id)}
+                    className={`py-1.5 px-2.5 rounded-xl text-[11px] font-medium border transition cursor-pointer ${
+                      editedReplyMode === opt.id
+                        ? 'wx-btn-primary bg-emerald-600/90 border-emerald-500 text-white'
+                        : 'wx-btn-secondary bg-zinc-800 border-zinc-700 text-zinc-300 hover:text-white'
                     }`}
-                  />
-                </button>
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
 
               <p className="wx-secondary-text text-[11px] text-zinc-400 leading-relaxed">
-                像真人发微信一样，把整段回复智能切分成 2~5 条自然短句连续发送，带打字状态与震动反馈，彻底告别单条大长段。
+                {editedReplyMode === 'split'
+                  ? '分段发送：将当前 AI 回复按自然短句拆分成多条气泡依次发送，不会影响其他角色的设置。'
+                  : '整体发送：保留模型完整回复并作为单条消息发送，不再拆分气泡（不影响段落换行和代码块）。'}
               </p>
 
-              {multiBubbleConfig.enabled && (
+              {editedReplyMode === 'split' && (
                 <div className="wx-divider space-y-2 pt-1 border-t border-zinc-800">
                   <div className="flex items-center justify-between">
                     <span className="wx-secondary-text text-zinc-400 text-[11px]">打字间隔节奏</span>
@@ -5057,6 +5256,28 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                       }
                     }
                     const avatarChanged = nextAvatar !== activeCharacter.avatar;
+                    const parsedVirtualMs = editedVirtualDateTimeStr
+                      ? new Date(editedVirtualDateTimeStr).getTime()
+                      : NaN;
+                    if (editedTimeMode === 'custom' && !Number.isFinite(parsedVirtualMs)) {
+                      setAiSettingsError('自定义虚拟时间格式无效，请重新选择日期与时间');
+                      setIsSavingAiSettings(false);
+                      return;
+                    }
+                    const nextTimeConfig: CharacterTimeConfig =
+                      editedTimeMode === 'custom'
+                        ? {
+                            timeMode: 'custom',
+                            virtualDateTimeMs: parsedVirtualMs,
+                            virtualAnchorRealMs: Date.now(),
+                            autoFlow: editedVirtualAutoFlow,
+                            flowRate: editedVirtualFlowRate,
+                            paused: editedVirtualPaused,
+                          }
+                        : {
+                            timeMode: editedTimeMode,
+                          };
+
                     const { character: savedTarget, characters: verified } = await updateCharacterById(
                       activeCharacter.id,
                       (latestChar) => ({
@@ -5066,6 +5287,12 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                         relationship: editedRelationship,
                         persona: editedPersona,
                         personality: editedPersonality,
+                        identityMode: editedIdentityMode,
+                        timeConfig: nextTimeConfig,
+                        replySettings: {
+                          ...(latestChar.replySettings || {}),
+                          replyMode: editedReplyMode,
+                        },
                         maxSearchableMessages: parsedMaxSearchable,
                         modelConfig: editedModelName
                           ? { ...latestChar.modelConfig, modelName: editedModelName }
@@ -5087,6 +5314,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                       })
                     );
                     onUpdateCharacters(verified);
+                    void syncProactiveStateToNative().catch(() => {});
 
                     if (editedRomanticState) {
                       void saveRomanticState({

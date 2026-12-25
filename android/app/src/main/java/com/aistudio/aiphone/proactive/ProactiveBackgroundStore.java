@@ -50,6 +50,7 @@ public final class ProactiveBackgroundStore {
     private static final String KEY_LAST_LIGHT_TICK_AT = "last_light_tick_at";
     private static final String KEY_LAST_SELECTED_AI_ID = "last_selected_ai_id";
     private static final String KEY_LIFE_SIGNALS_STATE = "life_signals_state_json";
+    private static final String KEY_DEVICE_LIFE_STATE = "device_life_state_json";
 
     public static final String PAUSE_SOURCE_USER_MANUAL = "USER_MANUAL";
     public static final String PAUSE_SOURCE_USER_EXPLICIT = "USER_EXPLICIT";
@@ -1284,5 +1285,237 @@ public final class ProactiveBackgroundStore {
         synchronized (LOCK) {
             return prefs(context).getString(KEY_LAST_INSPECTION_SUMMARY, "等待首次后台巡检");
         }
+    }
+
+    // ==================== Module 01: Real Device Life State Perception ====================
+
+    /** Classify Android package name into coarse non-sensitive category without logging app contents. */
+    public static String classifyAppCategory(String packageName) {
+        if (packageName == null || packageName.trim().isEmpty()) return "none";
+        String pkg = packageName.trim().toLowerCase(java.util.Locale.US);
+        if (pkg.contains("launcher") || pkg.contains("systemui") || pkg.contains("home")) {
+            return "none";
+        }
+        if (pkg.contains("xhs") || pkg.contains("xingin") || pkg.contains("xiaohongshu")
+            || pkg.contains("weibo") || pkg.contains("zhihu") || pkg.contains("douban")
+            || pkg.contains("twitter") || pkg.contains("instagram") || pkg.contains("reddit")
+            || pkg.contains("tieba") || pkg.contains("wechat") || pkg.contains("tencent.mm")
+            || pkg.contains("mobileqq") || pkg.contains("telegram") || pkg.contains("discord")) {
+            return "social";
+        }
+        if (pkg.contains("aweme") || pkg.contains("tiktok") || pkg.contains("douyin")
+            || pkg.contains("bilibili") || pkg.contains("bili") || pkg.contains("kuaishou")
+            || pkg.contains("youtube") || pkg.contains("netflix") || pkg.contains("youku")
+            || pkg.contains("iqiyi") || pkg.contains("qqlive") || pkg.contains("video")) {
+            return "video";
+        }
+        if (pkg.contains("game") || pkg.contains("tmgp") || pkg.contains("mihoyo")
+            || pkg.contains("genshin") || pkg.contains("starrail") || pkg.contains("pubgm")
+            || pkg.contains("sgame") || pkg.contains("netease.dwrg") || pkg.contains("clash")
+            || pkg.contains("unity") || pkg.contains("epicgames")) {
+            return "game";
+        }
+        if (pkg.contains("feishu") || pkg.contains("lark") || pkg.contains("dingtalk")
+            || pkg.contains("wework") || pkg.contains("office") || pkg.contains("docs")
+            || pkg.contains("notion") || pkg.contains("slack") || pkg.contains("teams")
+            || pkg.contains("wps") || pkg.contains("outlook") || pkg.contains("mail")) {
+            return "work";
+        }
+        return "other";
+    }
+
+    private static JSONObject loadRawDeviceLifeStateLocked(SharedPreferences sp) {
+        try {
+            String raw = sp.getString(KEY_DEVICE_LIFE_STATE, "{}");
+            return new JSONObject(raw != null ? raw : "{}");
+        } catch (Exception ignored) {
+            return new JSONObject();
+        }
+    }
+
+    /** Event-driven recorder called from ACTION_SCREEN_OFF / ACTION_SCREEN_ON / ACTION_USER_PRESENT. */
+    public static void recordDeviceScreenEvent(Context context, String action, long nowMs) {
+        if (context == null || action == null) return;
+        synchronized (LOCK) {
+            try {
+                SharedPreferences sp = prefs(context);
+                JSONObject st = loadRawDeviceLifeStateLocked(sp);
+                if (android.content.Intent.ACTION_SCREEN_OFF.equals(action)) {
+                    // Record previous foreground session duration before clearing
+                    String curPkg = st.optString("currentAppPackage", "");
+                    long curStart = st.optLong("currentAppEnteredAt", 0L);
+                    if (!curPkg.isEmpty() && curStart > 0L && nowMs > curStart) {
+                        int prevMin = (int) Math.max(0L, (nowMs - curStart) / 60_000L);
+                        st.put("previousAppPackage", curPkg);
+                        st.put("previousAppCategory", st.optString("currentAppCategory", classifyAppCategory(curPkg)));
+                        st.put("previousSessionMinutes", prevMin);
+                    }
+                    st.put("screenOn", false);
+                    st.put("unlocked", false);
+                    st.put("lastScreenOffAt", nowMs);
+                    st.put("lastLockAt", nowMs);
+                    st.put("activeSessionStartedAt", 0L);
+                    st.put("currentAppEnteredAt", 0L);
+                } else if (android.content.Intent.ACTION_SCREEN_ON.equals(action)) {
+                    st.put("screenOn", true);
+                    st.put("lastScreenOnAt", nowMs);
+                    // Do NOT assume unlocked on SCREEN_ON alone (brief time check stays locked)
+                } else if (android.content.Intent.ACTION_USER_PRESENT.equals(action)) {
+                    st.put("screenOn", true);
+                    st.put("unlocked", true);
+                    st.put("lastUnlockAt", nowMs);
+                    st.put("activeSessionStartedAt", nowMs);
+                }
+                st.put("updatedAt", nowMs);
+                sp.edit().putString(KEY_DEVICE_LIFE_STATE, st.toString()).commit();
+            } catch (Exception e) {
+                Log.w(TAG, "recordDeviceScreenEvent failed: " + e.getClass().getSimpleName());
+            }
+        }
+    }
+
+    /** Event-driven recorder called on foreground package change (respects global pause). */
+    public static void recordForegroundTransition(Context context, String packageName, boolean interactiveUnlocked, long nowMs) {
+        if (context == null) return;
+        if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
+            return;
+        }
+        String pkg = packageName != null ? packageName.trim() : "";
+        synchronized (LOCK) {
+            try {
+                SharedPreferences sp = prefs(context);
+                JSONObject st = loadRawDeviceLifeStateLocked(sp);
+                st.put("screenOn", interactiveUnlocked || st.optBoolean("screenOn", false));
+                st.put("unlocked", interactiveUnlocked);
+                if (!interactiveUnlocked) {
+                    st.put("updatedAt", nowMs);
+                    sp.edit().putString(KEY_DEVICE_LIFE_STATE, st.toString()).commit();
+                    return;
+                }
+                if (st.optLong("activeSessionStartedAt", 0L) <= 0L) {
+                    st.put("activeSessionStartedAt", nowMs);
+                }
+                String prevPkg = st.optString("currentAppPackage", "");
+                boolean canRecordAppDetail = true;
+                try {
+                    if (com.aistudio.aiphone.applock.AppLockStore.isMonitoringEnabled(context)) {
+                        java.util.Set<String> allowSet = com.aistudio.aiphone.applock.AppLockStore.getMonitoredPackagesSet(context);
+                        if (allowSet != null && !allowSet.isEmpty()) {
+                            canRecordAppDetail = !pkg.isEmpty() && allowSet.contains(pkg);
+                        }
+                    } else {
+                        canRecordAppDetail = false;
+                    }
+                } catch (Throwable ignored) {
+                    canRecordAppDetail = false;
+                }
+
+                if (!canRecordAppDetail) {
+                    // Unmonitored app or monitoring disabled: flush previous monitored session without storing unmonitored package details
+                    if (!prevPkg.isEmpty()) {
+                        long enteredAt = st.optLong("currentAppEnteredAt", 0L);
+                        if (enteredAt > 0L && nowMs > enteredAt) {
+                            int prevMinutes = (int) Math.max(0L, (nowMs - enteredAt) / 60_000L);
+                            st.put("previousAppPackage", prevPkg);
+                            st.put("previousAppCategory", st.optString("currentAppCategory", classifyAppCategory(prevPkg)));
+                            st.put("previousSessionMinutes", prevMinutes);
+                        }
+                        st.remove("currentAppPackage");
+                        st.put("currentAppCategory", "none");
+                        st.put("currentAppEnteredAt", 0L);
+                    }
+                } else if (!pkg.isEmpty() && !pkg.equals(prevPkg)) {
+                    long enteredAt = st.optLong("currentAppEnteredAt", 0L);
+                    if (!prevPkg.isEmpty() && enteredAt > 0L && nowMs > enteredAt) {
+                        int prevMinutes = (int) Math.max(0L, (nowMs - enteredAt) / 60_000L);
+                        st.put("previousAppPackage", prevPkg);
+                        st.put("previousAppCategory", st.optString("currentAppCategory", classifyAppCategory(prevPkg)));
+                        st.put("previousSessionMinutes", prevMinutes);
+                    }
+                    st.put("currentAppPackage", pkg);
+                    st.put("currentAppCategory", classifyAppCategory(pkg));
+                    st.put("currentAppEnteredAt", nowMs);
+                }
+                st.put("updatedAt", nowMs);
+                sp.edit().putString(KEY_DEVICE_LIFE_STATE, st.toString()).commit();
+            } catch (Exception e) {
+                Log.w(TAG, "recordForegroundTransition failed: " + e.getClass().getSimpleName());
+            }
+        }
+    }
+
+    /**
+     * Build a real device life state snapshot without fake defaults.
+     * Unavailable timestamps are omitted / -1; screenOn & unlocked are queried live from OS services.
+     */
+    public static JSONObject getDeviceLifeState(Context context, long nowMs) {
+        JSONObject out = new JSONObject();
+        if (context == null) return out;
+        try {
+            out.put("nowMs", nowMs);
+            boolean hasLiveScreenState = false;
+            boolean screenOn = false;
+            boolean unlocked = false;
+            try {
+                android.os.PowerManager pm = (android.os.PowerManager) context.getSystemService(Context.POWER_SERVICE);
+                android.app.KeyguardManager km = (android.app.KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
+                if (pm != null && km != null) {
+                    screenOn = pm.isInteractive();
+                    unlocked = screenOn && !km.isKeyguardLocked();
+                    hasLiveScreenState = true;
+                }
+            } catch (Throwable ignored) {
+            }
+
+            JSONObject st;
+            synchronized (LOCK) {
+                st = loadRawDeviceLifeStateLocked(prefs(context));
+            }
+            if (hasLiveScreenState) {
+                out.put("screenOn", screenOn);
+                out.put("unlocked", unlocked);
+            } else if (st.has("screenOn")) {
+                out.put("screenOn", st.optBoolean("screenOn", false));
+                if (st.has("unlocked")) {
+                    out.put("unlocked", st.optBoolean("unlocked", false));
+                }
+            }
+            long lastLockAt = st.optLong("lastLockAt", 0L);
+            long lastUnlockAt = st.optLong("lastUnlockAt", 0L);
+            long lastScreenOnAt = st.optLong("lastScreenOnAt", 0L);
+            long lastScreenOffAt = st.optLong("lastScreenOffAt", 0L);
+            if (lastLockAt > 0L) out.put("lastLockAt", lastLockAt);
+            if (lastUnlockAt > 0L) out.put("lastUnlockAt", lastUnlockAt);
+            if (lastScreenOnAt > 0L) out.put("lastScreenOnAt", lastScreenOnAt);
+            if (lastScreenOffAt > 0L) out.put("lastScreenOffAt", lastScreenOffAt);
+
+            String curPkg = st.optString("currentAppPackage", "");
+            String prevPkg = st.optString("previousAppPackage", "");
+            if (!curPkg.isEmpty()) {
+                out.put("currentAppPackage", curPkg);
+                out.put("currentAppCategory", st.optString("currentAppCategory", classifyAppCategory(curPkg)));
+            }
+            if (!prevPkg.isEmpty()) {
+                out.put("previousAppPackage", prevPkg);
+                out.put("previousAppCategory", st.optString("previousAppCategory", classifyAppCategory(prevPkg)));
+                out.put("previousSessionMinutes", st.optInt("previousSessionMinutes", 0));
+            }
+
+            long activeStart = st.optLong("activeSessionStartedAt", 0L);
+            long continuousMins = 0L;
+            if ((!hasLiveScreenState || unlocked) && activeStart > 0L && nowMs > activeStart) {
+                continuousMins = (nowMs - activeStart) / 60_000L;
+            }
+            out.put("continuousActiveMinutes", continuousMins);
+            out.put("currentAppDurationMinutes",
+                (!hasLiveScreenState || unlocked) && st.optLong("currentAppEnteredAt", 0L) > 0L && nowMs > st.optLong("currentAppEnteredAt", 0L)
+                    ? (nowMs - st.optLong("currentAppEnteredAt", 0L)) / 60_000L
+                    : 0L);
+            out.put("hasLiveScreenState", hasLiveScreenState);
+            out.put("updatedAt", st.optLong("updatedAt", 0L));
+        } catch (Exception e) {
+            Log.w(TAG, "getDeviceLifeState failed: " + e.getClass().getSimpleName());
+        }
+        return out;
     }
 }

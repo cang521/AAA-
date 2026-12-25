@@ -10,6 +10,7 @@ import {
 import { clampAiPauseMinutes } from './proactiveSchema';
 import { parseUserBusyPauseIntent, isExplicitUserFreeIntent } from './proactiveBusyParser';
 import { recordRealUserMessageForDormancy } from './proactiveDormancy';
+import { updateOngoingTopicsFromUserMessage } from './ongoingTopicsStore';
 export type { ProactiveSettings, ProactivePauseState };
 
 export const PROACTIVE_SETTINGS_KEY = 'phone_proactive_settings_v2';
@@ -1297,6 +1298,15 @@ export function settleActiveEpisodeByUserMessage(
       } catch {
         // ignore
       }
+    }
+  }
+
+  // Update ongoing topics (completion/cancellation/reactivation & reset unrepliedCount)
+  if (typeof userText === 'string' && userText.trim().length > 0) {
+    try {
+      updateOngoingTopicsFromUserMessage(characterId, userMessageId, userText, timestamp);
+    } catch {
+      // non-blocking
     }
   }
 
