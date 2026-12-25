@@ -113,3 +113,56 @@ export async function runApiLogConcurrencyTest(): Promise<string> {
     ? '通过：连续3条记录全部保存，没有互相覆盖'
     : `失败：预期3条，实际保存${matched}条`;
 }
+
+export async function runNativeScenarioDiagnostic(params: {
+  testId: string;
+  moduleId: 'life_state' | 'memory_index';
+  scenarioId: string;
+  characterId?: string;
+  simulatedNowMs?: number;
+  contextCareAllowed?: boolean;
+  lifeState?: Record<string, unknown>;
+}): Promise<{
+  available: boolean;
+  status: 'PASS' | 'FAIL' | 'BLOCKED' | 'UNSUPPORTED';
+  actualResult: string;
+  durationMs: number;
+  steps?: Array<{ id: string; label: string; status: string; detail?: string }>;
+}> {
+  if (!(Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('Diagnostics'))) {
+    return {
+      available: false,
+      status: 'UNSUPPORTED',
+      actualResult: '当前为网页预览环境，未连接到 Android 原生诊断插件',
+      durationMs: 0,
+    };
+  }
+  try {
+    const pluginAny = Diagnostics as unknown as {
+      runScenarioDiagnostic?: (p: typeof params) => Promise<any>;
+    };
+    if (typeof pluginAny.runScenarioDiagnostic !== 'function') {
+      return {
+        available: false,
+        status: 'UNSUPPORTED',
+        actualResult: '当前 APK 尚未包含 runScenarioDiagnostic 原生接口',
+        durationMs: 0,
+      };
+    }
+    const res = await pluginAny.runScenarioDiagnostic(params);
+    return {
+      available: true,
+      status: res?.status || 'FAIL',
+      actualResult: res?.actualResult || '未返回说明',
+      durationMs: Number(res?.durationMs || 0),
+      steps: Array.isArray(res?.steps) ? res.steps : [],
+    };
+  } catch (err: any) {
+    return {
+      available: true,
+      status: 'FAIL',
+      actualResult: err?.message || '原生诊断调用异常',
+      durationMs: 0,
+    };
+  }
+}

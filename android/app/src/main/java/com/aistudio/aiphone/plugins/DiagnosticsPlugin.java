@@ -115,4 +115,46 @@ public class DiagnosticsPlugin extends Plugin {
             call.reject("无法提交后台测试任务: " + t.getClass().getSimpleName());
         }
     }
+
+    @PluginMethod
+    public void runScenarioDiagnostic(PluginCall call) {
+        Context context = getContext().getApplicationContext();
+        String testId = call.getString("testId", "tc_native_" + System.currentTimeMillis());
+        String moduleId = call.getString("moduleId", "");
+        String scenarioId = call.getString("scenarioId", "");
+        String characterId = call.getString("characterId", "");
+        long simulatedNowMs = call.getLong("simulatedNowMs", System.currentTimeMillis());
+        boolean contextCareAllowed = call.getBoolean("contextCareAllowed", false);
+        JSObject lifeObj = call.getObject("lifeState");
+
+        new Thread(() -> {
+            try {
+                com.aistudio.aiphone.testing.DiagnosticClock clock =
+                    new com.aistudio.aiphone.testing.DiagnosticClock(simulatedNowMs);
+                com.aistudio.aiphone.testing.DiagnosticLifeState lifeState =
+                    com.aistudio.aiphone.testing.DiagnosticLifeState.fromJson(lifeObj);
+                com.aistudio.aiphone.testing.DiagnosticTestContext ctx =
+                    new com.aistudio.aiphone.testing.DiagnosticTestContext(
+                        testId,
+                        moduleId,
+                        scenarioId,
+                        characterId,
+                        clock,
+                        lifeState,
+                        contextCareAllowed
+                    );
+                com.aistudio.aiphone.testing.DiagnosticResult res =
+                    com.aistudio.aiphone.testing.DiagnosticTestRunner.runScenario(context, ctx);
+                call.resolve(JSObject.fromJSONObject(res.toJson()));
+            } catch (Throwable t) {
+                JSObject err = new JSObject();
+                err.put("testId", testId);
+                err.put("moduleId", moduleId);
+                err.put("status", "FAIL");
+                err.put("actualResult", "原生诊断调用失败: " + t.getClass().getSimpleName());
+                err.put("durationMs", 0);
+                call.resolve(err);
+            }
+        }).start();
+    }
 }
