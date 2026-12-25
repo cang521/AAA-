@@ -439,7 +439,7 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
             <span>分项手动测试工具</span>
           </h3>
           <p className="text-[10px] text-[#5B6B7C] dark:text-zinc-400 leading-relaxed">
-            「测试上锁动画」与「测试解锁动画」直接调用真实全屏锁定层与同一矢量锁具播放约 4 秒动画，结束后自动退出；「模拟达到使用阈值」立即进入 1 分钟测试，跳过提醒与宽限期，不影响正式计时。
+            「测试上锁动画」与「测试解锁动画」使用与正式锁定页相同的 1.28 秒动画，结束后自动退出；「模拟达到使用阈值」立即进入 1 分钟测试，跳过提醒与宽限期，不影响正式计时。
           </p>
           <div className="grid grid-cols-2 gap-2">
             <PressableButton

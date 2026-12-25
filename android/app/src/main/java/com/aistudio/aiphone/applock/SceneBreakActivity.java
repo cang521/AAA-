@@ -2,8 +2,14 @@ package com.aistudio.aiphone.applock;
 
 import android.app.Activity;
 import android.content.Intent;
-import android.graphics.Color;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.*;
+import android.graphics.drawable.*;
+import android.graphics.drawable.shapes.PathShape;
+import android.content.res.ColorStateList;
+import android.text.SpannableString;
+import android.text.style.UnderlineSpan;
+import androidx.core.graphics.PathParser;
+import androidx.core.view.WindowCompat;
 import android.os.*;
 import android.view.*;
 import android.widget.*;
@@ -30,30 +36,75 @@ public final class SceneBreakActivity extends Activity {
 
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
 
-    private TextView line(String text, int size, int color) {
-        TextView view = new TextView(this);
-        view.setGravity(Gravity.CENTER);
-        view.setText(text);
-        view.setTextSize(size);
-        view.setTextColor(color);
-        view.setPadding(dp(10),dp(7),dp(10),dp(7));
-        page.addView(view, -1, -2);
-        return view;
+    private static final int INK = 0xff075e97, SKY = 0xff129adb;
+    private TextView title, caption;
+    private LinearLayout controls;
+    private int width;
+
+    private TextView line(String text,int size,int color) {
+        TextView v=new TextView(this);
+        v.setGravity(Gravity.CENTER);
+        v.setText(text);
+        v.setTextSize(size);
+        v.setTextColor(color);
+        v.setPadding(dp(10),dp(3),dp(10),dp(3));
+        page.addView(v,-2,-2);
+        return v;
     }
 
-    private void action(String title, int color, Runnable callback) {
-        Button button = new Button(this);
-        button.setText(title);
-        button.setTextSize(16);
-        button.setTextColor(Color.WHITE);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(color);
-        bg.setCornerRadius(dp(25));
-        button.setBackground(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(50));
-        lp.topMargin = dp(12);
-        page.addView(button, lp);
-        button.setOnClickListener(v -> callback.run());
+    private void heading(String name,String admin) {
+        String prefix=name+"已被 ";
+        SpannableString label=new SpannableString(prefix+admin+" 锁定");
+        label.setSpan(new UnderlineSpan(),0,name.length(),0);
+        label.setSpan(new UnderlineSpan(),prefix.length(),prefix.length()+admin.length(),0);
+        title=line("",21,INK);
+        title.setText(label);
+        title.setPadding(dp(16),dp(6),dp(16),dp(6));
+        GradientDrawable bg=new GradientDrawable();
+        bg.setColor(0x22a4deff);
+        bg.setCornerRadius(dp(24));
+        title.setBackground(bg);
+    }
+
+    private GradientDrawable pill(int fill,int edge,int inset) {
+        GradientDrawable d=new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(40));
+        if (inset==0) d.setStroke(dp(1),edge);
+        else d.setStroke(dp(1),edge,dp(4),dp(3));
+        return d;
+    }
+
+    private void action(String text,int fill,int edge,String glyph,Runnable click) {
+        int color=fill==SKY ? Color.WHITE : INK;
+        Button b=new Button(this);
+        b.setAllCaps(false);
+        b.setText(text);
+        b.setTextSize(17);
+        b.setTextColor(color);
+        b.setPadding(dp(22),dp(5),dp(22),dp(5));
+        b.setMinHeight(dp(48));
+        b.setMinimumHeight(dp(48));
+        b.setStateListAnimator(null);
+        GradientDrawable seam=pill(Color.TRANSPARENT,fill==SKY?Color.WHITE:0xff51c0f7,1);
+        LayerDrawable layers=new LayerDrawable(new Drawable[]{pill(fill,edge,0),seam});
+        layers.setLayerInset(1,dp(4),dp(4),dp(4),dp(4));
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x320062a0),layers,null));
+        PathShape icon=new PathShape(PathParser.createPathFromPathData(glyph),24,24);
+        ShapeDrawable drawable=new ShapeDrawable(icon);
+        Paint paint=drawable.getPaint();
+        paint.setColor(color);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(2);
+        paint.setStrokeJoin(Paint.Join.ROUND);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        drawable.setBounds(0,0,dp(22),dp(22));
+        b.setCompoundDrawables(drawable,null,null,null);
+        b.setCompoundDrawablePadding(dp(4));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(Math.min(dp(260),Math.max(dp(205),width*61/100)),-2);
+        lp.topMargin=dp(9);
+        controls.addView(b,lp);
+        b.setOnClickListener(v->{ if (!leaving && !isFinishing()) click.run(); });
     }
 
     @Override protected void onCreate(Bundle saved) {
@@ -71,42 +122,59 @@ public final class SceneBreakActivity extends Activity {
         String admin = data.getStringExtra("admin");
         String aiId = data.getStringExtra("aiId");
         end = real ? session.end : SystemClock.elapsedRealtime()+60_000L;
-        ScrollView scroll = new ScrollView(this);
+        width=getResources().getDisplayMetrics().widthPixels;
+        int height=getResources().getDisplayMetrics().heightPixels;
+        boolean demo="lock".equals(mode) || "unlock".equals(mode);
+        getWindow().setStatusBarColor(Color.WHITE);
+        WindowCompat.getInsetsController(getWindow(),getWindow().getDecorView()).setAppearanceLightStatusBars(true);
+        LinearLayout root=new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.WHITE);
+        root.setFitsSystemWindows(true);
+        if (Build.VERSION.SDK_INT>=29) root.setForceDarkAllowed(false);
+        root.setPadding(dp(8),dp(8),dp(8),dp(12));
+        ScrollView scroll=new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(0xfff4faff);
-        page = new LinearLayout(this);
+        page=new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setGravity(Gravity.CENTER);
-        page.setPadding(dp(26),dp(46),dp(26),dp(36));
+        page.setPadding(dp(8),dp(10),dp(8),dp(10));
         scroll.addView(page,-1,-2);
-        setContentView(scroll);
-        vector = new LockAnimationView(this);
-        page.addView(vector,dp(172),dp(172));
-        status = line("",17,0xffbc323c);
-        if ("lock".equals(mode) || "unlock".equals(mode)) {
-            animateLock("unlock".equals(mode), true);
+        root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        controls=new LinearLayout(this);
+        controls.setOrientation(LinearLayout.VERTICAL);
+        controls.setGravity(Gravity.CENTER_HORIZONTAL);
+        root.addView(controls,-1,-2);
+        setContentView(root);
+        if (!demo) heading(name,admin);
+        vector=new LockAnimationView(this);
+        int size=Math.min(width-dp(32),Math.min(dp(390),height*(demo?65:41)/100));
+        page.addView(vector,size,-2);
+        status=line("",31,INK);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        if (demo) {
+            animateLock("unlock".equals(mode),true);
             return;
         }
-        if (!real) line("一分钟测试",14,0xff426989);
-        line(name+" 被 "+admin+" 锁定",22,0xff18334b);
-        timer = line("",16,0xff48657b);
-        line("管理员："+admin,15,0xff48657b);
-        line("“"+(real ? session.reason : "休息一分钟吧，我在这儿等你。")+"”",17,0xff263f55);
-        action("前往聊天",0xff197cb1,()->{
+        caption=line(real?"剩余时间":"一分钟测试 · 剩余时间",15,INK);
+        caption.setPadding(0,dp(12),0,0);
+        timer=line("",39,0xff148ac6);
+        timer.setTypeface(Typeface.create("sans-serif-medium",Typeface.ITALIC));
+        action("前往聊天",SKY,SKY,"M4 16C-2 8 6 2 13 4C24 6 23 19 12 19L8 18L3 21Z M8 11h.1 M12 11h.1 M16 11h.1",()->{
+
             Intent chat = new Intent(this, MainActivity.class).setAction(AndroidPermissionBridge.ACTION_OPEN_AI_CHAT)
                 .putExtra("action",AndroidPermissionBridge.ACTION_OPEN_AI_CHAT).putExtra("aiId",aiId)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TOP|Intent.FLAG_ACTIVITY_SINGLE_TOP);
             if (real) SceneSession.chatOpened();
             leave(chat);
         });
-        action("返回主屏幕",0xff47637b,()->leave(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        action("回到主屏幕",Color.WHITE,SKY,"M2 11L12 3L22 11M5 9V21H19V9M10 21V15H14V21",()->leave(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
-        action("紧急解锁",0xffac424d,()->{
+        action("紧急解锁",0xffd9f3ff,0xff68c6ef,"M3 10H18V21H3Z M10 10V7A5 5 0 0 1 20 7 M10 15v2",()->{
             if (real) SceneSession.clear(session);
             finish();
         });
         if (real && session.shown) {
-            vector.setSettledLockedImmediate();
             status.setText("已上锁");
         } else animateLock(false,false);
         if (real) session.shown = true;
@@ -115,7 +183,7 @@ public final class SceneBreakActivity extends Activity {
 
     private void leave(Intent intent) {
         leaving = true;
-        try { startActivity(intent); } catch (RuntimeException ignored) {}
+        try { startActivity(intent); } catch (RuntimeException failure) { Toast.makeText(this,"无法打开目标页面",Toast.LENGTH_SHORT).show(); }
         finish();
     }
 
@@ -132,30 +200,29 @@ public final class SceneBreakActivity extends Activity {
             if (remaining == 0) SceneSession.clear(active);
         }
         long seconds = (remaining+999)/1000;
-        timer.setText(String.format(Locale.ROOT,"🔒 剩余时间 %02d:%02d",seconds/60,seconds%60));
+        timer.setText(String.format(Locale.ROOT,"%02d:%02d",seconds/60,seconds%60));
         if (seconds == 0) {
             unlocking = true;
-            for (int i=2; i<page.getChildCount(); i++) page.getChildAt(i).setVisibility(View.GONE);
+            clock.removeCallbacksAndMessages(null);
+            title.setVisibility(View.GONE);
+            controls.setVisibility(View.GONE);
+            caption.setVisibility(View.GONE);
+            timer.setVisibility(View.GONE);
             animateLock(true,true);
         } else clock.postDelayed(this::tick,Math.min(remaining,500));
     }
 
     private void animateLock(boolean open, boolean exit) {
-        LockAnimationView.LockTimelineListener listener = new LockAnimationView.LockTimelineListener() {
-            @Override public void onStatusDisplayChanged(String text,float alpha,boolean blue) {
-                status.setText(text);
-                status.setAlpha(alpha);
-                status.setTextColor(blue ? 0xff147ebc : 0xffbc323c);
-            }
-            @Override public void onTimelineCompleted(boolean cancelled) {
-                if (cancelled) return;
-                if (exit) finish();
-                else { status.setText("已上锁"); status.setAlpha(1); vector.setSettledLockedImmediate(); }
-            }
-        };
-        if (open) vector.playUnlockSequence(listener); else vector.playLockIntro(listener);
-        if (exit) clock.postDelayed(this::finish,4500);
+        vector.play(open);
+        status.setText("");
+        clock.postDelayed(()->{
+            status.setText(open?"已解锁":"已上锁");
+            status.setAlpha(0);
+            status.animate().alpha(1).setDuration(180).start();
+        },open?400:480);
+        if (exit) clock.postDelayed(this::finish,LockAnimationView.DURATION+360);
     }
+
 
     @Override protected void onResume() {
         super.onResume();
@@ -170,7 +237,6 @@ public final class SceneBreakActivity extends Activity {
     }
     @Override protected void onDestroy() {
         clock.removeCallbacksAndMessages(null);
-        if (vector!=null) vector.cancelAnimation();
         super.onDestroy();
     }
 }
