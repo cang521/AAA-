@@ -188,7 +188,7 @@ class AppLockManager {
   }
 
   /**
-   * Plays the ~4s lock animation directly on the full-screen preview
+   * Plays the 1.28s lock animation directly on the full-screen preview
    * and automatically exits once settled.
    */
   public async triggerLockAnimationTest(preferredAi?: AiCharacter): Promise<{
@@ -220,7 +220,7 @@ class AppLockManager {
   }
 
   /**
-   * Plays the ~4s unlock animation directly on the full-screen preview
+   * Plays the 1.28s unlock animation directly on the full-screen preview
    * and automatically exits back to the original screen.
    */
   public async triggerUnlockAnimationTest(preferredAi?: AiCharacter): Promise<{
@@ -278,7 +278,7 @@ class AppLockManager {
 
   private beginUnlockPreviewAnimation(lock: LockPreview, unlockReason: string): void {
     this.setPreview({lock, mode: 'unlocking', unlockReason});
-    setTimeout(() => this.dismissVisualTestLock(lock.lockId), 4000);
+    setTimeout(() => this.dismissVisualTestLock(lock.lockId), 2000);
   }
 
   public dismissVisualTestLock(lockId: string): void {
