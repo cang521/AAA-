@@ -133,17 +133,16 @@ public class AiBackgroundEvaluationService extends Service {
         scheduledTask = scheduler.scheduleAtFixedRate(
             () -> {
                 try {
-                    if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(getApplicationContext())) {
+                    Context appCtx = getApplicationContext();
+                    if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(appCtx)) {
                         stopForegroundCompat();
                         stopSelf();
                         return;
                     }
                     LAST_HEARTBEAT_AT.set(System.currentTimeMillis());
-                    ProactiveNativeExecutor.runBackgroundInspection(
-                        getApplicationContext(),
-                        "android_service",
-                        null,
-                        null
+                    ProactiveNativeExecutor.runLightweightServiceTick(
+                        appCtx,
+                        "android_service_light"
                     );
                 } catch (Throwable t) {
                     Log.w(TAG, "Background evaluation tick error: " + t.getClass().getSimpleName());

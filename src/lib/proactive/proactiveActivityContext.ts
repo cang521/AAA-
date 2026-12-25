@@ -90,7 +90,7 @@ export function buildAiSelfProactiveContext(aiId: string, nowMs: number = Date.n
 
   const recentLogs = activityLogger.getRecentProactiveLogsForAi(aiId, 10);
   const dndToday = aiCapabilityGuard.isPaused();
-  const activePause = getActiveProactivePauseState(nowMs);
+  const activePause = getActiveProactivePauseState(nowMs, aiId);
 
   if (recentLogs.length === 0 && !dndToday && !activePause) {
     return '';
@@ -100,7 +100,7 @@ export function buildAiSelfProactiveContext(aiId: string, nowMs: number = Date.n
     '【📋 本角色近期主动消息系统记录与免打扰感知（仅限你自己的主动行为记录，绝不包含其他角色信息）】:',
   ];
 
-  // Safe global DND status line (strictly strips sourceAiId / sourceMessageId)
+  // Safe global/self DND status line (strictly strips sourceAiId / sourceMessageId)
   if (dndToday) {
     lines.push('- 全局免打扰状态：【今天别打扰我】已开启（AI 能力总暂停中）：今日内禁止调用任何系统能力、工具、感知上下文或主动消息，你只能用纯文字正常陪用户聊天；预计今日 24:00 自动恢复或由用户手动关闭。');
   } else if (activePause && activePause.pausedUntil > nowMs) {
@@ -110,8 +110,14 @@ export function buildAiSelfProactiveContext(aiId: string, nowMs: number = Date.n
       minute: '2-digit',
     });
     const safeReason = (activePause.reason || '用户当前不方便被打扰').slice(0, 60);
+    const srcText =
+      activePause.source === 'USER_MANUAL'
+        ? '用户手动免打扰'
+        : activePause.source === 'USER_EXPLICIT'
+        ? '用户约定免打扰'
+        : 'AI 推测暂缓（仅影响本角色，可随生活信号重新评估）';
     lines.push(
-      `- 临时免打扰状态：生效中（原因：${safeReason}；约 ${remainingText} 后恢复，预计 ${resumeTimeStr} 解除；生效期间所有主动消息都会在调用前被系统拦下，用户若主动发来私聊消息你仍可正常回复）。`
+      `- 临时免打扰状态：生效中 [${srcText}]（原因：${safeReason}；约 ${remainingText} 后恢复，预计 ${resumeTimeStr} 解除）。`
     );
   } else {
     lines.push('- 免打扰状态：当前未开启全局/临时免打扰。');

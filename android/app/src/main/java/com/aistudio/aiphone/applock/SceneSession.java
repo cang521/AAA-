@@ -44,12 +44,32 @@ public final class SceneSession {
     }
 
     public static boolean allows(Context c,String pkg,String key) {
-        if (c.getPackageName().equals(pkg)) return !AiCapabilityGuard.isPaused(c);
+        if (AiCapabilityGuard.isPaused(c) || AppLockStore.isDndToday(c)) return false;
+        boolean isOrdinaryProactiveKey = "allowProactiveMessage".equals(key) || "allowNotification".equals(key);
+        if (c.getPackageName().equals(pkg)) return true;
+        if (isOrdinaryProactiveKey) {
+            // Locked screen, screen off, launcher, empty pkg, or unmonitored app must NOT block
+            // normal proactive messages or notifications.
+            if (pkg == null || pkg.isEmpty()) return true;
+            if (ScreenSensitivityDetector.isSensitivePackageName(pkg)) return false;
+            if (!AppLockStore.isMonitoringEnabled(c) || !AppLockStore.isPackageMonitored(c, pkg)) return true;
+            JSONObject rules = AppLockStore.getConfigObject(c).optJSONObject("packageRules");
+            JSONObject r = rules == null ? null : rules.optJSONObject(pkg);
+            if (r == null) return true;
+            String scene = r.optString("sceneId");
+            if ("finance_payment".equals(scene) || "password_auth".equals(scene)) return false;
+            return r.optBoolean(key, true);
+        }
         return rule(c,pkg).optBoolean(key,false);
     }
 
     public static boolean currentAllows(Context c,String key) {
-        String pkg=NativeAppLimitMonitor.getInstance(c).resolveCurrentForegroundPackage();
+        String pkg = "";
+        try {
+            pkg = NativeAppLimitMonitor.getInstance(c).resolveCurrentForegroundPackage();
+        } catch (Throwable ignored) {
+            pkg = "";
+        }
         return allows(c,pkg,key);
     }
 

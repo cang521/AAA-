@@ -9,13 +9,17 @@ import {
 } from '../../types';
 import { clampAiPauseMinutes } from './proactiveSchema';
 import { parseUserBusyPauseIntent, isExplicitUserFreeIntent } from './proactiveBusyParser';
+import { recordRealUserMessageForDormancy } from './proactiveDormancy';
 export type { ProactiveSettings, ProactivePauseState };
 
 export const PROACTIVE_SETTINGS_KEY = 'phone_proactive_settings_v2';
 export const PROACTIVE_RUNTIME_STATE_KEY = 'phone_proactive_runtime_state_v2';
 export const PROACTIVE_EPISODES_KEY = 'phone_proactive_episodes_v1';
 export const PROACTIVE_PAUSE_STATE_KEY = 'phone_proactive_pause_state_v1';
+export const PROACTIVE_CHAR_PAUSES_KEY = 'phone_proactive_char_pauses_v1';
+export const PROACTIVE_PAUSE_TOMBSTONE_KEY = 'phone_proactive_pause_cleared_at_v1';
 
+const PROACTIVE_SCHEMA_VERSION = 3;
 const MAX_EXECUTED_IDS = 300;
 
 export interface CharacterProactiveRuntime {
@@ -47,7 +51,7 @@ export const DEFAULT_PROACTIVE_SETTINGS: ProactiveSettings = {
 
   inactivity: {
     enabled: true,
-    hours: 12,
+    hours: 3,
   },
   weather: {
     enabled: true,
@@ -100,8 +104,8 @@ export const DEFAULT_PROACTIVE_SETTINGS: ProactiveSettings = {
     startStr: '23:30',
     endStr: '08:00',
   },
-  dailyCap: 3,
-  minCooldownMinutes: 120,
+  dailyCap: 8,
+  minCooldownMinutes: 45,
   allowHighPriorityBypassQuiet: true,
 
   systemNotificationsEnabled: true,
@@ -109,6 +113,10 @@ export const DEFAULT_PROACTIVE_SETTINGS: ProactiveSettings = {
   followUpEnabled: true,
   pausedUntil: undefined,
   pauseReason: undefined,
+  autonomousChat: {
+    enabled: true,
+  },
+  schemaVersion: PROACTIVE_SCHEMA_VERSION,
 };
 
 // Optional hook registered by proactiveNativeBridge to cancel WorkManager tasks without circular imports
@@ -146,7 +154,8 @@ export function loadProactiveSettings(): ProactiveSettings {
     const raw = localStorage.getItem(PROACTIVE_SETTINGS_KEY);
     if (!raw) return DEFAULT_PROACTIVE_SETTINGS;
     const parsed = JSON.parse(raw);
-    return {
+    const prevVersion = typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1;
+    const merged: ProactiveSettings = {
       ...DEFAULT_PROACTIVE_SETTINGS,
       ...parsed,
       androidBackgroundEnabled:
@@ -161,7 +170,23 @@ export function loadProactiveSettings(): ProactiveSettings {
       followupTopics: { ...DEFAULT_PROACTIVE_SETTINGS.followupTopics, ...parsed.followupTopics },
       deviceEvents: { ...DEFAULT_PROACTIVE_SETTINGS.deviceEvents, ...parsed.deviceEvents },
       quietHours: { ...DEFAULT_PROACTIVE_SETTINGS.quietHours, ...parsed.quietHours },
+      autonomousChat: {
+        enabled: parsed.autonomousChat?.enabled !== undefined ? Boolean(parsed.autonomousChat.enabled) : true,
+      },
+      schemaVersion: PROACTIVE_SCHEMA_VERSION,
     };
+    // One-time upgrade of legacy overly-strict factory defaults ONLY (preserve user customizations!)
+    if (prevVersion < PROACTIVE_SCHEMA_VERSION) {
+      if (parsed.inactivity?.hours === 12) merged.inactivity.hours = 3;
+      if (parsed.dailyCap === 3) merged.dailyCap = 8;
+      if (parsed.minCooldownMinutes === 120) merged.minCooldownMinutes = 45;
+      try {
+        localStorage.setItem(PROACTIVE_SETTINGS_KEY, JSON.stringify(merged));
+      } catch {
+        // ignore write failure
+      }
+    }
+    return merged;
   } catch (e) {
     console.error('Failed to load proactive settings', e);
     return DEFAULT_PROACTIVE_SETTINGS;
@@ -205,22 +230,120 @@ export function loadProactivePauseState(): ProactivePauseState | null {
   return null;
 }
 
-export function getActiveProactivePauseState(nowMs: number = Date.now()): ProactivePauseState | null {
-  const settings = loadProactiveSettings();
-  const state = loadProactivePauseState();
-  const effectiveUntil = Math.max(settings.pausedUntil || 0, state?.pausedUntil || 0);
-  if (!effectiveUntil || effectiveUntil <= nowMs) {
+function inferPauseSource(
+  category?: ProactivePauseState['category'],
+  explicit?: ProactivePauseState['source']
+): ProactivePauseState['source'] {
+  if (explicit === 'USER_MANUAL' || explicit === 'USER_EXPLICIT' || explicit === 'AI_INFERRED') {
+    return explicit;
+  }
+  if (category === 'manual') return 'USER_MANUAL';
+  if (category === 'explicit_time') return 'USER_EXPLICIT';
+  return 'AI_INFERRED';
+}
+
+function pausePriority(source?: ProactivePauseState['source']): number {
+  if (source === 'USER_MANUAL') return 3;
+  if (source === 'USER_EXPLICIT') return 2;
+  return 1;
+}
+
+export function getPauseClearedAtTombstone(): number {
+  if (typeof localStorage === 'undefined') return 0;
+  try {
+    const val = Number(localStorage.getItem(PROACTIVE_PAUSE_TOMBSTONE_KEY) || '0');
+    return Number.isFinite(val) ? val : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function setPauseClearedAtTombstone(ts: number): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(PROACTIVE_PAUSE_TOMBSTONE_KEY, String(ts));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadAllCharacterAiPauses(): Record<string, ProactivePauseState> {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(PROACTIVE_CHAR_PAUSES_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+export function saveAllCharacterAiPauses(map: Record<string, ProactivePauseState>): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(PROACTIVE_CHAR_PAUSES_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+export function getCharacterAiInferredPause(
+  characterId: string,
+  nowMs: number = Date.now()
+): ProactivePauseState | null {
+  if (!characterId) return null;
+  const map = loadAllCharacterAiPauses();
+  const entry = map[characterId];
+  if (!entry || !entry.pausedUntil || entry.pausedUntil <= nowMs) {
     return null;
   }
-  return {
-    pausedUntil: effectiveUntil,
-    reason: state?.reason || settings.pauseReason || '临时免打扰生效中',
-    sourceMessageId: state?.sourceMessageId,
-    sourceAiId: state?.sourceAiId,
-    createdAt: state?.createdAt || nowMs,
-    updatedAt: state?.updatedAt || nowMs,
-    category: state?.category,
-  };
+  return entry;
+}
+
+export function clearCharacterAiInferredPause(characterId: string): void {
+  if (!characterId) return;
+  const map = loadAllCharacterAiPauses();
+  if (map[characterId]) {
+    delete map[characterId];
+    saveAllCharacterAiPauses(map);
+    notifyProactiveStateMutated();
+  }
+}
+
+export function getActiveProactivePauseState(
+  nowMs: number = Date.now(),
+  characterId?: string
+): ProactivePauseState | null {
+  const settings = loadProactiveSettings();
+  const state = loadProactivePauseState();
+  const globalUntil = Math.max(settings.pausedUntil || 0, state?.pausedUntil || 0);
+  if (globalUntil > nowMs) {
+    const src = inferPauseSource(state?.category, state?.source || settings.pauseSource);
+    return {
+      pausedUntil: globalUntil,
+      expiresAt: globalUntil,
+      reason: state?.reason || settings.pauseReason || '临时免打扰生效中',
+      source: src,
+      allowDynamicReeval: src === 'AI_INFERRED',
+      sourceMessageId: state?.sourceMessageId,
+      sourceAiId: state?.sourceAiId,
+      createdAt: state?.createdAt || nowMs,
+      effectiveAt: state?.effectiveAt || state?.createdAt || nowMs,
+      updatedAt: state?.updatedAt || nowMs,
+      version: state?.version || state?.updatedAt || nowMs,
+      category: state?.category,
+    };
+  }
+  if (characterId) {
+    const charPause = getCharacterAiInferredPause(characterId, nowMs);
+    if (charPause && charPause.pausedUntil > nowMs) {
+      return charPause;
+    }
+  }
+  return null;
 }
 
 export function saveProactivePauseState(state: ProactivePauseState | null): void {
@@ -237,12 +360,13 @@ export function saveProactivePauseState(state: ProactivePauseState | null): void
 }
 
 /**
- * Apply AI-requested temporary DND (clamped to 15 min .. 24h).
- * NEVER shortens an already-longer active pausedUntil!
+ * Apply AI-inferred temporary pause (finite 15m .. 24h, allowDynamicReeval=true).
+ * Scoped to `sourceAiId` when provided so one character NEVER blocks other characters.
+ * NEVER overrides or shortens USER_MANUAL or USER_EXPLICIT pauses.
  */
 export function applyAiTemporaryPause(
   rawMinutes: number,
-  reason: string = 'AI开启临时免打扰',
+  reason: string = 'AI推测暂时不宜打扰',
   nowMs: number = Date.now(),
   meta?: { sourceMessageId?: string; sourceAiId?: string; category?: ProactivePauseState['category'] }
 ): { applied: boolean; pausedUntil?: number; clampedMinutes: number } {
@@ -250,25 +374,64 @@ export function applyAiTemporaryPause(
   if (clampedMinutes <= 0) {
     return { applied: false, clampedMinutes: 0 };
   }
+  const targetUntil = nowMs + clampedMinutes * 60000;
+
+  // Global manual/explicit pause takes precedence
+  const activeGlobal = getActiveProactivePauseState(nowMs);
+  if (activeGlobal && pausePriority(activeGlobal.source) > pausePriority('AI_INFERRED')) {
+    return { applied: false, pausedUntil: activeGlobal.pausedUntil, clampedMinutes };
+  }
+
+  // Per-character scoping when character ID is known
+  if (meta?.sourceAiId) {
+    const map = loadAllCharacterAiPauses();
+    const existingChar = map[meta.sourceAiId];
+    if (existingChar && existingChar.pausedUntil > nowMs && existingChar.pausedUntil >= targetUntil) {
+      return { applied: false, pausedUntil: existingChar.pausedUntil, clampedMinutes };
+    }
+    map[meta.sourceAiId] = {
+      characterId: meta.sourceAiId,
+      pausedUntil: targetUntil,
+      expiresAt: targetUntil,
+      reason,
+      source: 'AI_INFERRED',
+      allowDynamicReeval: true,
+      sourceMessageId: meta.sourceMessageId,
+      sourceAiId: meta.sourceAiId,
+      createdAt: existingChar && existingChar.pausedUntil > nowMs ? existingChar.createdAt : nowMs,
+      effectiveAt: nowMs,
+      updatedAt: nowMs,
+      version: nowMs,
+      category: meta.category || 'ai_inferred',
+    };
+    saveAllCharacterAiPauses(map);
+    notifyProactiveStateMutated();
+    return { applied: true, pausedUntil: targetUntil, clampedMinutes };
+  }
+
+  // Fallback global AI-inferred pause
   const settings = loadProactiveSettings();
   const prevState = loadProactivePauseState();
-  const targetUntil = nowMs + clampedMinutes * 60000;
   const existing = Math.max(
     settings.pausedUntil && settings.pausedUntil > nowMs ? settings.pausedUntil : 0,
     prevState?.pausedUntil && prevState.pausedUntil > nowMs ? prevState.pausedUntil : 0
   );
-
   if (targetUntil <= existing) {
     return { applied: false, pausedUntil: existing, clampedMinutes };
   }
 
   saveProactivePauseState({
     pausedUntil: targetUntil,
+    expiresAt: targetUntil,
     reason,
+    source: 'AI_INFERRED',
+    allowDynamicReeval: true,
     sourceMessageId: meta?.sourceMessageId,
     sourceAiId: meta?.sourceAiId,
     createdAt: prevState && existing > nowMs ? prevState.createdAt : nowMs,
+    effectiveAt: nowMs,
     updatedAt: nowMs,
+    version: nowMs,
     category: meta?.category || 'ai_inferred',
   });
 
@@ -276,62 +439,93 @@ export function applyAiTemporaryPause(
     ...settings,
     pausedUntil: targetUntil,
     pauseReason: reason,
+    pauseSource: 'AI_INFERRED',
+    pauseVersion: nowMs,
   });
   return { applied: true, pausedUntil: targetUntil, clampedMinutes };
 }
 
 /**
- * Apply user-explicit or busy-parsed temporary DND.
- * Allowed to exceed 24h if explicitly requested by the user (e.g. "30小时后").
- * NEVER shortens an already-longer active pausedUntil!
+ * Apply USER_MANUAL or USER_EXPLICIT temporary DND.
+ * Allowed to exceed 24h when explicitly requested by user (e.g. "30小时后再联系").
  */
 export function applyUserTemporaryPause(
   targetUntilMs: number,
   reason: string = '用户开启临时免打扰',
   nowMs: number = Date.now(),
-  meta?: { sourceMessageId?: string; sourceAiId?: string; category?: ProactivePauseState['category'] }
+  meta?: {
+    sourceMessageId?: string;
+    sourceAiId?: string;
+    category?: ProactivePauseState['category'];
+    source?: 'USER_MANUAL' | 'USER_EXPLICIT';
+  }
 ): { applied: boolean; pausedUntil?: number } {
   if (!Number.isFinite(targetUntilMs) || targetUntilMs <= nowMs) {
     return { applied: false };
   }
   const settings = loadProactiveSettings();
   const prevState = loadProactivePauseState();
+  const nextSource: 'USER_MANUAL' | 'USER_EXPLICIT' =
+    meta?.source || (meta?.category === 'manual' ? 'USER_MANUAL' : 'USER_EXPLICIT');
+  const prevActive = prevState && prevState.pausedUntil > nowMs ? prevState : null;
+  const prevSource = inferPauseSource(prevActive?.category, prevActive?.source || settings.pauseSource);
   const existing = Math.max(
     settings.pausedUntil && settings.pausedUntil > nowMs ? settings.pausedUntil : 0,
-    prevState?.pausedUntil && prevState.pausedUntil > nowMs ? prevState.pausedUntil : 0
+    prevActive?.pausedUntil || 0
   );
-  const nextUntil = Math.max(existing, targetUntilMs);
-  const finalReason = nextUntil === targetUntilMs ? reason : settings.pauseReason || prevState?.reason || reason;
+
+  // USER_MANUAL beats USER_EXPLICIT beats AI_INFERRED
+  if (existing > nowMs && pausePriority(prevSource) > pausePriority(nextSource)) {
+    return { applied: false, pausedUntil: existing };
+  }
+
+  const nextUntil =
+    pausePriority(nextSource) > pausePriority(prevSource) || existing <= nowMs
+      ? targetUntilMs
+      : Math.max(existing, targetUntilMs);
+  const finalReason =
+    nextUntil === targetUntilMs ? reason : settings.pauseReason || prevActive?.reason || reason;
 
   saveProactivePauseState({
     pausedUntil: nextUntil,
+    expiresAt: nextUntil,
     reason: finalReason,
-    sourceMessageId: meta?.sourceMessageId || prevState?.sourceMessageId,
-    sourceAiId: meta?.sourceAiId || prevState?.sourceAiId,
-    createdAt: prevState && existing > nowMs ? prevState.createdAt : nowMs,
+    source: nextSource,
+    allowDynamicReeval: false,
+    sourceMessageId: meta?.sourceMessageId || prevActive?.sourceMessageId,
+    sourceAiId: meta?.sourceAiId || prevActive?.sourceAiId,
+    createdAt: prevActive ? prevActive.createdAt : nowMs,
+    effectiveAt: nowMs,
     updatedAt: nowMs,
-    category: meta?.category || prevState?.category || 'busy',
+    version: nowMs,
+    category: meta?.category || (nextSource === 'USER_MANUAL' ? 'manual' : 'explicit_time'),
   });
 
   saveProactiveSettings({
     ...settings,
     pausedUntil: nextUntil,
     pauseReason: finalReason,
+    pauseSource: nextSource,
+    pauseVersion: nowMs,
   });
   return { applied: nextUntil === targetUntilMs, pausedUntil: nextUntil };
 }
 
 /**
- * Manually clear temporary DND early (via explicit user action in Settings or explicit free phrase in chat).
+ * Manually clear temporary DND early (writes clearedAt tombstone so stale syncs never resurrect it).
  */
-export function clearTemporaryPause(): void {
+export function clearTemporaryPause(nowMs: number = Date.now()): void {
+  setPauseClearedAtTombstone(nowMs);
   saveProactivePauseState(null);
+  saveAllCharacterAiPauses({});
   const settings = loadProactiveSettings();
   saveProactiveSettings(
     {
       ...settings,
       pausedUntil: undefined,
       pauseReason: undefined,
+      pauseSource: undefined,
+      pauseVersion: nowMs,
     },
     { pauseExplicitlyCleared: true }
   );
@@ -445,20 +639,23 @@ export function getCharacterProactiveRuntime(
 export function syncProactiveRuntimeOnMessageSaved(
   characterId: string,
   sender: 'user' | 'ai',
-  timestamp: number
+  timestamp: number,
+  options?: { isImported?: boolean; isSystemEvent?: boolean }
 ): void {
   if (!characterId || !timestamp) return;
   try {
     const runtimeState = loadProactiveRuntimeState();
     const charRuntime = getCharacterProactiveRuntime(characterId, runtimeState);
 
-    if (sender === 'user') {
+    if (sender === 'user' && !options?.isImported && !options?.isSystemEvent) {
       if (timestamp > (charRuntime.lastUserMsgAt || 0)) {
         charRuntime.lastUserMsgAt = timestamp;
       }
+      // Strictly track real user-sent messages for Module 08 auto-dormancy & auto-wake
+      recordRealUserMessageForDormancy(characterId, timestamp);
     }
 
-    if (timestamp > (charRuntime.lastConversationAt || 0)) {
+    if (!options?.isSystemEvent && timestamp > (charRuntime.lastConversationAt || 0)) {
       charRuntime.lastConversationAt = timestamp;
     }
 
@@ -467,6 +664,135 @@ export function syncProactiveRuntimeOnMessageSaved(
   } catch (e) {
     console.error('[ProactiveStore] Failed to sync runtime on message saved:', e);
   }
+}
+
+/**
+ * Idempotent startup/upgrade migration (Module 06.7 & Module 02.7):
+ * - Removes expired global & per-character pauses
+ * - Closes expired WAIT episodes (`waitExpiresAt <= now` or `nextCheckAt <= now`)
+ * - Closes stale active/waiting episodes (> 24h)
+ * - Cancels orphaned pending follow-up steps on terminal episodes
+ * - Clears expired backoff timestamps
+ * Never deletes chat messages or user settings!
+ */
+export function runProactiveUpgradeMigration(nowMs: number = Date.now()): {
+  expiredPausesCleared: number;
+  staleEpisodesClosed: number;
+  orphanedStepsCancelled: number;
+} {
+  let expiredPausesCleared = 0;
+  let staleEpisodesClosed = 0;
+  let orphanedStepsCancelled = 0;
+
+  try {
+    // 1. Clean expired global pause
+    const settings = loadProactiveSettings();
+    const globalState = loadProactivePauseState();
+    const globalUntil = Math.max(settings.pausedUntil || 0, globalState?.pausedUntil || 0);
+    if (globalUntil > 0 && globalUntil <= nowMs) {
+      saveProactivePauseState(null);
+      saveProactiveSettings({
+        ...settings,
+        pausedUntil: undefined,
+        pauseReason: undefined,
+        pauseSource: undefined,
+      });
+      expiredPausesCleared++;
+    }
+
+    // 2. Clean expired per-character AI pauses
+    const charPauses = loadAllCharacterAiPauses();
+    let charPauseDirty = false;
+    for (const [cid, cp] of Object.entries(charPauses)) {
+      if (!cp || !cp.pausedUntil || cp.pausedUntil <= nowMs) {
+        delete charPauses[cid];
+        expiredPausesCleared++;
+        charPauseDirty = true;
+      }
+    }
+    if (charPauseDirty) {
+      saveAllCharacterAiPauses(charPauses);
+    }
+
+    // 3. Clean expired WAITs, stale active episodes, and orphaned pending follow-ups
+    const episodes = loadProactiveEpisodes();
+    let epDirty = false;
+    const nextEpisodes = episodes.map((ep) => {
+      const isTerminal = !isEpisodeActiveStatus(ep.status);
+      const plan = ep.followUpPlan || [];
+
+      if (isTerminal) {
+        let stepChanged = false;
+        const nextPlan = plan.map((s) => {
+          if (s.status === 'pending') {
+            orphanedStepsCancelled++;
+            stepChanged = true;
+            return { ...s, status: 'cancelled' as const, cancelReason: 'migrated_orphan_terminal_episode' };
+          }
+          return s;
+        });
+        if (stepChanged) {
+          epDirty = true;
+          return { ...ep, followUpPlan: nextPlan, updatedAt: nowMs };
+        }
+        return ep;
+      }
+
+      const waitExpiry = ep.waitExpiresAt || ep.nextCheckAt || 0;
+      const isExpiredWait = ep.status === 'scheduled' && waitExpiry > 0 && waitExpiry <= nowMs;
+      const isStaleActive =
+        (ep.status === 'active' || ep.status === 'waiting_for_user') &&
+        nowMs - (ep.startedAt || ep.updatedAt || nowMs) > 24 * 3600 * 1000;
+
+      if (isExpiredWait || isStaleActive) {
+        epDirty = true;
+        staleEpisodesClosed++;
+        const nextPlan = plan.map((s) => {
+          if (s.status === 'pending') {
+            orphanedStepsCancelled++;
+            return {
+              ...s,
+              status: 'cancelled' as const,
+              cancelReason: isExpiredWait ? 'wait_expired' : 'stale_episode_cleaned',
+            };
+          }
+          return s;
+        });
+        if (onEpisodeCancelledHook) {
+          try {
+            onEpisodeCancelledHook(ep.episodeId);
+          } catch {
+            // ignore
+          }
+        }
+        return {
+          ...ep,
+          status: 'closed' as const,
+          closedAt: nowMs,
+          updatedAt: nowMs,
+          endReason: isExpiredWait ? 'wait_expired' : 'stale_episode_cleaned',
+          followUpPlan: nextPlan,
+        };
+      }
+
+      return ep;
+    });
+
+    if (epDirty) {
+      saveProactiveEpisodes(nextEpisodes);
+    }
+
+    // 4. Clean expired backoff
+    const rt = loadProactiveRuntimeState();
+    if (rt.backoffUntil && rt.backoffUntil <= nowMs) {
+      rt.backoffUntil = 0;
+      saveProactiveRuntimeState(rt);
+    }
+  } catch {
+    // ignore migration error
+  }
+
+  return { expiredPausesCleared, staleEpisodesClosed, orphanedStepsCancelled };
 }
 
 // ============================================================================
@@ -505,7 +831,7 @@ export function normalizeProactiveEpisode(raw: any): ProactiveEpisode | null {
             ? s.messages.filter((m: any) => typeof m === 'string' && m.trim().length > 0)
             : [],
           status:
-            s.status === 'pending' || s.status === 'sent' || s.status === 'cancelled'
+            s.status === 'pending' || s.status === 'sent' || s.status === 'cancelled' || s.status === 'failed'
               ? s.status
               : 'pending',
           executedAt: typeof s.executedAt === 'number' ? s.executedAt : undefined,
@@ -513,6 +839,8 @@ export function normalizeProactiveEpisode(raw: any): ProactiveEpisode | null {
             ? s.messageIds.filter((id: any) => typeof id === 'string')
             : undefined,
           workTag: typeof s.workTag === 'string' ? s.workTag : undefined,
+          cancelReason: typeof s.cancelReason === 'string' ? s.cancelReason : undefined,
+          failureReason: typeof s.failureReason === 'string' ? s.failureReason : undefined,
         }))
     : [];
 
@@ -556,6 +884,11 @@ export function normalizeProactiveEpisode(raw: any): ProactiveEpisode | null {
     answeredAt: typeof raw.answeredAt === 'number' ? raw.answeredAt : undefined,
     answeredByMessageId: typeof raw.answeredByMessageId === 'string' ? raw.answeredByMessageId : undefined,
     cancelReason: typeof raw.cancelReason === 'string' ? raw.cancelReason : undefined,
+    waitReason: typeof raw.waitReason === 'string' ? raw.waitReason : undefined,
+    waitCreatedAt: typeof raw.waitCreatedAt === 'number' ? raw.waitCreatedAt : undefined,
+    waitExpiresAt: typeof raw.waitExpiresAt === 'number' ? raw.waitExpiresAt : undefined,
+    waitEventId: typeof raw.waitEventId === 'string' ? raw.waitEventId : undefined,
+    endReason: typeof raw.endReason === 'string' ? raw.endReason : undefined,
   };
 }
 
@@ -795,6 +1128,11 @@ export function appendRejectedAttemptToEpisode(
     decisionSummary?: string;
     suggestedNextAction?: string;
     nextCheckAt?: number;
+    waitReason?: string;
+    waitCreatedAt?: number;
+    waitExpiresAt?: number;
+    waitEventId?: string;
+    endReason?: string;
     closeEpisode?: boolean;
     cancelEpisode?: boolean;
     followUpAt?: number | null;
@@ -833,9 +1171,14 @@ export function appendRejectedAttemptToEpisode(
     updatedAt: now,
     status: nextStatus,
     closedAt: shouldClose || shouldCancel ? now : ep.closedAt,
+    endReason: episodeUpdates?.endReason ?? ep.endReason,
     followUpPlan:
       shouldClose || shouldCancel
-        ? (ep.followUpPlan || []).map((s) => (s.status === 'pending' ? { ...s, status: 'cancelled' } : s))
+        ? (ep.followUpPlan || []).map((s) =>
+            s.status === 'pending'
+              ? { ...s, status: 'cancelled', cancelReason: episodeUpdates?.endReason || 'episode_closed' }
+              : s
+          )
         : ep.followUpPlan,
     followUpAt: episodeUpdates?.followUpAt !== undefined ? episodeUpdates.followUpAt : ep.followUpAt,
     rejectedAttempts: nextRejected,
@@ -845,6 +1188,10 @@ export function appendRejectedAttemptToEpisode(
     lastDecisionSummary: episodeUpdates?.decisionSummary || attempt.rejectReason,
     suggestedNextAction: episodeUpdates?.suggestedNextAction ?? attempt.suggestedNextAction ?? ep.suggestedNextAction,
     nextCheckAt: episodeUpdates?.nextCheckAt ?? ep.nextCheckAt,
+    waitReason: episodeUpdates?.waitReason ?? ep.waitReason,
+    waitCreatedAt: episodeUpdates?.waitCreatedAt ?? ep.waitCreatedAt,
+    waitExpiresAt: episodeUpdates?.waitExpiresAt ?? ep.waitExpiresAt,
+    waitEventId: episodeUpdates?.waitEventId ?? ep.waitEventId,
   };
 
   episodes[idx] = updated;
@@ -953,21 +1300,27 @@ export function settleActiveEpisodeByUserMessage(
     }
   }
 
-  // Parse user message for busy/work/sleep/explicit temporary pause or explicit free/unlock intent
+  // Parse ONLY unambiguous explicit user DND commands or explicit free intents (never bare keywords!).
+  // Contextual busy/sleep inference is handled by the normal chat AI's structured response (AI_INFERRED per-char).
   if (typeof userText === 'string' && userText.trim().length > 0) {
     if (isExplicitUserFreeIntent(userText)) {
-      clearTemporaryPause();
+      clearCharacterAiInferredPause(characterId);
+      const activeGlobal = getActiveProactivePauseState(timestamp);
+      if (!activeGlobal || activeGlobal.source !== 'USER_MANUAL') {
+        clearTemporaryPause(timestamp);
+      }
     } else {
       const busyIntent = parseUserBusyPauseIntent(userText, timestamp);
       if (busyIntent.matched && busyIntent.pauseUntilMs) {
         applyUserTemporaryPause(
           busyIntent.pauseUntilMs,
-          busyIntent.reason || '用户表示暂时没空',
+          busyIntent.reason || '用户明确约定免打扰',
           timestamp,
           {
             sourceMessageId: userMessageId,
             sourceAiId: characterId,
-            category: busyIntent.category || 'busy',
+            category: busyIntent.category || 'explicit_time',
+            source: 'USER_EXPLICIT',
           }
         );
       } else if (settled) {

@@ -440,7 +440,8 @@ export async function saveChatMessage(msg: ChatMessage): Promise<void> {
     syncProactiveRuntimeOnMessageSaved(
       msg.characterId,
       msg.sender === 'user' ? 'user' : 'ai',
-      msg.timestamp
+      msg.timestamp,
+      { isImported: msg.sourceType === 'imported', isSystemEvent: isSystemTimelineEvent }
     );
     if (msg.sender === 'user' && msg.sourceType !== 'imported') {
       const settled = settleActiveEpisodeByUserMessage(
@@ -913,6 +914,7 @@ export async function deleteChatMessage(id: string, characterId: string): Promis
   clearChatIndexCache(characterId);
   await reloadMetaCache(db);
   notifyChange();
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('proactive_context_changed'));
 }
 
 /**
@@ -939,6 +941,7 @@ export async function deleteChatMessagesBatch(ids: string[], characterId: string
   clearChatIndexCache(characterId);
   await reloadMetaCache(db);
   notifyChange();
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('proactive_context_changed'));
   return uniqueIds.length;
 }
 
@@ -958,6 +961,7 @@ export async function updateChatMessage(msg: ChatMessage): Promise<void> {
     characterId: msg.characterId,
     message: msg,
   });
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('proactive_context_changed'));
 }
 
 /**

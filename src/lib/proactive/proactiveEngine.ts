@@ -4,6 +4,8 @@ import {
   saveProactiveRuntimeState,
   getCharacterProactiveRuntime,
   getActiveProactiveEpisode,
+  getActiveProactivePauseState,
+  clearCharacterAiInferredPause,
   getProactiveEpisodeById,
   startOrGetActiveEpisode,
   appendProactiveMessagesToEpisode,
@@ -12,6 +14,12 @@ import {
   updateEpisodeFollowUpStep,
   markStepIdExecuted,
 } from './proactiveStore';
+import {
+  evaluateCharacterDormancy,
+  getCharacterDormancyState,
+  recordMinimalDailyEval,
+} from './proactiveDormancy';
+import { detectLifeSignals, markLifeSignalEmitted } from './proactiveLifeSignals';
 import {
   validateAndNormalizeProactiveResponse,
   mapStructuredToLegacyAction,
@@ -69,10 +77,32 @@ export interface ProactiveTriggerCandidate {
     | 'followup_topic'
     | 'device_life_event'
     | 'life_event_followup'
-    | 'app_usage';
+    | 'app_usage'
+    | 'life_signal'
+    | 'autonomous_chat';
   priority: 'high' | 'medium' | 'low';
   eventId: string; // Unique deduplication ID
   eventData: any;
+}
+
+const LAST_SELECTED_CHAR_KEY = 'proactive_last_selected_char_v1';
+
+function getLastSelectedCharId(): string {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(LAST_SELECTED_CHAR_KEY) || '' : '';
+  } catch {
+    return '';
+  }
+}
+
+function setLastSelectedCharId(charId: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LAST_SELECTED_CHAR_KEY, charId || '');
+    }
+  } catch {
+    // ignore
+  }
 }
 
 export interface LocalReviewResult {
@@ -139,6 +169,16 @@ class ProactiveEngine {
 
     if (episode && episode.baseMessageIds.length > 0) {
       baseMessages = await getMessagesByIds(characterId, episode.baseMessageIds).catch(() => []);
+      // Merge newer real messages saved after the episode started so context stays fresh
+      const latestMessages = await getRecentChatMessages(characterId, 15).catch(() => []);
+      const seenBase = new Set(baseMessages.map((m) => m.id));
+      for (const lm of latestMessages) {
+        if (!seenBase.has(lm.id)) {
+          baseMessages.push(lm);
+          seenBase.add(lm.id);
+        }
+      }
+      baseMessages.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
     } else {
       baseMessages = await getRecentChatMessages(characterId, 30).catch(() => []);
     }
@@ -393,7 +433,15 @@ class ProactiveEngine {
 
       let triggeredCount = 0;
 
-      for (const char of characters) {
+      // Fair multi-character round-robin rotation starting after the last selected character
+      const lastSelectedId = getLastSelectedCharId();
+      const lastIdx = lastSelectedId ? characters.findIndex((c) => c.id === lastSelectedId) : -1;
+      const orderedCharacters =
+        lastIdx >= 0
+          ? [...characters.slice(lastIdx + 1), ...characters.slice(0, lastIdx + 1)]
+          : characters;
+
+      for (const char of orderedCharacters) {
         const perAiConfig = settings.perAiConfigs[char.id];
         const backgroundDecisionPerm = permissionManager.checkAiPermission(char.id, 'background_ai_decision');
         const contextCarePerm = permissionManager.checkAiPermission(char.id, 'context_care');
@@ -436,13 +484,64 @@ class ProactiveEngine {
           }
         }
 
+        // Module 08: Strict dormancy check BEFORE loading memory, life events, or calling API
+        const dormState = getCharacterDormancyState(char.id);
+        const effectiveLastUserAt = Math.max(dormState.lastUserMsgAt || 0, charRuntime.lastUserMsgAt || 0);
+        const dormancy = evaluateCharacterDormancy(
+          { ...dormState, lastUserMsgAt: effectiveLastUserAt },
+          now.getTime()
+        );
+        if (!dormancy.allowProactiveEval) {
+          backgroundEvaluationStore.recordEvaluation({
+            aiId: char.id,
+            aiName: char.name,
+            contextTypesUsed: [],
+            decision: 'SKIP',
+            triggered: false,
+            skipOrRejectReason: `休眠策略拦截：${dormancy.reason}`,
+            executionResult: 'SKIPPED',
+            source: 'foreground_tick',
+          });
+          continue;
+        }
+
         // Evaluate active episode wait schedule (if episode opted for WAIT)
         const existingActiveEpisode = getActiveProactiveEpisode(char.id);
-        const isWaitingEpisode = Boolean(
-          existingActiveEpisode?.nextCheckAt && existingActiveEpisode.nextCheckAt > Date.now()
-        );
+        const activeWaitUntil = existingActiveEpisode?.waitExpiresAt || existingActiveEpisode?.nextCheckAt || 0;
+        const isWaitingEpisode = Boolean(activeWaitUntil && activeWaitUntil > Date.now());
 
         const candidates: ProactiveTriggerCandidate[] = [];
+
+        // Module 03: Dynamic life signals (strictly zero extra permissions; re-evals AI_INFERRED sleep pause ONLY)
+        if (appAwarenessPerm !== 'DENY' && deviceContext) {
+          const activePauseForChar = getActiveProactivePauseState(now.getTime(), char.id);
+          const lifeSignals = detectLifeSignals({
+            nowMs: now.getTime(),
+            unlocked: true,
+            continuousActiveMinutes: deviceContext.foregroundDurationMinutes || 0,
+            lastUserChatAt: effectiveLastUserAt,
+            activeAiPause: activePauseForChar,
+          });
+          for (const sig of lifeSignals) {
+            if (sig.shouldReevalAiSleepPause && activePauseForChar?.source === 'AI_INFERRED') {
+              clearCharacterAiInferredPause(char.id);
+            }
+            if (!charRuntime.handledEventIds.includes(sig.eventId)) {
+              candidates.push({
+                characterId: char.id,
+                triggerType: 'life_signal',
+                priority: sig.type === 'sleep_reeval' || sig.type === 'possible_wake_up' ? 'high' : 'medium',
+                eventId: sig.eventId,
+                eventData: {
+                  signalType: sig.type,
+                  summary: sig.summary,
+                  durationMinutes: sig.durationMinutes,
+                  appCategory: sig.appCategory,
+                },
+              });
+            }
+          }
+        }
 
         // 1. Weather Alert Candidate
         if (settings.weather.enabled && weatherData) {
@@ -564,21 +663,17 @@ class ProactiveEngine {
           }
         }
 
-        // 5. Inactivity Timeout Candidate
-        if (settings.inactivity.enabled && charRuntime.lastUserMsgAt && charRuntime.lastUserMsgAt > 0) {
-          const hoursInactive = (Date.now() - charRuntime.lastUserMsgAt) / 3600000;
-          const targetInactivity = perAiConfig?.inactivityHours || settings.inactivity.hours || 12;
+        // 5. Inactivity Timeout Candidate (default 3h; no 2× unreplied doubling)
+        if (settings.inactivity.enabled && effectiveLastUserAt > 0) {
+          const hoursInactive = (Date.now() - effectiveLastUserAt) / 3600000;
+          const targetInactivity = perAiConfig?.inactivityHours || settings.inactivity.hours || 3;
 
           if (hoursInactive >= targetInactivity) {
-            const hasUnrepliedInactivity =
-              charRuntime.lastUnrepliedProactiveAt &&
-              charRuntime.lastUnrepliedProactiveAt > charRuntime.lastUserMsgAt;
-
-            const inactivityCooldownHours = hasUnrepliedInactivity ? targetInactivity * 2 : targetInactivity;
+            const minCooldownHours = Math.max(0.75, (settings.minCooldownMinutes || 45) / 60);
             const hoursSinceLastProactive = (Date.now() - charRuntime.lastProactiveMsgAt) / 3600000;
 
-            if (hoursSinceLastProactive >= inactivityCooldownHours) {
-              const eventId = `inactivity_${char.id}_${Math.floor(Date.now() / (6 * 3600000))}`;
+            if (hoursSinceLastProactive >= minCooldownHours) {
+              const eventId = `inactivity_${char.id}_${Math.floor(Date.now() / (3 * 3600000))}`;
               if (!charRuntime.handledEventIds.includes(eventId)) {
                 candidates.push({
                   characterId: char.id,
@@ -716,6 +811,32 @@ class ProactiveEngine {
           }
         }
 
+        // 9. Autonomous Free Chat Candidate (Module 04: no external event required)
+        if (
+          candidates.length === 0 &&
+          settings.autonomousChat?.enabled !== false &&
+          effectiveLastUserAt > 0 &&
+          dormancy.tier === 'active'
+        ) {
+          const cooldownMs = Math.max(45, settings.minCooldownMinutes || 45) * 60000;
+          const sinceLastProactive = Date.now() - (charRuntime.lastProactiveMsgAt || 0);
+          const sinceLastConv = Date.now() - (charRuntime.lastConversationAt || 0);
+          if (sinceLastProactive >= cooldownMs && sinceLastConv >= cooldownMs) {
+            const autoEventId = `autonomous_${char.id}_${Math.floor(Date.now() / (2 * 3600000))}`;
+            if (!charRuntime.handledEventIds.includes(autoEventId)) {
+              candidates.push({
+                characterId: char.id,
+                triggerType: 'autonomous_chat',
+                priority: 'low',
+                eventId: autoEventId,
+                eventData: {
+                  hoursSinceChat: Math.max(1, Math.floor(sinceLastConv / 3600000)),
+                },
+              });
+            }
+          }
+        }
+
         if (candidates.length === 0) {
           backgroundEvaluationStore.recordEvaluation({
             aiId: char.id,
@@ -740,8 +861,8 @@ class ProactiveEngine {
 
         const selected = candidates[0];
 
-        // If episode requested WAIT until nextCheckAt, allow only high priority override
-        if (isWaitingEpisode && selected.priority !== 'high') {
+        // If episode requested WAIT until nextCheckAt, allow high priority or life_signal re-eval override
+        if (isWaitingEpisode && selected.priority !== 'high' && selected.triggerType !== 'life_signal') {
           backgroundEvaluationStore.recordEvaluation({
             aiId: char.id,
             aiName: char.name,
@@ -888,25 +1009,27 @@ class ProactiveEngine {
             break;
           }
 
-          // Apply AI-requested temporary DND (15m..24h, never shortens existing pause)
-          if (generated.decision.pauseProactiveMinutes && generated.decision.pauseProactiveMinutes > 0) {
-            applyAiTemporaryPause(
-              generated.decision.pauseProactiveMinutes,
-              generated.decision.decisionSummary ||
-                `AI开启临时免打扰 (${generated.decision.pauseProactiveMinutes}分钟)`,
-              Date.now(),
-              {
+          // Defer applying AI_INFERRED pause until AFTER dispatch completes so AI never self-blocks its own message.
+          const pendingAiPauseMinutes = generated.decision.pauseProactiveMinutes || 0;
+          const pendingAiPauseReason =
+            generated.decision.decisionSummary ||
+            `AI开启临时免打扰 (${pendingAiPauseMinutes}分钟)`;
+          const commitAiPauseIfNeeded = () => {
+            if (pendingAiPauseMinutes > 0) {
+              applyAiTemporaryPause(pendingAiPauseMinutes, pendingAiPauseReason, Date.now(), {
                 sourceAiId: char.id,
                 category: 'ai_inferred',
-              }
-            );
-          }
+              });
+            }
+          };
 
           // Handle structured cancel / close / defer immediately
           if (
             generated.decision.structuredAction === 'cancel' ||
             generated.decision.structuredAction === 'close'
           ) {
+            commitAiPauseIfNeeded();
+            if (dormancy.tier === 'minimal_daily') recordMinimalDailyEval(char.id, Date.now());
             lastDecisionOutcome = 'deferred';
             lastRejectReason =
               generated.decision.decisionSummary ||
@@ -925,6 +1048,7 @@ class ProactiveEngine {
                 action: 'END_EPISODE',
                 inferredUserState: generated.decision.inferredUserState,
                 decisionSummary: generated.decision.decisionSummary,
+                endReason: generated.decision.structuredAction,
                 closeEpisode: generated.decision.structuredAction === 'close',
                 cancelEpisode: generated.decision.structuredAction === 'cancel',
               }
@@ -933,9 +1057,13 @@ class ProactiveEngine {
           }
 
           if (generated.decision.structuredAction === 'defer') {
+            commitAiPauseIfNeeded();
+            if (dormancy.tier === 'minimal_daily') recordMinimalDailyEval(char.id, Date.now());
             lastDecisionOutcome = 'deferred';
             lastRejectReason = generated.decision.decisionSummary || '模型决定暂缓发送 (defer)';
+            const nowDefer = Date.now();
             const followUpAtMs = generated.decision.followUpAt || null;
+            const waitExpiresAt = followUpAtMs || generated.decision.nextCheckAt || nowDefer + 90 * 60000;
             appendRejectedAttemptToEpisode(
               latestEpisode.episodeId,
               {
@@ -953,10 +1081,14 @@ class ProactiveEngine {
                 decisionSummary: generated.decision.decisionSummary,
                 suggestedNextAction: generated.decision.suggestedNextAction,
                 followUpAt: followUpAtMs,
-                nextCheckAt: followUpAtMs || generated.decision.nextCheckAt || Date.now() + 90 * 60000,
+                nextCheckAt: waitExpiresAt,
+                waitReason: lastRejectReason,
+                waitCreatedAt: nowDefer,
+                waitExpiresAt,
+                waitEventId: selected.eventId,
               }
             );
-            if (followUpAtMs && followUpAtMs > Date.now()) {
+            if (followUpAtMs && followUpAtMs > nowDefer) {
               void scheduleNativeFollowUpAt({
                 episodeId: latestEpisode.episodeId,
                 aiId: char.id,
@@ -988,6 +1120,12 @@ class ProactiveEngine {
           }
 
           if (generated.decision.action === 'WAIT' || generated.decision.action === 'END_EPISODE') {
+            if (dormancy.tier === 'minimal_daily') recordMinimalDailyEval(char.id, Date.now());
+            const nowWait = Date.now();
+            const waitUntil =
+              generated.decision.action === 'WAIT'
+                ? generated.decision.nextCheckAt || nowWait + (review.nextCheckDelayMinutes || 90) * 60000
+                : undefined;
             lastDecisionOutcome = 'deferred';
             lastRejectReason = review.rejectReason || `模型决策为 ${generated.decision.action}`;
             appendRejectedAttemptToEpisode(
@@ -1006,11 +1144,12 @@ class ProactiveEngine {
                 inferredUserState: generated.decision.inferredUserState,
                 decisionSummary: generated.decision.decisionSummary,
                 suggestedNextAction: generated.decision.suggestedNextAction,
-                nextCheckAt:
-                  generated.decision.action === 'WAIT'
-                    ? generated.decision.nextCheckAt ||
-                      Date.now() + (review.nextCheckDelayMinutes || 90) * 60000
-                    : undefined,
+                nextCheckAt: waitUntil,
+                waitReason: generated.decision.action === 'WAIT' ? lastRejectReason : undefined,
+                waitCreatedAt: generated.decision.action === 'WAIT' ? nowWait : undefined,
+                waitExpiresAt: waitUntil,
+                waitEventId: generated.decision.action === 'WAIT' ? selected.eventId : undefined,
+                endReason: generated.decision.action === 'END_EPISODE' ? lastRejectReason : undefined,
                 closeEpisode: generated.decision.action === 'END_EPISODE',
               }
             );
@@ -1179,6 +1318,24 @@ class ProactiveEngine {
 
           if (dispatchRes.sent) {
             triggeredCount++;
+            setLastSelectedCharId(char.id);
+            if (dormancy.tier === 'minimal_daily') recordMinimalDailyEval(char.id, Date.now());
+            if (selected.triggerType === 'life_signal' && selected.eventData?.signalType) {
+              markLifeSignalEmitted(selected.eventData.signalType, Date.now());
+            }
+            // Module 06: Apply AI_INFERRED pause ONLY AFTER current round message is persisted!
+            if (approvedDecision.pauseProactiveMinutes && approvedDecision.pauseProactiveMinutes > 0) {
+              applyAiTemporaryPause(
+                approvedDecision.pauseProactiveMinutes,
+                approvedDecision.decisionSummary ||
+                  `AI开启临时免打扰 (${approvedDecision.pauseProactiveMinutes}分钟)`,
+                Date.now(),
+                {
+                  sourceAiId: char.id,
+                  category: 'ai_inferred',
+                }
+              );
+            }
             const persistedIds =
               dispatchRes.messageIds && dispatchRes.messageIds.length > 0
                 ? dispatchRes.messageIds
@@ -1358,6 +1515,10 @@ class ProactiveEngine {
         return `连续使用手机约 ${d.durationMinutes ?? 120} 分钟关怀`;
       case 'life_event_followup':
         return `生活状态连续跟进：${d.title || '近况关心'}`;
+      case 'life_signal':
+        return d.summary || '本地生活状态变化提醒';
+      case 'autonomous_chat':
+        return `自由主动聊天（距上次互动约 ${d.hoursSinceChat ?? 1} 小时）`;
       default:
         return candidate.triggerType;
     }
@@ -1394,6 +1555,24 @@ class ProactiveEngine {
     });
 
     if (!gateCheck.allowed) {
+      const remainingAfterCancel = (ep.followUpPlan || []).some(
+        (s) => s.stepId !== stepId && s.status === 'pending'
+      );
+      updateEpisodeFollowUpStep(
+        episodeId,
+        stepId,
+        {
+          status: 'cancelled',
+          cancelReason: gateCheck.reason || 'gate_blocked',
+        },
+        remainingAfterCancel
+          ? undefined
+          : {
+              status: 'cancelled',
+              closedAt: nowMs,
+              endReason: gateCheck.reason || 'followup_blocked',
+            }
+      );
       activityLogger.upsertByEventId({
         eventId: stepEventId,
         aiId: ep.characterId,
@@ -1443,6 +1622,24 @@ class ProactiveEngine {
     });
 
     if (!dispatchRes.sent) {
+      const remainingAfterFail = (ep.followUpPlan || []).some(
+        (s) => s.stepId !== stepId && s.status === 'pending'
+      );
+      updateEpisodeFollowUpStep(
+        episodeId,
+        stepId,
+        {
+          status: 'failed',
+          failureReason: dispatchRes.reason || 'send_failed',
+        },
+        remainingAfterFail
+          ? undefined
+          : {
+              status: 'closed',
+              closedAt: nowMs,
+              endReason: dispatchRes.reason || 'followup_failed',
+            }
+      );
       activityLogger.upsertByEventId({
         eventId: stepEventId,
         aiId: ep.characterId,

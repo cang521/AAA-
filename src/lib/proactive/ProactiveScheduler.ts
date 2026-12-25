@@ -25,8 +25,17 @@ import {
   getNativeWorkerStatus,
   NativeWorkerStatus,
 } from './proactiveNativeBridge';
-import { loadProactiveRuntimeState, loadProactiveSettings } from './proactiveStore';
-import { subscribeChatDb } from '../chatDb';
+import {
+  loadProactiveRuntimeState,
+  loadProactiveSettings,
+  runProactiveUpgradeMigration,
+} from './proactiveStore';
+import {
+  DORMANCY_INIT_MIGRATION_KEY,
+  initializeDormancyFromRealTimestamps,
+} from './proactiveDormancy';
+import { subscribeChatDb, getLatestInteractionTimestamps } from '../chatDb';
+import { loadCharacters } from '../storage';
 import { aiCapabilityGuard } from '../agent/AiCapabilityGuard';
 
 class ProactiveSchedulerService {
@@ -81,6 +90,28 @@ class ProactiveSchedulerService {
     //    then idempotently ensure the 1-hour PeriodicWorkRequest is registered, then sync latest state.
     void (async () => {
       try {
+        // Module 06.7 & 02.7: Clean expired pauses, stale WAITs, orphaned pending follow-ups
+        runProactiveUpgradeMigration();
+
+        // Module 08: One-time initialization of dormancy states from REAL ChatDB user messages
+        if (typeof localStorage !== 'undefined' && !localStorage.getItem(DORMANCY_INIT_MIGRATION_KEY)) {
+          try {
+            const chars = loadCharacters();
+            const tsMap: Record<string, number> = {};
+            for (const c of chars) {
+              const t = await getLatestInteractionTimestamps(c.id).catch(() => ({
+                lastUserMsgAt: 0,
+                lastConversationAt: 0,
+              }));
+              tsMap[c.id] = t.lastUserMsgAt || 0;
+            }
+            initializeDormancyFromRealTimestamps(tsMap);
+            localStorage.setItem(DORMANCY_INIT_MIGRATION_KEY, '1');
+          } catch {
+            // retry next boot
+          }
+        }
+
         await drainAndMergeNativeInbox();
         await ensureHourlyAndroidWorkerRegistered();
         await syncProactiveStateToNative();
@@ -96,8 +127,15 @@ class ProactiveSchedulerService {
         void ensureHourlyAndroidWorkerRegistered();
         scheduleDebouncedNativeSync();
       };
+      const handleContextChanged = () => {
+        scheduleDebouncedNativeSync();
+      };
       window.addEventListener('proactive_settings_updated', handleSettingsUpdated);
-      this.cleanupFns.push(() => window.removeEventListener('proactive_settings_updated', handleSettingsUpdated));
+      window.addEventListener('proactive_context_changed', handleContextChanged);
+      this.cleanupFns.push(() => {
+        window.removeEventListener('proactive_settings_updated', handleSettingsUpdated);
+        window.removeEventListener('proactive_context_changed', handleContextChanged);
+      });
 
       // Passive Capacitor resume listener: ONLY drains already-saved native background inbox!
       // Strictly NEVER triggers proactive checks or AI API calls on resume!

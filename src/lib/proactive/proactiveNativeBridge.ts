@@ -20,11 +20,15 @@ import {
   saveProactiveEpisodes,
   loadProactivePauseState,
   saveProactivePauseState,
+  loadAllCharacterAiPauses,
+  saveAllCharacterAiPauses,
+  getPauseClearedAtTombstone,
   normalizeProactiveEpisode,
   registerProactiveStoreNativeHooks,
   markMessageIdExecuted,
   markStepIdExecuted,
 } from './proactiveStore';
+import { loadDormancyStates, saveDormancyStates } from './proactiveDormancy';
 import { loadCharacters, loadUserProfile, loadApiConfig } from '../storage';
 import { mutateCharactersAtomic } from '../characterPersistence';
 import { getRecentChatMessages, hasChatMessage, saveChatMessage } from '../chatDb';
@@ -60,6 +64,8 @@ interface ProactiveBackgroundPluginInterface {
     targetTimestampMs: number;
   }): Promise<{ scheduled: boolean }>;
   cancelEpisodeWork(options: { episodeId: string }): Promise<{ cancelled: boolean }>;
+  peekPendingInbox?(): Promise<{ payloadJson: string }>;
+  ackPendingInbox?(options: { ackJson: string }): Promise<{ acked: boolean; removedCount?: number }>;
   drainPendingInbox(): Promise<{ payloadJson: string }>;
   getWorkerStatus(): Promise<{
     registered: boolean;
@@ -104,6 +110,7 @@ export interface NativeBackgroundServiceStatus {
 }
 
 let syncTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingPauseExplicitlyCleared = false;
 let hooksRegistered = false;
 
 export function isAndroidNativeRuntime(): boolean {
@@ -129,12 +136,26 @@ export function initProactiveNativeStoreHooks(): void {
 
 export function scheduleDebouncedNativeSync(opts?: { pauseExplicitlyCleared?: boolean }): void {
   if (!isAndroidNativeRuntime()) return;
+  // Sticky merge: never allow a subsequent normal mutation to drop pauseExplicitlyCleared!
+  if (opts?.pauseExplicitlyCleared) {
+    pendingPauseExplicitlyCleared = true;
+  }
   if (syncTimer) {
     clearTimeout(syncTimer);
+    syncTimer = null;
+  }
+  if (pendingPauseExplicitlyCleared) {
+    // Flush explicit pause clear immediately so background worker sees it right away
+    const clearFlag = pendingPauseExplicitlyCleared;
+    pendingPauseExplicitlyCleared = false;
+    void syncProactiveStateToNative({ pauseExplicitlyCleared: clearFlag });
+    return;
   }
   syncTimer = setTimeout(() => {
     syncTimer = null;
-    void syncProactiveStateToNative(opts);
+    const clearFlag = pendingPauseExplicitlyCleared;
+    pendingPauseExplicitlyCleared = false;
+    void syncProactiveStateToNative(clearFlag ? { pauseExplicitlyCleared: true } : undefined);
   }, 400);
 }
 
@@ -215,11 +236,12 @@ export async function syncProactiveStateToNative(opts?: {
         thinkingAiIds.push(ch.id);
       }
 
-      const recentMsgs = await getRecentChatMessages(ch.id, 20).catch(() => []);
+      // Module 05: Sync richer per-character context snapshot (up to 35 recent messages & 20 memories & 8 vault chunks)
+      const recentMsgs = await getRecentChatMessages(ch.id, 35).catch(() => []);
       const leanMsgs = recentMsgs.map((m) => ({
         id: m.id,
         sender: m.sender,
-        text: (m.text || '').slice(0, 260),
+        text: (m.text || '').slice(0, 360),
         timestamp: m.timestamp,
         isProactive: Boolean(m.isProactive),
       }));
@@ -229,17 +251,17 @@ export async function syncProactiveStateToNative(opts?: {
       let vaultSummary = '';
       if (contextCarePerm !== 'DENY') {
         leanMemories = (ch.memories || [])
-          .slice(-10)
-          .map((m) => String(m || '').slice(0, 140))
+          .slice(-20)
+          .map((m) => String(m || '').slice(0, 180))
           .filter(Boolean);
         try {
           const chunks = await getAiMemoryChunks(ch.id);
           if (chunks.length > 0) {
             vaultSummary = chunks
-              .slice(-4)
-              .map((c) => `${c.fileName}: ${(c.text || '').replace(/\s+/g, ' ').slice(0, 80)}`)
+              .slice(-8)
+              .map((c) => `${c.fileName}: ${(c.text || '').replace(/\s+/g, ' ').slice(0, 110)}`)
               .join('；')
-              .slice(0, 360);
+              .slice(0, 720);
           }
         } catch {
           vaultSummary = '';
@@ -249,10 +271,11 @@ export async function syncProactiveStateToNative(opts?: {
       leanCharacters.push({
         id: ch.id,
         name: ch.name,
-        persona: (ch.persona || '').slice(0, 600),
-        personality: (ch.personality || '').slice(0, 200),
-        relationship: (ch.relationship || '').slice(0, 100),
+        persona: (ch.persona || '').slice(0, 900),
+        personality: (ch.personality || '').slice(0, 300),
+        relationship: (ch.relationship || '').slice(0, 150),
         modelName: ch.modelConfig?.modelName || '',
+        maxSearchableMessages: ch.maxSearchableMessages || 100,
         memories: leanMemories,
         vaultSummary,
         recentMessages: leanMsgs,
@@ -277,13 +300,21 @@ export async function syncProactiveStateToNative(opts?: {
     }
 
     const pauseState = loadProactivePauseState();
+    const characterPauses = loadAllCharacterAiPauses();
+    const dormancyStates = loadDormancyStates();
+    const pauseClearedAt = getPauseClearedAtTombstone();
     const snapshot = {
       syncedAt: Date.now(),
       settings,
       pausedUntil: Math.max(settings.pausedUntil || 0, pauseState?.pausedUntil || 0),
       pauseReason: pauseState?.reason || settings.pauseReason || '',
+      pauseSource: pauseState?.source || settings.pauseSource || '',
+      pauseVersion: pauseState?.version || settings.pauseVersion || 0,
+      pauseClearedAt,
       pauseState,
       pauseExplicitlyCleared: Boolean(opts?.pauseExplicitlyCleared),
+      characterPauses,
+      dormancyStates,
       doNotDisturbToday: isPaused,
       doNotDisturbDate: pauseSnapshot.pausedDateLocal || todayStr,
       aiPauseState: pauseSnapshot,
@@ -384,7 +415,9 @@ export async function drainAndMergeNativeInbox(): Promise<{
   }
 
   try {
-    const res = await ProactiveBackground.drainPendingInbox();
+    const res = ProactiveBackground.peekPendingInbox
+      ? await ProactiveBackground.peekPendingInbox()
+      : await ProactiveBackground.drainPendingInbox();
     if (!res?.payloadJson) return { mergedCount: 0 };
 
     const payload = JSON.parse(res.payloadJson);
@@ -397,19 +430,43 @@ export async function drainAndMergeNativeInbox(): Promise<{
     const unreadDeltaByChar = new Map<string, number>();
     let mergedCount = 0;
 
-    // Native WorkManager / Foreground Service calls the provider while WebView is closed. Merge those
-    // durable records (API logs + AI activity logs + background evaluations) idempotently before processing messages.
+    // Collect confirmed ACK IDs ONLY after durable persistence succeeds (Module 07)
+    const ackedMessageIds: string[] = [];
+    const ackedApiLogIds: string[] = [];
+    const ackedActivityLogIds: string[] = [];
+    const ackedEvalIds: string[] = [];
+
     for (const nativeLog of nativeApiLogs) {
       if (!nativeLog || !nativeLog.id || !nativeLog.appName) continue;
-      persistApiLog(nativeLog);
+      try {
+        persistApiLog(nativeLog);
+        ackedApiLogIds.push(String(nativeLog.id));
+      } catch {
+        // leave unacked to retry next sync
+      }
     }
 
     if (nativeActivityLogs.length > 0) {
-      activityLogger.importNativeActivityLogs(nativeActivityLogs);
+      try {
+        activityLogger.importNativeActivityLogs(nativeActivityLogs);
+        for (const al of nativeActivityLogs) {
+          const aid = al?.id || al?.eventId;
+          if (aid) ackedActivityLogIds.push(String(aid));
+        }
+      } catch {
+        // leave unacked to retry next sync
+      }
     }
 
     if (nativeBgEvaluations.length > 0) {
-      backgroundEvaluationStore.importNativeEvaluations(nativeBgEvaluations);
+      try {
+        backgroundEvaluationStore.importNativeEvaluations(nativeBgEvaluations);
+        for (const ev of nativeBgEvaluations) {
+          if (ev?.id) ackedEvalIds.push(String(ev.id));
+        }
+      } catch {
+        // leave unacked to retry next sync
+      }
     }
 
     const nativeScreenViewLogs = await androidPermissionBridgeClient
@@ -419,43 +476,67 @@ export async function drainAndMergeNativeInbox(): Promise<{
       permissionManager.importNativeScreenViewLogs(nativeScreenViewLogs);
     }
 
-    const isPaused = aiCapabilityGuard.isPaused();
-
-    // 1. Idempotently write background messages into ChatDB IndexedDB (discard if master pause is active)
-    if (!isPaused) {
-      for (const rawMsg of inboxMessages) {
-        if (!rawMsg || !rawMsg.id || !rawMsg.characterId || !rawMsg.text) continue;
-        const alreadyExists = await hasChatMessage(rawMsg.id).catch(() => false);
+    // 1. Idempotently write ALREADY-SENT background messages into ChatDB IndexedDB.
+    // Module 07.3: NEVER discard already-sent background messages just because user enabled DND later!
+    for (const rawMsg of inboxMessages) {
+      if (!rawMsg || !rawMsg.id || !rawMsg.characterId || !rawMsg.text) continue;
+      const msgId = String(rawMsg.id);
+      try {
+        const alreadyExists = await hasChatMessage(msgId).catch(() => false);
         if (alreadyExists) {
-          markMessageIdExecuted(rawMsg.id);
+          markMessageIdExecuted(msgId);
+          ackedMessageIds.push(msgId);
           continue;
         }
 
-      const msg: ChatMessage = {
-        id: String(rawMsg.id),
-        characterId: String(rawMsg.characterId),
-        sender: 'ai',
-        text: String(rawMsg.text),
-        timestamp: typeof rawMsg.timestamp === 'number' ? rawMsg.timestamp : Date.now(),
-        turnId: rawMsg.turnId,
-        turnBubbleIndex: rawMsg.turnBubbleIndex,
-        turnTotalBubbles: rawMsg.turnTotalBubbles,
-        isProactive: true,
-        proactiveMeta: {
-          ...(rawMsg.proactiveMeta || {}),
-          fromBackgroundWorker: true,
-        },
-      };
+        const msg: ChatMessage = {
+          id: msgId,
+          characterId: String(rawMsg.characterId),
+          sender: 'ai',
+          text: String(rawMsg.text),
+          timestamp: typeof rawMsg.timestamp === 'number' ? rawMsg.timestamp : Date.now(),
+          turnId: rawMsg.turnId,
+          turnBubbleIndex: rawMsg.turnBubbleIndex,
+          turnTotalBubbles: rawMsg.turnTotalBubbles,
+          isProactive: true,
+          proactiveMeta: {
+            ...(rawMsg.proactiveMeta || {}),
+            fromBackgroundWorker: true,
+          },
+        };
 
-      await saveChatMessage(msg);
-      markMessageIdExecuted(msg.id);
-      if (msg.proactiveMeta?.episodeId && msg.proactiveMeta?.stepId) {
-        markStepIdExecuted(msg.proactiveMeta.episodeId, msg.proactiveMeta.stepId);
-      }
-
+        await saveChatMessage(msg);
+        markMessageIdExecuted(msg.id);
+        if (msg.proactiveMeta?.episodeId && msg.proactiveMeta?.stepId) {
+          markStepIdExecuted(msg.proactiveMeta.episodeId, msg.proactiveMeta.stepId);
+        }
+        ackedMessageIds.push(msg.id);
         unreadDeltaByChar.set(msg.characterId, (unreadDeltaByChar.get(msg.characterId) || 0) + 1);
         mergedCount++;
+      } catch (writeErr) {
+        // Leave msgId un-ACKed so native inbox keeps it safely for next retry!
+        console.warn(`[ProactiveNativeBridge] Failed to persist native msg ${msgId}, keeping in inbox:`, writeErr);
       }
+    }
+
+    // Send ACK to native store ONLY for confirmed persisted IDs
+    if (
+      ProactiveBackground.ackPendingInbox &&
+      (ackedMessageIds.length > 0 ||
+        ackedApiLogIds.length > 0 ||
+        ackedActivityLogIds.length > 0 ||
+        ackedEvalIds.length > 0)
+    ) {
+      await ProactiveBackground.ackPendingInbox({
+        ackJson: JSON.stringify({
+          messageIds: ackedMessageIds,
+          apiLogIds: ackedApiLogIds,
+          activityLogIds: ackedActivityLogIds,
+          evalIds: ackedEvalIds,
+        }),
+      }).catch((ackErr) => {
+        console.warn('[ProactiveNativeBridge] ackPendingInbox failed (safe, idempotent retry):', ackErr);
+      });
     }
 
     // 2. Update character unread counts for newly merged background messages atomically
@@ -476,37 +557,92 @@ export async function drainAndMergeNativeInbox(): Promise<{
       });
     }
 
-    // 3. Reconcile pausedUntil & ProactivePauseState (keep max) without overwriting user's other settings
+    // 3. Reconcile pause state using source priority + version + clearedAt tombstone (NO blind max resurrection!)
+    const nowMs = Date.now();
+    const localClearedAt = getPauseClearedAtTombstone();
     const nativePauseState = payload.pauseState && typeof payload.pauseState === 'object' ? payload.pauseState : null;
     const nativePausedUntil = Math.max(
       typeof payload.pausedUntil === 'number' ? payload.pausedUntil : 0,
       typeof nativePauseState?.pausedUntil === 'number' ? nativePauseState.pausedUntil : 0
     );
-    if (nativePausedUntil > Date.now()) {
+    const nativePauseVer = Number(nativePauseState?.version || payload.pauseVersion || 0);
+    if (nativePausedUntil > nowMs && (!localClearedAt || nativePauseVer > localClearedAt)) {
       const settings = loadProactiveSettings();
       const localPauseState = loadProactivePauseState();
-      const localMax = Math.max(settings.pausedUntil || 0, localPauseState?.pausedUntil || 0);
-      if (nativePausedUntil > localMax) {
-        const mergedReason =
-          nativePauseState?.reason ||
-          payload.pauseReason ||
-          settings.pauseReason ||
-          'AI后台开启临时免打扰';
+      const localUntil = Math.max(settings.pausedUntil || 0, localPauseState?.pausedUntil || 0);
+      const localVer = Number(localPauseState?.version || settings.pauseVersion || 0);
+      const srcPriority = (s?: string) => (s === 'USER_MANUAL' ? 3 : s === 'USER_EXPLICIT' ? 2 : 1);
+      const nSrc = nativePauseState?.source || 'AI_INFERRED';
+      const lSrc = localPauseState?.source || settings.pauseSource || 'USER_MANUAL';
+      const shouldTakeNative =
+        localUntil <= nowMs ||
+        srcPriority(nSrc) > srcPriority(lSrc) ||
+        (srcPriority(nSrc) === srcPriority(lSrc) && nativePauseVer > localVer);
+      if (shouldTakeNative) {
+        const mergedReason = nativePauseState?.reason || payload.pauseReason || 'AI后台开启临时免打扰';
         saveProactivePauseState({
           pausedUntil: nativePausedUntil,
+          expiresAt: nativePausedUntil,
           reason: mergedReason,
-          sourceMessageId: nativePauseState?.sourceMessageId || localPauseState?.sourceMessageId,
-          sourceAiId: nativePauseState?.sourceAiId || localPauseState?.sourceAiId,
-          createdAt: nativePauseState?.createdAt || localPauseState?.createdAt || Date.now(),
-          updatedAt: Date.now(),
-          category: nativePauseState?.category || localPauseState?.category || 'ai_inferred',
+          source: nSrc,
+          allowDynamicReeval: nSrc === 'AI_INFERRED',
+          sourceMessageId: nativePauseState?.sourceMessageId,
+          sourceAiId: nativePauseState?.sourceAiId,
+          createdAt: nativePauseState?.createdAt || nowMs,
+          updatedAt: nowMs,
+          version: nativePauseVer || nowMs,
+          category: nativePauseState?.category || 'ai_inferred',
         });
         saveProactiveSettings({
           ...settings,
           pausedUntil: nativePausedUntil,
           pauseReason: mergedReason,
+          pauseSource: nSrc,
+          pauseVersion: nativePauseVer || nowMs,
         });
       }
+    }
+
+    // 3b. Merge per-character AI pauses
+    if (payload.characterPauses && typeof payload.characterPauses === 'object') {
+      const localCharPauses = loadAllCharacterAiPauses();
+      let cpChanged = false;
+      for (const [cid, cp] of Object.entries<any>(payload.characterPauses)) {
+        if (!cp || !cp.pausedUntil || cp.pausedUntil <= nowMs) continue;
+        const ex = localCharPauses[cid];
+        if (!ex || (cp.version || 0) > (ex.version || 0)) {
+          localCharPauses[cid] = cp;
+          cpChanged = true;
+        }
+      }
+      if (cpChanged) saveAllCharacterAiPauses(localCharPauses);
+    }
+
+    // 3c. Merge dormancy states (keep max lastUserMsgAt)
+    if (payload.dormancyStates && typeof payload.dormancyStates === 'object') {
+      const localDorm = loadDormancyStates();
+      let dormChanged = false;
+      for (const [cid, nd] of Object.entries<any>(payload.dormancyStates)) {
+        if (!nd || typeof nd !== 'object') continue;
+        const ld = localDorm[cid];
+        if (!ld) {
+          localDorm[cid] = nd;
+          dormChanged = true;
+        } else if ((nd.lastDailyEvalDate || '') > (ld.lastDailyEvalDate || '') || (nd.lastUserMsgAt || 0) > (ld.lastUserMsgAt || 0)) {
+          localDorm[cid] = {
+            ...ld,
+            lastUserMsgAt: Math.max(ld.lastUserMsgAt || 0, nd.lastUserMsgAt || 0),
+            lastDailyEvalDate:
+              (nd.lastDailyEvalDate || '') > (ld.lastDailyEvalDate || '')
+                ? nd.lastDailyEvalDate
+                : ld.lastDailyEvalDate,
+            lastMinimalEvalAt: Math.max(ld.lastMinimalEvalAt || 0, nd.lastMinimalEvalAt || 0),
+            updatedAt: Math.max(ld.updatedAt || 0, nd.updatedAt || nowMs),
+          };
+          dormChanged = true;
+        }
+      }
+      if (dormChanged) saveDormancyStates(localDorm);
     }
 
     // 4. Reconcile native episodes non-destructively (newer updatedAt wins per episodeId)

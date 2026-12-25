@@ -5331,9 +5331,10 @@ ${JSON.stringify(svStructuredObs, null, 2)}
           : `当前已关闭自动生活状态提取，本字段必须始终输出 {}。`
       }
 6. "pauseProactiveMinutes" / "pauseReason" / "clearProactivePause"（单次同步主动消息临时免打扰判断，默认 0、""、false）：
-   - 当用户当前明确表示在上班、开会、上课、睡觉、忙碌、或明确说多久/几点后再联系（例如“我在上班，三个小时后再联系”-> 180，“我在睡觉”-> 420，“在上班”-> 180，“开会一小时”-> 60）时，设置正整数 "pauseProactiveMinutes"（10~10080）与简短 "pauseReason"。
+   - **禁止仅凭裸关键词触发免打扰**！否定句（如“今天不上班”）、疑问句（如“你在上班吗”“你怎么还没睡觉”）、过去时（如“我睡了八个小时”“已经下班了”）、玩笑或假设句必须保持 "pauseProactiveMinutes": 0。
+   - 仅当用户在**当前语义下明确要求暂时不要打扰**，或**当前正在进行不宜被打扰的活动且预计持续一段时间**（如“别打扰我，3小时后再联系”-> 180，“我现在先去睡了，明早见”-> 420，“准备开会一小时别找我”-> 60）时，才设置正整数 "pauseProactiveMinutes"（15~1440，若用户明确说超过24小时可按其约定填写）与简短 "pauseReason"。
    - 当用户明确表示“下班了 / 睡醒了 / 不忙了 / 有空了 / 可以聊了 / 解除免打扰”时，设置 "clearProactivePause": true 且 "pauseProactiveMinutes": 0。
-   - 其他普通对话保持 "pauseProactiveMinutes": 0、"pauseReason": ""、"clearProactivePause": false。
+   - 其他所有普通对话保持 "pauseProactiveMinutes": 0、"pauseReason": ""、"clearProactivePause": false。
 7. "actions"：无画图指令时必须为 []。
 `;
     } else {
@@ -8772,6 +8773,10 @@ app.post('/api/gemini/proactive-generate', async (req, res) => {
       }
     } else if (triggerType === 'app_usage') {
       triggerDescription = `【触发场景: 屏幕连续使用过久关怀】检测到用户连续使用设备已有 ${eventData?.durationMinutes || 120} 分钟（当前应用: ${eventData?.currentApp || '手机'}）。请简短自然地建议闭眼休息、喝杯水或活动一下，勿机械重复。`;
+    } else if (triggerType === 'life_signal') {
+      triggerDescription = `【触发场景: 本地生活状态变化】${eventData?.summary || '检测到用户活跃状态发生自然变化'}。严禁编造具体应用画面或聊天内容，仅围绕当前真实状态变化自然开口。`;
+    } else if (triggerType === 'autonomous_chat') {
+      triggerDescription = `【触发场景: 自主自由聊天】没有特定外部事件，但距离上次真实互动已有约 ${eventData?.hoursSinceChat || 1} 小时。请结合你的人设、关系、最近聊天与记忆自然想到一个小话题、关心、分享或日常吐槽；若此刻确实没有合适内容，可返回 defer。`;
     } else {
       triggerDescription = `【触发场景: 模拟测试或主动联系】场景：${eventData?.testScenario || triggerType || '主动微信问候'}。`;
     }
@@ -8867,8 +8872,15 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
    - CHANGE_DIRECTION：换一个更轻松自然的话题或分享，避免在老话题上死磕。
    - WAIT：判断此刻发消息不合适、太频繁、或上一条未消化需要再等等 -> 返回 WAIT 且 candidateText 为空字符串。
    - END_EPISODE：该话题或本轮主动关心已足够完整，或明显无需继续打扰 -> 返回 END_EPISODE 且 candidateText 为空字符串。
-4. 关系型主动聊天可自然写出 1~2 句短句（若需多气泡可用换行分隔，但禁止3条同义重复）；天气/电量/日程/用眼等纯事件提醒只写简短1句。
-5. 严格基于真实事件与上下文，严禁编造不存在的聊天内容、时间或天气数据。
+4. 【话题选择 6 级优先级】：
+   (1) 紧迫/重要真实事件（极端天气预警、重要日程、待跟进承诺）
+   (2) 最近聊天未完的话题或情绪延续
+   (3) 长期记忆 / 专属记忆库 / 近期生活连续性事件
+   (4) 经授权的真实生活状态变化（电量/活动切换/可能刚起床）
+   (5) 与人设相符的轻量日常分享或自由关心
+   (6) 极简问候（仅当以上都无新意时使用，避免千篇一律“吃了吗/早点睡”）
+5. 关系型主动聊天可自然写出 1~2 句短句（若需多气泡可用换行分隔，但禁止3条同义重复）；天气/电量/日程/用眼等纯事件提醒只写简短1句。
+6. 【反幻觉与真实性护栏】：严格基于提供的真实事件、聊天记录、记忆与时间；严禁编造用户没说过的话、没看过的屏幕/视频内容、不存在的天气或断联小时数。
 
 【输出格式要求 — 严格结构化 JSON】：
 请只输出一个严格合法的 JSON 对象（不要加多余解释或前后缀文本），字段如下：

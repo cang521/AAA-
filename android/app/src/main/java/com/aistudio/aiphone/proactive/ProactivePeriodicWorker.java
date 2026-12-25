@@ -27,12 +27,16 @@ public class ProactivePeriodicWorker extends Worker {
     @NonNull
     @Override
     public Result doWork() {
+        long wokeAt = System.currentTimeMillis();
         try {
-            if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(getApplicationContext())) {
+            Context appCtx = getApplicationContext();
+            ProactiveBackgroundStore.cleanupExpiredAndStaleState(appCtx, wokeAt);
+            if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(appCtx)) {
+                ProactiveBackgroundStore.recordLastInspection(appCtx, wokeAt, "MASTER_DND_PAUSED");
                 return Result.success();
             }
             ProactiveNativeExecutor.runBackgroundInspection(
-                getApplicationContext(),
+                appCtx,
                 "hourly_periodic",
                 null,
                 null

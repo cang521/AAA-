@@ -8,9 +8,11 @@ import android.util.Log;
 
 import androidx.work.Constraints;
 import androidx.work.Data;
+import androidx.work.ExistingPeriodicWorkPolicy;
 import androidx.work.ExistingWorkPolicy;
 import androidx.work.NetworkType;
 import androidx.work.OneTimeWorkRequest;
+import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
 
 import com.aistudio.aiphone.plugins.AndroidPermissionBridge;
@@ -141,6 +143,158 @@ public final class ProactiveNativeExecutor {
     }
 
     /**
+     * Module 01: Idempotently recover the 60-minute periodic WorkManager job on boot / app update / network restore.
+     */
+    public static void ensurePeriodicWorkerOnRecovery(Context context) {
+        if (context == null) return;
+        try {
+            Context appCtx = context.getApplicationContext();
+            JSONObject snapshot = ProactiveBackgroundStore.loadStateSnapshot(appCtx);
+            if (snapshot == null) return;
+            JSONObject settings = snapshot.optJSONObject("settings");
+            if (settings == null || !settings.optBoolean("enabled", true)
+                || !settings.optBoolean("androidBackgroundEnabled", true)) {
+                return;
+            }
+            Constraints constraints = new Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build();
+            PeriodicWorkRequest periodicReq = new PeriodicWorkRequest.Builder(
+                ProactivePeriodicWorker.class,
+                60, TimeUnit.MINUTES
+            )
+                .setConstraints(constraints)
+                .addTag(ProactivePeriodicWorker.WORK_TAG)
+                .build();
+            WorkManager.getInstance(appCtx).enqueueUniquePeriodicWork(
+                ProactivePeriodicWorker.UNIQUE_WORK_NAME,
+                ExistingPeriodicWorkPolicy.KEEP,
+                periodicReq
+            );
+        } catch (Throwable t) {
+            Log.w(TAG, "ensurePeriodicWorkerOnRecovery failed: " + t.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * Module 01: Lightweight 15-minute foreground service tick.
+     * - Cleans expired/stale state and executes due local follow-ups (0 API).
+     * - NEVER forces an API call every 15 minutes; only triggers runBackgroundInspection
+     *   if >= 55 minutes have passed since the last inspection.
+     */
+    public static void runLightweightServiceTick(Context context, String triggerSource) {
+        if (context == null) return;
+        try {
+            Context appCtx = context.getApplicationContext();
+            long now = System.currentTimeMillis();
+            ProactiveBackgroundStore.setLastLightTickAt(appCtx, now);
+            ProactiveBackgroundStore.cleanupExpiredAndStaleState(appCtx, now);
+
+            if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(appCtx)) {
+                return;
+            }
+
+            // Execute any overdue pre-generated local follow-ups immediately (0 API calls)
+            JSONArray episodes = ProactiveBackgroundStore.loadNativeEpisodes(appCtx);
+            for (int i = 0; i < episodes.length(); i++) {
+                JSONObject ep = episodes.optJSONObject(i);
+                if (ep == null) continue;
+                String st = ep.optString("status", "");
+                if (!"waiting_for_user".equals(st) && !"active".equals(st)) continue;
+                String epId = ep.optString("episodeId", "");
+                String aiId = ep.optString("characterId", "");
+                JSONArray plan = ep.optJSONArray("followUpPlan");
+                if (plan == null || epId.isEmpty() || aiId.isEmpty()) continue;
+                for (int j = 0; j < plan.length(); j++) {
+                    JSONObject step = plan.optJSONObject(j);
+                    if (step == null || !"pending".equals(step.optString("status", ""))) continue;
+                    long scheduledAt = step.optLong("scheduledAt", 0L);
+                    if (scheduledAt > 0L && now >= scheduledAt) {
+                        executePreGeneratedFollowUpStep(appCtx, epId, aiId, step.optString("stepId", ""));
+                        break;
+                    }
+                }
+            }
+
+            long lastInspectionAt = ProactiveBackgroundStore.getLastInspectionAt(appCtx);
+            if (lastInspectionAt <= 0L || (now - lastInspectionAt) >= 55L * 60_000L) {
+                runBackgroundInspection(appCtx, triggerSource != null ? triggerSource : "android_service_light", null, null);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "runLightweightServiceTick failed: " + t.getClass().getSimpleName());
+        }
+    }
+
+    private static void markFollowUpStepTerminal(
+        Context context,
+        JSONArray episodes,
+        int epIndex,
+        JSONObject ep,
+        String stepId,
+        String newStatus,
+        String reason,
+        long now
+    ) {
+        try {
+            JSONArray plan = ep.optJSONArray("followUpPlan");
+            if (plan == null) return;
+            boolean hasOtherPending = false;
+            for (int i = 0; i < plan.length(); i++) {
+                JSONObject s = plan.optJSONObject(i);
+                if (s == null) continue;
+                if (stepId.equals(s.optString("stepId", "")) && "pending".equals(s.optString("status", ""))) {
+                    s.put("status", newStatus);
+                    if ("cancelled".equals(newStatus)) {
+                        s.put("cancelReason", reason != null ? reason : "blocked");
+                    } else if ("failed".equals(newStatus)) {
+                        s.put("failureReason", reason != null ? reason : "send_failed");
+                    }
+                    plan.put(i, s);
+                } else if ("pending".equals(s.optString("status", ""))) {
+                    hasOtherPending = true;
+                }
+            }
+            ep.put("followUpPlan", plan);
+            ep.put("updatedAt", now);
+            if (!hasOtherPending) {
+                ep.put("status", "cancelled".equals(newStatus) ? "cancelled" : "closed");
+                ep.put("closedAt", now);
+                ep.put("endReason", reason != null ? reason : newStatus);
+            }
+            episodes.put(epIndex, ep);
+            ProactiveBackgroundStore.saveNativeEpisodes(context, episodes);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static int evaluateDormancyTierCode(JSONObject dormState, long lastUserMsgAt, String todayStr, long now) {
+        // Returns: 0 = dormant (0 API), 1 = minimal_daily (<=1 eval/day), 2 = reduced (>=3h), 3 = active
+        if (dormState != null && dormState.optBoolean("manualDormant", false)) {
+            return 0;
+        }
+        long effLastUser = Math.max(
+            lastUserMsgAt,
+            dormState != null ? dormState.optLong("lastUserMsgAt", 0L) : 0L
+        );
+        if (effLastUser <= 0L) {
+            return 0;
+        }
+        long ageMs = Math.max(0L, now - effLastUser);
+        long dayMs = 24L * 3600_000L;
+        if (ageMs >= 7L * dayMs) {
+            return 0;
+        }
+        if (ageMs >= 3L * dayMs) {
+            String lastEvalDate = dormState != null ? dormState.optString("lastDailyEvalDate", "") : "";
+            return todayStr.equals(lastEvalDate) ? 0 : 1;
+        }
+        if (ageMs > dayMs) {
+            return 2;
+        }
+        return 3;
+    }
+
+    /**
      * Execute a pre-generated unreplied follow-up step (+15m -> +60m after previous).
      * Performs ALL 9 local pre-send checks natively and makes ZERO AI API calls!
      */
@@ -198,6 +352,7 @@ public final class ProactiveNativeExecutor {
             // Per-AI Offline Mode Mutual Exclusion: pause/block follow-up steps for AI currently in Offline Mode (0 API)
             if (containsString(snapshot.optJSONArray("offlineAiIds"), aiId)) {
                 String reason = "【Gate 拦截】角色 [" + aiId + "] 正在线下模式中，跳过定时追问";
+                markFollowUpStepTerminal(context, episodes, epIndex, ep, stepId, "cancelled", reason, now);
                 upsertActivityLog(context, stepEventId, aiId, charName, triggerType, "SCHEDULED_FOLLOWUP",
                     stepTriggerReason, "执行定时追问 (" + stepId + ")", "BLOCKED", reason, reason,
                     false, 0, null, null, episodeId, now);
@@ -208,19 +363,18 @@ public final class ProactiveNativeExecutor {
             // Check 4: "今天别打扰我"
             if (isDndTodayActive(snapshot, now)) {
                 String reason = "【Gate 拦截】全局【今天别打扰我】免打扰已开启，拦截追问";
+                markFollowUpStepTerminal(context, episodes, epIndex, ep, stepId, "cancelled", reason, now);
                 upsertActivityLog(context, stepEventId, aiId, charName, triggerType, "SCHEDULED_FOLLOWUP",
                     stepTriggerReason, "执行定时追问 (" + stepId + ")", "BLOCKED", reason, reason,
                     false, 0, null, null, episodeId, now);
                 return;
             }
 
-            // Check 3: pausedUntil temporary DND
-            long pausedUntil = Math.max(
-                snapshot.optLong("pausedUntil", 0L),
-                ProactiveBackgroundStore.getNativePausedUntil(context)
-            );
-            if (pausedUntil > now) {
-                String reason = "【Gate 拦截】临时免打扰生效中，拦截追问";
+            // Check 3: Source-aware pause (global or per-character AI_INFERRED)
+            JSONObject effPause = ProactiveBackgroundStore.getEffectivePauseForCharacter(context, aiId, now);
+            if (effPause != null && effPause.optLong("pausedUntil", 0L) > now) {
+                String reason = "【Gate 拦截】临时免打扰生效中 (" + effPause.optString("source", "") + ")，拦截追问";
+                markFollowUpStepTerminal(context, episodes, epIndex, ep, stepId, "cancelled", reason, now);
                 upsertActivityLog(context, stepEventId, aiId, charName, triggerType, "SCHEDULED_FOLLOWUP",
                     stepTriggerReason, "执行定时追问 (" + stepId + ")", "BLOCKED", reason, reason,
                     false, 0, null, null, episodeId, now);
@@ -231,6 +385,7 @@ public final class ProactiveNativeExecutor {
             JSONObject quietHours = settings.optJSONObject("quietHours");
             if (isInQuietHours(quietHours, now)) {
                 String reason = "【Gate 拦截】当前处于夜间安静时段，拦截追问";
+                markFollowUpStepTerminal(context, episodes, epIndex, ep, stepId, "cancelled", reason, now);
                 upsertActivityLog(context, stepEventId, aiId, charName, triggerType, "SCHEDULED_FOLLOWUP",
                     stepTriggerReason, "执行定时追问 (" + stepId + ")", "BLOCKED", reason, reason,
                     false, 0, null, null, episodeId, now);
@@ -246,27 +401,24 @@ public final class ProactiveNativeExecutor {
                 return;
             }
 
-            // Verify lastUserMsgAt did not advance past episode start
+            // Verify lastUserMsgAt did not advance past episode start & check dormancy
             JSONObject runtime = ProactiveBackgroundStore.loadNativeRuntime(context);
             JSONObject charStates = runtime.optJSONObject("characterStates");
             JSONObject charRuntime = charStates != null ? charStates.optJSONObject(aiId) : null;
             long lastUserMsgAt = charRuntime != null ? charRuntime.optLong("lastUserMsgAt", 0L) : 0L;
+            JSONObject dormancyStates = ProactiveBackgroundStore.loadDormancyStates(context);
+            JSONObject dormState = dormancyStates.optJSONObject(aiId);
+            if (evaluateDormancyTierCode(dormState, lastUserMsgAt, formatTodayDate(now), now) == 0) {
+                String reason = "【Gate 拦截】角色处于休眠或今日低频评估已用完，取消追问";
+                markFollowUpStepTerminal(context, episodes, epIndex, ep, stepId, "cancelled", reason, now);
+                return;
+            }
             if (lastUserMsgAt > ep.optLong("startedAt", 0L)) {
                 ep.put("status", "answered");
                 ep.put("answeredAt", lastUserMsgAt);
                 cancelRemainingSteps(ep);
                 episodes.put(epIndex, ep);
                 ProactiveBackgroundStore.saveNativeEpisodes(context, episodes);
-                return;
-            }
-
-            // Check 6: Inferred user busy/sleeping state
-            String inferredState = ep.optString("inferredUserState", "");
-            if (inferredState.contains("上班") || inferredState.contains("开会") || inferredState.contains("睡觉")) {
-                String reason = "【Gate 拦截】用户处于上班/开会/睡觉状态，拦截追问";
-                upsertActivityLog(context, stepEventId, aiId, charName, triggerType, "SCHEDULED_FOLLOWUP",
-                    stepTriggerReason, "执行定时追问 (" + stepId + ")", "BLOCKED", reason, reason,
-                    false, 0, null, null, episodeId, now);
                 return;
             }
 
@@ -297,6 +449,8 @@ public final class ProactiveNativeExecutor {
             if (epMsgIds == null) epMsgIds = new JSONArray();
 
             int deliveredCount = 0;
+            int notifyOkCount = 0;
+            int notifyAttemptCount = 0;
             for (int i = 0; i < stepMessages.length(); i++) {
                 String text = stepMessages.optString(i, "").trim();
                 if (text.isEmpty() || looksLikeRawJsonLeak(text)) continue;
@@ -328,14 +482,18 @@ public final class ProactiveNativeExecutor {
                     sentMsgIds.put(messageId);
                     epMsgIds.put(messageId);
                     if (notifyEnabled) {
-                        if (SceneSession.currentAllows(context,"allowNotification") && SceneSession.roleAllows(context,aiId,"system_notification")) AndroidPermissionBridge.postBackgroundAiNotification(
-                            context,
-                            aiId,
-                            charName,
-                            text,
-                            msgTs,
-                            messageId
-                        );
+                        if (SceneSession.currentAllows(context,"allowNotification") && SceneSession.roleAllows(context,aiId,"system_notification")) {
+                            notifyAttemptCount++;
+                            boolean posted = AndroidPermissionBridge.postBackgroundAiNotification(
+                                context,
+                                aiId,
+                                charName,
+                                text,
+                                msgTs,
+                                messageId
+                            );
+                            if (posted) notifyOkCount++;
+                        }
                     }
                 }
             }
@@ -397,9 +555,10 @@ public final class ProactiveNativeExecutor {
 
                 ProactiveBackgroundStore.recordInspectionMeta(
                     context,
-                    "本地追问步骤 " + stepId + " 已送达 (0次API调用)"
+                    "本地追问步骤 " + stepId + " 已送达 (0次API调用；通知成功 " + notifyOkCount + "/" + notifyAttemptCount + ")"
                 );
             } else {
+                markFollowUpStepTerminal(context, episodes, epIndex, ep, stepId, "failed", "本地追问消息写入失败或已被跳过", now);
                 upsertActivityLog(context, stepEventId, aiId, charName, triggerType, "SCHEDULED_FOLLOWUP",
                     stepTriggerReason, "执行定时追问 (" + stepId + ")",
                     "SEND_FAILED", null, "本地追问消息写入失败或已被幂等跳过", false, 0, null, null, episodeId, now);
@@ -431,6 +590,7 @@ public final class ProactiveNativeExecutor {
         }
         try {
             long now = System.currentTimeMillis();
+            ProactiveBackgroundStore.cleanupExpiredAndStaleState(context, now);
 
             JSONObject snapshot = ProactiveBackgroundStore.loadStateSnapshot(context);
             if (snapshot == null) {
@@ -503,18 +663,39 @@ public final class ProactiveNativeExecutor {
                 : "workmanager";
 
             String todayStr = formatTodayDate(now);
-            int dailyCap = Math.max(1, settings.optInt("dailyCap", 3));
-            int minCooldownMinutes = Math.max(15, settings.optInt("minCooldownMinutes", 120));
+            int dailyCap = Math.max(1, settings.optInt("dailyCap", 8));
+            int minCooldownMinutes = Math.max(15, settings.optInt("minCooldownMinutes", 45));
+            JSONObject dormancyStates = ProactiveBackgroundStore.loadDormancyStates(context);
+            String lastSelectedAiId = ProactiveBackgroundStore.getLastSelectedAiId(context);
+
+            // Build fair round-robin character order starting after lastSelectedAiId
+            List<JSONObject> orderedChars = new ArrayList<>();
+            int lastIdx = -1;
+            for (int i = 0; i < characters.length(); i++) {
+                JSONObject ch = characters.optJSONObject(i);
+                if (ch == null) continue;
+                orderedChars.add(ch);
+                if (!lastSelectedAiId.isEmpty() && lastSelectedAiId.equals(ch.optString("id", ""))) {
+                    lastIdx = orderedChars.size() - 1;
+                }
+            }
+            if (lastIdx >= 0 && orderedChars.size() > 1) {
+                List<JSONObject> rotated = new ArrayList<>();
+                for (int i = lastIdx + 1; i < orderedChars.size(); i++) rotated.add(orderedChars.get(i));
+                for (int i = 0; i <= lastIdx; i++) rotated.add(orderedChars.get(i));
+                orderedChars = rotated;
+            }
 
             // Discover real concrete candidates across characters FIRST; record BLOCKED for blocked real candidates (0 API!), never for empty checks.
             JSONObject selectedChar = null;
             JSONObject selectedEvent = null;
             JSONArray selectedContextTypes = null;
+            int selectedDormancyCode = 3;
             int selectedWeight = 0;
             String lastBlockSummary = null;
 
-            for (int i = 0; i < characters.length(); i++) {
-                JSONObject ch = characters.optJSONObject(i);
+            for (int i = 0; i < orderedChars.size(); i++) {
+                JSONObject ch = orderedChars.get(i);
                 if (ch == null) continue;
                 String aiId = ch.optString("id", "");
                 if (aiId.isEmpty()) continue;
@@ -587,6 +768,23 @@ public final class ProactiveNativeExecutor {
                 long lastProactiveAt = charRuntime.optLong("lastProactiveMsgAt", 0L);
                 long minutesSinceProactive = (now - lastProactiveAt) / 60_000L;
 
+                // Module 08: Strict dormancy check BEFORE loading memory or generating API calls
+                JSONObject dormState = dormancyStates.optJSONObject(aiId);
+                int dormancyCode = evaluateDormancyTierCode(
+                    dormState,
+                    charRuntime.optLong("lastUserMsgAt", 0L),
+                    todayStr,
+                    now
+                );
+                if (dormancyCode == 0) {
+                    recordBgEvaluation(
+                        context, aiId, charName, new JSONArray(), "SKIP", false,
+                        "休眠策略拦截（未聊过/≥7天未联系/手动休眠/今日低频配额已用完）", "SKIPPED",
+                        evalSource, null, null, null, now
+                    );
+                    continue;
+                }
+
                 // Evaluate REAL trigger events locally (0 API calls)
                 JSONObject candidate = evaluateRealLocalTrigger(
                     context,
@@ -600,7 +798,8 @@ public final class ProactiveNativeExecutor {
                     todayStr,
                     now,
                     contextCareAllowed,
-                    batteryAllowed
+                    batteryAllowed,
+                    dormancyCode
                 );
 
                 if (candidate == null) {
@@ -636,6 +835,7 @@ public final class ProactiveNativeExecutor {
                 String priority = candidate.optString("priority", "low");
                 int weight = "high".equals(priority) ? 3 : ("medium".equals(priority) ? 2 : 1);
 
+                JSONObject effPause = ProactiveBackgroundStore.getEffectivePauseForCharacter(context, aiId, now);
                 String blockReason = null;
                 if (quotaExhausted) {
                     blockReason = "【Gate 拦截】AI 模型配额冷却保护中 (429)";
@@ -643,26 +843,26 @@ public final class ProactiveNativeExecutor {
                     blockReason = "【Gate 拦截】当前模型繁忙处于退避冷却期内 (503)";
                 } else if (dndToday) {
                     blockReason = "【Gate 拦截】全局【今天别打扰我】免打扰已开启";
-                } else if (pausedUntil > now) {
-                    String resumeTime = new SimpleDateFormat("HH:mm", Locale.CHINA).format(new Date(pausedUntil));
-                    blockReason = "【Gate 拦截】临时免打扰生效中（" + pauseReason + "），暂停至 " + resumeTime;
-                } else {
-                    String workSleepReason = detectWorkOrSleepReason(episodes, lifeEvents, aiId, now);
-                    if (workSleepReason != null) {
-                        blockReason = workSleepReason;
-                    } else if (inQuietHours && (!"high".equals(priority) || !allowHighBypass)) {
-                        blockReason = "【Gate 拦截】处于夜间安静免打扰时段";
-                    } else if (!isCharacterAuthorized(settings, perAiConfigs, aiPermissions, aiId)) {
-                        blockReason = "【Gate 拦截】角色 [" + charName + "] 主动消息权限未授权或已禁止";
-                    } else if (containsString(offlineAiIds, aiId)) {
-                        blockReason = "【Gate 拦截】角色 [" + charName + "] 当前处于线下模式共处中";
-                    } else if (containsString(thinkingAiIds, aiId)) {
-                        blockReason = "【Gate 拦截】角色 [" + charName + "] 正在生成普通回复中";
-                    } else if (dailyCount >= dailyCap) {
-                        blockReason = "【Gate 拦截】角色 [" + charName + "] 今日主动消息轮次已达上限 (" + dailyCap + "轮)";
-                    } else if (!"high".equals(priority) && lastProactiveAt > 0L && minutesSinceProactive < minCooldownMinutes) {
-                        blockReason = "【Gate 拦截】触发过频，未满最短冷却时间";
-                    }
+                } else if (effPause != null && effPause.optLong("pausedUntil", 0L) > now) {
+                    long effUntil = effPause.optLong("pausedUntil", 0L);
+                    String effSrc = effPause.optString("source", "");
+                    String effReason = effPause.optString("reason", pauseReason);
+                    String resumeTime = new SimpleDateFormat("HH:mm", Locale.CHINA).format(new Date(effUntil));
+                    blockReason = "【Gate 拦截】临时免打扰生效中（" + effSrc + " · " + effReason + "），暂停至 " + resumeTime;
+                } else if (inQuietHours && (!"high".equals(priority) || !allowHighBypass)) {
+                    blockReason = "【Gate 拦截】处于夜间安静免打扰时段";
+                } else if (!isCharacterAuthorized(settings, perAiConfigs, aiPermissions, aiId)) {
+                    blockReason = "【Gate 拦截】角色 [" + charName + "] 主动消息权限未授权或已禁止";
+                } else if (containsString(offlineAiIds, aiId)) {
+                    blockReason = "【Gate 拦截】角色 [" + charName + "] 当前处于线下模式共处中";
+                } else if (containsString(thinkingAiIds, aiId)) {
+                    blockReason = "【Gate 拦截】角色 [" + charName + "] 正在生成普通回复中";
+                } else if (dailyCount >= dailyCap) {
+                    blockReason = "【Gate 拦截】角色 [" + charName + "] 今日主动消息轮次已达上限 (" + dailyCap + "轮)";
+                } else if (!"high".equals(priority) && lastProactiveAt > 0L && minutesSinceProactive < minCooldownMinutes) {
+                    blockReason = "【Gate 拦截】触发过频，未满最短冷却时间";
+                } else if (dormancyCode == 2 && lastProactiveAt > 0L && minutesSinceProactive < 180L) {
+                    blockReason = "【Gate 拦截】24h~3天未互动降频期，最短间隔3小时";
                 }
 
                 if (blockReason != null) {
@@ -709,6 +909,7 @@ public final class ProactiveNativeExecutor {
                     selectedChar = ch;
                     selectedEvent = candidate;
                     selectedContextTypes = ctxTypes;
+                    selectedDormancyCode = dormancyCode;
                 }
             }
 
@@ -884,18 +1085,17 @@ public final class ProactiveNativeExecutor {
             int pauseMins = clampAiPauseMinutes(parsed.optInt("pauseProactiveMinutes", 0));
             long followUpAtMs = parseFollowUpAtMs(parsed.opt("followUpAt"), now);
 
-            // Apply AI-returned temporary pause (15m..24h, never shortens existing pause)
-            if (pauseMins > 0) {
-                ProactiveBackgroundStore.updateNativePausedUntil(
-                    context,
-                    now + pauseMins * 60_000L,
-                    "AI主动设置临时免打扰 (" + pauseMins + "分钟)",
-                    aiId,
-                    "ai_inferred"
-                );
-            }
-
+            // Defer applying AI_INFERRED pause until AFTER message save so AI never self-blocks!
             if ("cancel".equals(action) || "close".equals(action)) {
+                if (pauseMins > 0) {
+                    ProactiveBackgroundStore.updateNativePausedUntil(
+                        context, now + pauseMins * 60_000L,
+                        "AI主动设置临时免打扰 (" + pauseMins + "分钟)", aiId, "ai_inferred"
+                    );
+                }
+                if (selectedDormancyCode == 1) {
+                    ProactiveBackgroundStore.recordMinimalDailyEval(context, aiId, todayStr, System.currentTimeMillis());
+                }
                 ProactiveBackgroundStore.markEventIdHandled(context, eventId);
                 String deferReason = "AI决定结束/取消本次主动触发 (" + action + ")";
                 upsertActivityLog(context, eventId, aiId, charName, triggerType, "ANDROID_BACKGROUND",
@@ -908,6 +1108,15 @@ public final class ProactiveNativeExecutor {
             }
 
             if ("defer".equals(action)) {
+                if (pauseMins > 0) {
+                    ProactiveBackgroundStore.updateNativePausedUntil(
+                        context, now + pauseMins * 60_000L,
+                        "AI主动设置临时免打扰 (" + pauseMins + "分钟)", aiId, "ai_inferred"
+                    );
+                }
+                if (selectedDormancyCode == 1) {
+                    ProactiveBackgroundStore.recordMinimalDailyEval(context, aiId, todayStr, System.currentTimeMillis());
+                }
                 if (followUpAtMs > now) {
                     scheduleFollowUpAtWork(context, "ep_defer_" + aiId + "_" + now, aiId, eventId, followUpAtMs);
                 }
@@ -933,23 +1142,24 @@ public final class ProactiveNativeExecutor {
                 return;
             }
 
-            // Post-API / Pre-dispatch safety guard: if DND/pausedUntil/offline changed mid-request, abort delivery!
+            // Post-API / Pre-dispatch safety guard: respect ONLY USER_MANUAL / USER_EXPLICIT pauses mid-flight (never AI_INFERRED!)
             long postNow = System.currentTimeMillis();
             JSONObject latestSnap = ProactiveBackgroundStore.loadStateSnapshot(context);
             String postBlockReason = null;
             if (latestSnap != null) {
                 JSONObject latestSettings = latestSnap.optJSONObject("settings");
-                long latestPaused = Math.max(
-                    latestSnap.optLong("pausedUntil", 0L),
-                    ProactiveBackgroundStore.getNativePausedUntil(context)
-                );
+                JSONObject postPause = ProactiveBackgroundStore.getEffectivePauseForCharacter(context, aiId, postNow);
+                String postPauseSrc = postPause != null ? postPause.optString("source", "") : "";
+                boolean isUserPauseMidFlight = postPause != null
+                    && postPause.optLong("pausedUntil", 0L) > postNow
+                    && (ProactiveBackgroundStore.PAUSE_SOURCE_USER_MANUAL.equals(postPauseSrc)
+                        || ProactiveBackgroundStore.PAUSE_SOURCE_USER_EXPLICIT.equals(postPauseSrc));
                 if (latestSettings != null && !latestSettings.optBoolean("enabled", true)) {
                     postBlockReason = "主动消息总开关在请求期间被关闭";
                 } else if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context) || isDndTodayActive(latestSnap, postNow)) {
                     postBlockReason = "用户在请求期间开启了【今天别打扰我】";
-                } else if (latestPaused > postNow && pauseMins == 0) {
-                    // Only block if user paused externally while request was in flight (not if AI itself set pause after this message)
-                    postBlockReason = "用户在请求期间进入了临时免打扰";
+                } else if (isUserPauseMidFlight) {
+                    postBlockReason = "用户在请求期间手动/明确设置了免打扰";
                 } else if (containsString(latestSnap.optJSONArray("offlineAiIds"), aiId)) {
                     postBlockReason = "角色在请求期间进入线下模式";
                 } else if (latestSettings != null && isInQuietHours(latestSettings.optJSONObject("quietHours"), postNow)
@@ -972,6 +1182,8 @@ public final class ProactiveNativeExecutor {
             JSONArray sentMsgIds = new JSONArray();
             boolean notifyEnabled = settings.optBoolean("systemNotificationsEnabled", true);
             int deliveredCount = 0;
+            int notifyAttemptCount = 0;
+            int notifyOkCount = 0;
 
             for (int i = 0; i < messages.length() && i < 3; i++) {
                 String text = messages.optString(i, "").trim();
@@ -998,14 +1210,18 @@ public final class ProactiveNativeExecutor {
                     deliveredCount++;
                     sentMsgIds.put(messageId);
                     if (notifyEnabled) {
-                        if (SceneSession.currentAllows(context,"allowNotification") && SceneSession.roleAllows(context,aiId,"system_notification")) AndroidPermissionBridge.postBackgroundAiNotification(
-                            context,
-                            aiId,
-                            charName,
-                            text,
-                            msgTs,
-                            messageId
-                        );
+                        if (SceneSession.currentAllows(context,"allowNotification") && SceneSession.roleAllows(context,aiId,"system_notification")) {
+                            notifyAttemptCount++;
+                            boolean posted = AndroidPermissionBridge.postBackgroundAiNotification(
+                                context,
+                                aiId,
+                                charName,
+                                text,
+                                msgTs,
+                                messageId
+                            );
+                            if (posted) notifyOkCount++;
+                        }
                     }
                 }
             }
@@ -1019,10 +1235,26 @@ public final class ProactiveNativeExecutor {
                 return;
             }
 
+            // Module 06: Apply AI_INFERRED pause AFTER message is safely saved!
+            if (pauseMins > 0) {
+                ProactiveBackgroundStore.updateNativePausedUntil(
+                    context,
+                    System.currentTimeMillis() + pauseMins * 60_000L,
+                    "AI主动设置临时免打扰 (" + pauseMins + "分钟)",
+                    aiId,
+                    "ai_inferred"
+                );
+            }
+            ProactiveBackgroundStore.setLastSelectedAiId(context, aiId);
+            if (selectedDormancyCode == 1) {
+                ProactiveBackgroundStore.recordMinimalDailyEval(context, aiId, todayStr, System.currentTimeMillis());
+            }
+
             // Correlate delivered messageIds onto ApiLog + record final SENT AiActivityLog with shared eventId/requestId/episodeId/tokenUsed
             ProactiveBackgroundStore.attachMessageIdsToApiLog(context, requestId, sentMsgIds);
             upsertActivityLog(context, eventId, aiId, charName, triggerType, "ANDROID_BACKGROUND",
-                triggerReason, "后台主动发送消息 (" + deliveredCount + "条)", "SENT", null, null,
+                triggerReason, "后台主动发送消息 (" + deliveredCount + "条 · 通知成功 " + notifyOkCount + "/" + notifyAttemptCount + ")",
+                "SENT", null, null,
                 true, tokenUsed, requestId, sentMsgIds, episodeId, System.currentTimeMillis());
             String evalDecision = ("life_event_followup".equals(triggerType)
                 || "important_event".equals(triggerType)
@@ -1099,7 +1331,7 @@ public final class ProactiveNativeExecutor {
 
             ProactiveBackgroundStore.recordInspectionMeta(
                 context,
-                "后台巡检触发(" + sourceReason + "): 已送达 " + deliveredCount + " 条消息"
+                "后台巡检触发(" + sourceReason + "): 已送达 " + deliveredCount + " 条消息（通知成功 " + notifyOkCount + "/" + notifyAttemptCount + "）"
             );
         } catch (Throwable t) {
             Log.w(TAG, "runBackgroundInspection error: " + t.getClass().getSimpleName());
@@ -1120,7 +1352,8 @@ public final class ProactiveNativeExecutor {
         String todayStr,
         long now,
         boolean contextCareAllowed,
-        boolean batteryAllowed
+        boolean batteryAllowed,
+        int dormancyCode
     ) {
         try {
             // 1. Weather alert snapshot
@@ -1196,22 +1429,20 @@ public final class ProactiveNativeExecutor {
                 }
             }
 
-            // 4. Inactivity timeout (ONLY if genuine prior user chat exists!)
+            // 4. Inactivity timeout (default 3h; no 2× unreplied doubling)
             JSONObject inactCfg = settings.optJSONObject("inactivity");
             long lastUserMsgAt = charRuntime.optLong("lastUserMsgAt", 0L);
             if (inactCfg != null && inactCfg.optBoolean("enabled", true) && lastUserMsgAt > 0L) {
                 int thresholdHours = (perAiConfig != null && perAiConfig.optInt("inactivityHours", 0) > 0)
-                    ? perAiConfig.optInt("inactivityHours", 12)
-                    : inactCfg.optInt("hours", 12);
+                    ? perAiConfig.optInt("inactivityHours", 3)
+                    : inactCfg.optInt("hours", 3);
                 double hoursInactive = (now - lastUserMsgAt) / 3600_000.0;
                 if (hoursInactive >= thresholdHours) {
                     long lastProactiveAt = charRuntime.optLong("lastProactiveMsgAt", 0L);
-                    long lastUnrepliedAt = charRuntime.optLong("lastUnrepliedProactiveAt", 0L);
-                    boolean hasUnreplied = lastUnrepliedAt > lastUserMsgAt;
-                    double requiredCooldownHours = hasUnreplied ? thresholdHours * 2.0 : thresholdHours;
+                    double minCooldownHours = Math.max(0.75, settings.optInt("minCooldownMinutes", 45) / 60.0);
                     double hoursSinceProactive = (now - lastProactiveAt) / 3600_000.0;
-                    if (hoursSinceProactive >= requiredCooldownHours) {
-                        String eventId = "inactivity_" + aiId + "_" + (now / (6 * 3600_000L));
+                    if (hoursSinceProactive >= minCooldownHours) {
+                        String eventId = "inactivity_" + aiId + "_" + (now / (3 * 3600_000L));
                         JSONObject evt = new JSONObject();
                         evt.put("triggerType", "inactivity_timeout");
                         evt.put("priority", "low");
@@ -1268,6 +1499,23 @@ public final class ProactiveNativeExecutor {
                     evt.put("priority", "low");
                     evt.put("eventId", eventId);
                     evt.put("summary", "当前处于 " + greetType + " 问候时段");
+                    return evt;
+                }
+            }
+            // 7. Autonomous free chat (Module 04: active roles without requiring an external event)
+            JSONObject autoCfg = settings.optJSONObject("autonomousChat");
+            boolean autoEnabled = autoCfg == null || autoCfg.optBoolean("enabled", true);
+            if (autoEnabled && dormancyCode == 3 && lastUserMsgAt > 0L) {
+                long cooldownMs = Math.max(45L, settings.optLong("minCooldownMinutes", 45L)) * 60_000L;
+                long sinceLastProactive = now - charRuntime.optLong("lastProactiveMsgAt", 0L);
+                long sinceLastConv = now - charRuntime.optLong("lastConversationAt", 0L);
+                if (sinceLastProactive >= cooldownMs && sinceLastConv >= cooldownMs) {
+                    String eventId = "autonomous_" + aiId + "_" + (now / (2 * 3600_000L));
+                    JSONObject evt = new JSONObject();
+                    evt.put("triggerType", "autonomous_chat");
+                    evt.put("priority", "low");
+                    evt.put("eventId", eventId);
+                    evt.put("summary", "自由主动聊天（距上次互动约 " + Math.max(1, (int) Math.floor(sinceLastConv / 3600_000.0)) + " 小时）");
                     return evt;
                 }
             }
@@ -1364,9 +1612,11 @@ public final class ProactiveNativeExecutor {
         sb.append("  \"topic\": \"当前话题\"\n");
         sb.append("}\n");
         sb.append("规则：\n");
-        sb.append("1. 若适合发送，action 为 send，messages 填 1~2 条自然微信口语短句；\n");
-        sb.append("2. 若用户未回复时希望按 15分钟+1小时 轻量追问，请一次性在 followUpPlan 中生成最多 2 步，不催促不指责；\n");
-        sb.append("3. 若判断此时不宜打扰，action 填 defer 或 close，messages 为空数组 []，可设置 pauseProactiveMinutes (15~1440)。\n");
+        sb.append("1. 【话题选择 6 级优先级】：(1)紧迫真实事件(天气/日程/承诺) -> (2)最近未完话题/情绪 -> (3)长期记忆与生活事件 -> (4)经授权的真实设备/状态变化 -> (5)符合人设的轻量分享或自由关心 -> (6)极简问候；\n");
+        sb.append("2. 若适合发送，action 为 send，messages 填 1~2 条自然微信口语短句；\n");
+        sb.append("3. 若用户未回复时希望按 15分钟+1小时 轻量追问，请一次性在 followUpPlan 中生成最多 2 步，不催促不指责；\n");
+        sb.append("4. 若判断此时不宜打扰，action 填 defer 或 close，messages 为空数组 []，可设置 pauseProactiveMinutes (15~1440)；\n");
+        sb.append("5. 【反幻觉护栏】严禁编造用户没说过的话、没看过的屏幕内容、不存在的天气或断联时长。\n");
         return sb.toString();
     }
 

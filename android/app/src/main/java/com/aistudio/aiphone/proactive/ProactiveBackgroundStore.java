@@ -40,8 +40,20 @@ public final class ProactiveBackgroundStore {
     private static final String KEY_NATIVE_PAUSED_UNTIL = "native_paused_until";
     private static final String KEY_NATIVE_PAUSE_REASON = "native_pause_reason";
     private static final String KEY_NATIVE_PAUSE_STATE = "native_pause_state_json";
+    private static final String KEY_NATIVE_PAUSE_CLEARED_AT = "native_pause_cleared_at";
+    private static final String KEY_NATIVE_PAUSE_VERSION = "native_pause_version";
+    private static final String KEY_NATIVE_CHAR_PAUSES = "native_char_pauses_json";
+    private static final String KEY_NATIVE_DORMANCY = "native_dormancy_json";
     private static final String KEY_NATIVE_EPISODES = "native_episodes_json";
     private static final String KEY_NATIVE_RUNTIME = "native_runtime_json";
+    private static final String KEY_FG_SERVICE_ENABLED = "fg_service_enabled";
+    private static final String KEY_LAST_LIGHT_TICK_AT = "last_light_tick_at";
+    private static final String KEY_LAST_SELECTED_AI_ID = "last_selected_ai_id";
+    private static final String KEY_LIFE_SIGNALS_STATE = "life_signals_state_json";
+
+    public static final String PAUSE_SOURCE_USER_MANUAL = "USER_MANUAL";
+    public static final String PAUSE_SOURCE_USER_EXPLICIT = "USER_EXPLICIT";
+    public static final String PAUSE_SOURCE_AI_INFERRED = "AI_INFERRED";
 
     private static final long LOCK_TTL_MS = 90_000L; // 90s stale-lock protection
     private static final int MAX_ID_HISTORY = 300;
@@ -58,6 +70,67 @@ public final class ProactiveBackgroundStore {
 
     private static SharedPreferences prefs(Context context) {
         return context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    public static void setForegroundServiceEnabled(Context context, boolean enabled) {
+        if (context == null) return;
+        synchronized (LOCK) {
+            prefs(context).edit().putBoolean(KEY_FG_SERVICE_ENABLED, enabled).commit();
+        }
+    }
+
+    public static boolean isForegroundServiceEnabled(Context context) {
+        if (context == null) return false;
+        synchronized (LOCK) {
+            return prefs(context).getBoolean(KEY_FG_SERVICE_ENABLED, false);
+        }
+    }
+
+    public static long getLastLightTickAt(Context context) {
+        if (context == null) return 0L;
+        synchronized (LOCK) {
+            return prefs(context).getLong(KEY_LAST_LIGHT_TICK_AT, 0L);
+        }
+    }
+
+    public static void setLastLightTickAt(Context context, long atMs) {
+        if (context == null) return;
+        synchronized (LOCK) {
+            prefs(context).edit().putLong(KEY_LAST_LIGHT_TICK_AT, atMs).commit();
+        }
+    }
+
+    public static String getLastSelectedAiId(Context context) {
+        if (context == null) return "";
+        synchronized (LOCK) {
+            return prefs(context).getString(KEY_LAST_SELECTED_AI_ID, "");
+        }
+    }
+
+    public static void setLastSelectedAiId(Context context, String aiId) {
+        if (context == null) return;
+        synchronized (LOCK) {
+            prefs(context).edit().putString(KEY_LAST_SELECTED_AI_ID, aiId != null ? aiId : "").commit();
+        }
+    }
+
+    public static JSONObject loadLifeSignalsState(Context context) {
+        if (context == null) return new JSONObject();
+        synchronized (LOCK) {
+            try {
+                String raw = prefs(context).getString(KEY_LIFE_SIGNALS_STATE, "{}");
+                return new JSONObject(raw != null ? raw : "{}");
+            } catch (Exception ignored) {
+                return new JSONObject();
+            }
+        }
+    }
+
+    public static void saveLifeSignalsState(Context context, JSONObject state) {
+        if (context == null || state == null) return;
+        synchronized (LOCK) {
+            prefs(context).edit().putString(KEY_LIFE_SIGNALS_STATE, state.toString()).commit();
+        }
     }
 
     public static boolean tryAcquireExecutionLock(Context context) {
@@ -78,9 +151,21 @@ public final class ProactiveBackgroundStore {
         }
     }
 
+    public static int pauseSourcePriority(String source) {
+        if (PAUSE_SOURCE_USER_MANUAL.equals(source)) return 3;
+        if (PAUSE_SOURCE_USER_EXPLICIT.equals(source)) return 2;
+        return 1; // AI_INFERRED
+    }
+
+    public static String inferSourceFromCategory(String category) {
+        if ("manual".equals(category)) return PAUSE_SOURCE_USER_MANUAL;
+        if ("explicit_time".equals(category)) return PAUSE_SOURCE_USER_EXPLICIT;
+        return PAUSE_SOURCE_AI_INFERRED;
+    }
+
     /**
-     * Save state snapshot synced from WebView. Non-destructive: merges any native-side
-     * pausedUntil/handledEventIds/executedIds so background progress is never lost.
+     * Save state snapshot synced from WebView. Non-destructive and source-aware:
+     * honors explicit clears via clearedAt/version instead of blind max(pausedUntil).
      */
     public static void saveStateSnapshot(Context context, String snapshotJson) {
         if (context == null || snapshotJson == null || snapshotJson.trim().isEmpty()) {
@@ -88,37 +173,120 @@ public final class ProactiveBackgroundStore {
         }
         synchronized (LOCK) {
             try {
+                long now = System.currentTimeMillis();
                 JSONObject incoming = new JSONObject(snapshotJson);
                 SharedPreferences sp = prefs(context);
 
-                // Merge pausedUntil: if user explicitly cleared pause from UI (clearedPause=true), honor clear;
-                // otherwise keep max(incoming, nativePausedUntil)
                 boolean explicitlyCleared = incoming.optBoolean("pauseExplicitlyCleared", false);
+                long incomingClearedAt = incoming.optLong("pauseClearedAt", 0L);
+                long nativeClearedAt = sp.getLong(KEY_NATIVE_PAUSE_CLEARED_AT, 0L);
                 JSONObject incomingPauseState = incoming.optJSONObject("pauseState");
                 long incomingPausedUntil = Math.max(
                     incoming.optLong("pausedUntil", 0L),
                     incomingPauseState != null ? incomingPauseState.optLong("pausedUntil", 0L) : 0L
                 );
-                long nativePausedUntil = sp.getLong(KEY_NATIVE_PAUSED_UNTIL, 0L);
+                long incomingVersion = incomingPauseState != null
+                    ? incomingPauseState.optLong("version", incomingPauseState.optLong("updatedAt", 0L))
+                    : incoming.optLong("pauseVersion", 0L);
+                String incomingSource = incomingPauseState != null
+                    ? incomingPauseState.optString("source", inferSourceFromCategory(incomingPauseState.optString("category", "manual")))
+                    : incoming.optString("pauseSource", PAUSE_SOURCE_USER_MANUAL);
                 String incomingReason = incoming.optString(
                     "pauseReason",
                     incomingPauseState != null ? incomingPauseState.optString("reason", "") : ""
                 );
 
-                long effectivePausedUntil;
-                String effectiveReason;
-                if (explicitlyCleared) {
-                    effectivePausedUntil = incomingPausedUntil;
-                    effectiveReason = incomingReason;
-                } else if (nativePausedUntil > incomingPausedUntil && nativePausedUntil > System.currentTimeMillis()) {
-                    effectivePausedUntil = nativePausedUntil;
-                    effectiveReason = sp.getString(KEY_NATIVE_PAUSE_REASON, incomingReason);
-                    incoming.put("pausedUntil", effectivePausedUntil);
-                    incoming.put("pauseReason", effectiveReason);
-                } else {
-                    effectivePausedUntil = incomingPausedUntil;
-                    effectiveReason = incomingReason;
+                long nativePausedUntil = sp.getLong(KEY_NATIVE_PAUSED_UNTIL, 0L);
+                long nativeVersion = sp.getLong(KEY_NATIVE_PAUSE_VERSION, 0L);
+                String nativeReason = sp.getString(KEY_NATIVE_PAUSE_REASON, "");
+                JSONObject nativePauseObj = null;
+                String nativePauseRaw = sp.getString(KEY_NATIVE_PAUSE_STATE, null);
+                if (nativePauseRaw != null && !nativePauseRaw.trim().isEmpty()) {
+                    try {
+                        nativePauseObj = new JSONObject(nativePauseRaw);
+                    } catch (Exception ignored) {
+                    }
                 }
+                String nativeSource = nativePauseObj != null
+                    ? nativePauseObj.optString("source", inferSourceFromCategory(nativePauseObj.optString("category", "ai_inferred")))
+                    : PAUSE_SOURCE_AI_INFERRED;
+
+                // Expire stale native pause automatically
+                if (nativePausedUntil > 0L && nativePausedUntil <= now) {
+                    nativePausedUntil = 0L;
+                    nativePauseObj = null;
+                }
+                if (incomingPausedUntil > 0L && incomingPausedUntil <= now) {
+                    incomingPausedUntil = 0L;
+                }
+
+                long effectivePausedUntil = 0L;
+                String effectiveReason = "";
+                String effectiveSource = PAUSE_SOURCE_AI_INFERRED;
+                long effectiveVersion = Math.max(incomingVersion, nativeVersion);
+                long effectiveClearedAt = Math.max(incomingClearedAt, nativeClearedAt);
+                JSONObject effectivePauseObj = null;
+
+                if (explicitlyCleared || (incomingClearedAt > 0L && incomingClearedAt >= nativeVersion)) {
+                    // Explicit clear wins over any older pause
+                    effectiveClearedAt = Math.max(effectiveClearedAt, now);
+                    if (incomingPausedUntil > now) {
+                        effectivePausedUntil = incomingPausedUntil;
+                        effectiveReason = incomingReason;
+                        effectiveSource = incomingSource;
+                        effectiveVersion = Math.max(incomingVersion, now);
+                        effectivePauseObj = incomingPauseState;
+                    } else {
+                        effectivePausedUntil = 0L;
+                        effectiveReason = "";
+                        effectivePauseObj = null;
+                    }
+                } else if (nativePausedUntil > now && incomingPausedUntil > now) {
+                    // Both active: prefer higher source priority, then newer version
+                    int np = pauseSourcePriority(nativeSource);
+                    int ip = pauseSourcePriority(incomingSource);
+                    boolean takeNative = (np > ip) || (np == ip && nativeVersion > incomingVersion);
+                    if (takeNative) {
+                        effectivePausedUntil = nativePausedUntil;
+                        effectiveReason = nativeReason;
+                        effectiveSource = nativeSource;
+                        effectiveVersion = nativeVersion;
+                        effectivePauseObj = nativePauseObj;
+                    } else {
+                        effectivePausedUntil = incomingPausedUntil;
+                        effectiveReason = incomingReason;
+                        effectiveSource = incomingSource;
+                        effectiveVersion = incomingVersion > 0L ? incomingVersion : now;
+                        effectivePauseObj = incomingPauseState;
+                    }
+                } else if (incomingPausedUntil > now) {
+                    if (nativeClearedAt > 0L && incomingVersion > 0L && incomingVersion <= nativeClearedAt) {
+                        // Incoming is stale (older than native clear tombstone)
+                        effectivePausedUntil = 0L;
+                        effectiveReason = "";
+                    } else {
+                        effectivePausedUntil = incomingPausedUntil;
+                        effectiveReason = incomingReason;
+                        effectiveSource = incomingSource;
+                        effectiveVersion = incomingVersion > 0L ? incomingVersion : now;
+                        effectivePauseObj = incomingPauseState;
+                    }
+                } else if (nativePausedUntil > now) {
+                    if (incomingClearedAt > 0L && nativeVersion <= incomingClearedAt) {
+                        effectivePausedUntil = 0L;
+                        effectiveReason = "";
+                    } else {
+                        effectivePausedUntil = nativePausedUntil;
+                        effectiveReason = nativeReason;
+                        effectiveSource = nativeSource;
+                        effectiveVersion = nativeVersion;
+                        effectivePauseObj = nativePauseObj;
+                    }
+                }
+
+                incoming.put("pausedUntil", effectivePausedUntil);
+                incoming.put("pauseReason", effectiveReason);
+                incoming.put("pauseSource", effectivePausedUntil > now ? effectiveSource : "");
 
                 // Reconcile dndToday / doNotDisturbToday against native AiCapabilityGuard (device local timezone)
                 com.aistudio.aiphone.guard.AiCapabilityGuard.PauseStateSnapshot guardSnap =
@@ -129,7 +297,7 @@ public final class ProactiveBackgroundStore {
                     incoming.put("doNotDisturbToday", true);
                     incoming.put("doNotDisturbDate", guardSnap.pausedDateLocal);
                 } else {
-                    String todayLocal = com.aistudio.aiphone.guard.AiCapabilityGuard.getLocalDateStr(System.currentTimeMillis());
+                    String todayLocal = com.aistudio.aiphone.guard.AiCapabilityGuard.getLocalDateStr(now);
                     String incomingDndDate = incoming.optString("dndDate", incoming.optString("doNotDisturbDate", ""));
                     long incomingPauseTs = incoming.optLong("masterPauseUpdatedAt", 0L);
                     long nativeChangeTs = Math.max(guardSnap.lastAutoResumedAtMs, guardSnap.lastManualChangedAtMs);
@@ -153,21 +321,77 @@ public final class ProactiveBackgroundStore {
                 editor.putString(KEY_STATE_SNAPSHOT, incoming.toString());
                 editor.putLong(KEY_NATIVE_PAUSED_UNTIL, effectivePausedUntil);
                 editor.putString(KEY_NATIVE_PAUSE_REASON, effectiveReason != null ? effectiveReason : "");
-                if (explicitlyCleared && effectivePausedUntil <= System.currentTimeMillis()) {
+                editor.putLong(KEY_NATIVE_PAUSE_VERSION, effectiveVersion);
+                editor.putLong(KEY_NATIVE_PAUSE_CLEARED_AT, effectiveClearedAt);
+
+                if (effectivePausedUntil <= now) {
                     editor.remove(KEY_NATIVE_PAUSE_STATE);
-                } else if (effectivePausedUntil > 0L && effectivePausedUntil >= incomingPausedUntil && nativePausedUntil <= incomingPausedUntil) {
-                    if (incomingPauseState != null) {
-                        editor.putString(KEY_NATIVE_PAUSE_STATE, incomingPauseState.toString());
-                    } else {
-                        JSONObject ps = new JSONObject();
-                        ps.put("pausedUntil", effectivePausedUntil);
-                        ps.put("reason", effectiveReason != null ? effectiveReason : "");
-                        ps.put("createdAt", System.currentTimeMillis());
-                        ps.put("updatedAt", System.currentTimeMillis());
-                        editor.putString(KEY_NATIVE_PAUSE_STATE, ps.toString());
-                    }
+                } else {
+                    JSONObject ps = effectivePauseObj != null ? effectivePauseObj : new JSONObject();
+                    ps.put("pausedUntil", effectivePausedUntil);
+                    ps.put("expiresAt", effectivePausedUntil);
+                    ps.put("reason", effectiveReason != null ? effectiveReason : "");
+                    ps.put("source", effectiveSource);
+                    ps.put("version", effectiveVersion);
+                    ps.put("allowDynamicReeval", PAUSE_SOURCE_AI_INFERRED.equals(effectiveSource));
+                    if (!ps.has("createdAt")) ps.put("createdAt", now);
+                    ps.put("updatedAt", now);
+                    editor.putString(KEY_NATIVE_PAUSE_STATE, ps.toString());
                 }
                 editor.putLong(KEY_QUOTA_EXHAUSTED_UNTIL, effectiveQuota);
+
+                // Merge per-character AI pauses (never wipe active newer native entries)
+                JSONObject incomingCharPauses = incoming.optJSONObject("characterPauses");
+                if (incomingCharPauses != null) {
+                    JSONObject mergedCharPauses = new JSONObject(sp.getString(KEY_NATIVE_CHAR_PAUSES, "{}"));
+                    Iterator<String> cpKeys = incomingCharPauses.keys();
+                    while (cpKeys.hasNext()) {
+                        String cid = cpKeys.next();
+                        JSONObject incCp = incomingCharPauses.optJSONObject(cid);
+                        if (incCp == null || incCp.optLong("pausedUntil", 0L) <= now) {
+                            // Explicit null or expired in incoming clears older entry if no newer native entry
+                            JSONObject exCp = mergedCharPauses.optJSONObject(cid);
+                            long incVer = incCp != null ? incCp.optLong("version", incCp.optLong("clearedAt", now)) : now;
+                            if (exCp == null || exCp.optLong("version", 0L) <= incVer) {
+                                mergedCharPauses.remove(cid);
+                            }
+                            continue;
+                        }
+                        JSONObject exCp = mergedCharPauses.optJSONObject(cid);
+                        if (exCp == null || incCp.optLong("version", 0L) >= exCp.optLong("version", 0L)) {
+                            mergedCharPauses.put(cid, incCp);
+                        }
+                    }
+                    editor.putString(KEY_NATIVE_CHAR_PAUSES, mergedCharPauses.toString());
+                }
+
+                // Merge character dormancy states (strictly keep highest lastUserMsgAt and latest manualDormant toggle)
+                JSONObject incomingDormancy = incoming.optJSONObject("dormancyStates");
+                if (incomingDormancy != null) {
+                    JSONObject mergedDorm = new JSONObject(sp.getString(KEY_NATIVE_DORMANCY, "{}"));
+                    Iterator<String> dKeys = incomingDormancy.keys();
+                    while (dKeys.hasNext()) {
+                        String cid = dKeys.next();
+                        JSONObject incD = incomingDormancy.optJSONObject(cid);
+                        if (incD == null) continue;
+                        JSONObject exD = mergedDorm.optJSONObject(cid);
+                        if (exD == null) {
+                            mergedDorm.put(cid, incD);
+                        } else {
+                            long maxLastUser = Math.max(exD.optLong("lastUserMsgAt", 0L), incD.optLong("lastUserMsgAt", 0L));
+                            exD.put("lastUserMsgAt", maxLastUser);
+                            long incManualTs = incD.optLong("manualDormantUpdatedAt", 0L);
+                            long exManualTs = exD.optLong("manualDormantUpdatedAt", 0L);
+                            if (incManualTs >= exManualTs) {
+                                exD.put("manualDormant", incD.optBoolean("manualDormant", false));
+                                exD.put("manualDormantUpdatedAt", incManualTs);
+                            }
+                            exD.put("updatedAt", Math.max(exD.optLong("updatedAt", 0L), incD.optLong("updatedAt", now)));
+                            mergedDorm.put(cid, exD);
+                        }
+                    }
+                    editor.putString(KEY_NATIVE_DORMANCY, mergedDorm.toString());
+                }
 
                 if (incoming.has("episodes") && incoming.optJSONArray("episodes") != null) {
                     editor.putString(KEY_NATIVE_EPISODES, incoming.optJSONArray("episodes").toString());
@@ -208,26 +432,36 @@ public final class ProactiveBackgroundStore {
     public static JSONObject loadStateSnapshot(Context context) {
         synchronized (LOCK) {
             try {
-                String raw = prefs(context).getString(KEY_STATE_SNAPSHOT, null);
+                long now = System.currentTimeMillis();
+                SharedPreferences sp = prefs(context);
+                String raw = sp.getString(KEY_STATE_SNAPSHOT, null);
                 if (raw == null || raw.trim().isEmpty()) {
                     return null;
                 }
                 JSONObject obj = new JSONObject(raw);
-                long nativePaused = prefs(context).getLong(KEY_NATIVE_PAUSED_UNTIL, 0L);
-                long snapPaused = obj.optLong("pausedUntil", 0L);
-                if (nativePaused > snapPaused) {
-                    obj.put("pausedUntil", nativePaused);
-                    obj.put("pauseReason", prefs(context).getString(KEY_NATIVE_PAUSE_REASON, ""));
+                long nativePaused = sp.getLong(KEY_NATIVE_PAUSED_UNTIL, 0L);
+                if (nativePaused <= now) {
+                    nativePaused = 0L;
                 }
-                String pauseStateRaw = prefs(context).getString(KEY_NATIVE_PAUSE_STATE, null);
-                if (pauseStateRaw != null && !pauseStateRaw.trim().isEmpty()) {
-                    obj.put("pauseState", new JSONObject(pauseStateRaw));
+                obj.put("pausedUntil", nativePaused);
+                obj.put("pauseReason", nativePaused > 0L ? sp.getString(KEY_NATIVE_PAUSE_REASON, "") : "");
+                if (nativePaused > 0L) {
+                    String pauseStateRaw = sp.getString(KEY_NATIVE_PAUSE_STATE, null);
+                    if (pauseStateRaw != null && !pauseStateRaw.trim().isEmpty()) {
+                        obj.put("pauseState", new JSONObject(pauseStateRaw));
+                    }
+                } else {
+                    obj.remove("pauseState");
                 }
-                String nativeEpisodes = prefs(context).getString(KEY_NATIVE_EPISODES, null);
+                String charPausesRaw = sp.getString(KEY_NATIVE_CHAR_PAUSES, "{}");
+                obj.put("characterPauses", new JSONObject(charPausesRaw != null ? charPausesRaw : "{}"));
+                String dormancyRaw = sp.getString(KEY_NATIVE_DORMANCY, "{}");
+                obj.put("dormancyStates", new JSONObject(dormancyRaw != null ? dormancyRaw : "{}"));
+                String nativeEpisodes = sp.getString(KEY_NATIVE_EPISODES, null);
                 if (nativeEpisodes != null) {
                     obj.put("episodes", new JSONArray(nativeEpisodes));
                 }
-                String nativeRuntime = prefs(context).getString(KEY_NATIVE_RUNTIME, null);
+                String nativeRuntime = sp.getString(KEY_NATIVE_RUNTIME, null);
                 if (nativeRuntime != null) {
                     obj.put("runtimeState", new JSONObject(nativeRuntime));
                 }
@@ -243,6 +477,12 @@ public final class ProactiveBackgroundStore {
         updateNativePausedUntil(context, candidateUntilMs, reason, null, "ai_inferred");
     }
 
+    /**
+     * Apply a pause update.
+     * - AI_INFERRED pauses scoped to a character (`sourceAiId != null`) are stored in KEY_NATIVE_CHAR_PAUSES
+     *   so one character never blocks other characters, and NEVER override USER_MANUAL / USER_EXPLICIT.
+     * - USER_MANUAL / USER_EXPLICIT pauses are stored globally.
+     */
     public static void updateNativePausedUntil(
         Context context,
         long candidateUntilMs,
@@ -252,24 +492,47 @@ public final class ProactiveBackgroundStore {
     ) {
         long now = System.currentTimeMillis();
         if (candidateUntilMs <= now) return;
+        String source = inferSourceFromCategory(category);
+        if (PAUSE_SOURCE_AI_INFERRED.equals(source) && sourceAiId != null && !sourceAiId.trim().isEmpty()) {
+            setCharacterAiInferredPause(context, sourceAiId.trim(), candidateUntilMs, reason, category);
+            return;
+        }
         synchronized (LOCK) {
             SharedPreferences sp = prefs(context);
-            long existing = sp.getLong(KEY_NATIVE_PAUSED_UNTIL, 0L);
-            if (candidateUntilMs > existing) {
-                String finalReason = reason != null ? reason : "AI开启临时免打扰";
+            long existingUntil = sp.getLong(KEY_NATIVE_PAUSED_UNTIL, 0L);
+            String existingRaw = sp.getString(KEY_NATIVE_PAUSE_STATE, null);
+            String existingSource = PAUSE_SOURCE_AI_INFERRED;
+            if (existingRaw != null && !existingRaw.trim().isEmpty()) {
+                try {
+                    JSONObject ex = new JSONObject(existingRaw);
+                    existingSource = ex.optString("source", inferSourceFromCategory(ex.optString("category", "ai_inferred")));
+                } catch (Exception ignored) {
+                }
+            }
+            if (existingUntil > now && pauseSourcePriority(existingSource) > pauseSourcePriority(source)) {
+                // Never allow lower-priority pause to overwrite USER_MANUAL/USER_EXPLICIT
+                return;
+            }
+            if (candidateUntilMs > existingUntil || existingUntil <= now || pauseSourcePriority(source) > pauseSourcePriority(existingSource)) {
+                String finalReason = reason != null ? reason : "临时免打扰";
                 SharedPreferences.Editor ed = sp.edit()
                     .putLong(KEY_NATIVE_PAUSED_UNTIL, candidateUntilMs)
-                    .putString(KEY_NATIVE_PAUSE_REASON, finalReason);
+                    .putString(KEY_NATIVE_PAUSE_REASON, finalReason)
+                    .putLong(KEY_NATIVE_PAUSE_VERSION, now);
                 try {
                     JSONObject ps = new JSONObject();
                     ps.put("pausedUntil", candidateUntilMs);
+                    ps.put("expiresAt", candidateUntilMs);
                     ps.put("reason", finalReason);
+                    ps.put("source", source);
+                    ps.put("allowDynamicReeval", PAUSE_SOURCE_AI_INFERRED.equals(source));
                     if (sourceAiId != null && !sourceAiId.isEmpty()) {
                         ps.put("sourceAiId", sourceAiId);
                     }
                     ps.put("category", category != null ? category : "ai_inferred");
                     ps.put("createdAt", now);
                     ps.put("updatedAt", now);
+                    ps.put("version", now);
                     ed.putString(KEY_NATIVE_PAUSE_STATE, ps.toString());
                 } catch (Exception ignored) {
                 }
@@ -278,15 +541,252 @@ public final class ProactiveBackgroundStore {
         }
     }
 
+    public static void setCharacterAiInferredPause(
+        Context context,
+        String aiId,
+        long candidateUntilMs,
+        String reason,
+        String category
+    ) {
+        if (context == null || aiId == null || aiId.trim().isEmpty()) return;
+        long now = System.currentTimeMillis();
+        // AI-inferred pause must always have a finite upper bound (max 24h)
+        long cappedUntil = Math.min(candidateUntilMs, now + 24L * 3600_000L);
+        if (cappedUntil <= now) return;
+        synchronized (LOCK) {
+            try {
+                SharedPreferences sp = prefs(context);
+                JSONObject map = new JSONObject(sp.getString(KEY_NATIVE_CHAR_PAUSES, "{}"));
+                JSONObject ps = new JSONObject();
+                ps.put("characterId", aiId);
+                ps.put("pausedUntil", cappedUntil);
+                ps.put("expiresAt", cappedUntil);
+                ps.put("reason", reason != null ? reason : "AI 推测暂时不宜打扰");
+                ps.put("source", PAUSE_SOURCE_AI_INFERRED);
+                ps.put("category", category != null ? category : "ai_inferred");
+                ps.put("allowDynamicReeval", true);
+                ps.put("createdAt", now);
+                ps.put("updatedAt", now);
+                ps.put("version", now);
+                map.put(aiId, ps);
+                sp.edit().putString(KEY_NATIVE_CHAR_PAUSES, map.toString()).commit();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    public static void clearCharacterAiInferredPause(Context context, String aiId, String reason) {
+        if (context == null || aiId == null || aiId.trim().isEmpty()) return;
+        synchronized (LOCK) {
+            try {
+                SharedPreferences sp = prefs(context);
+                JSONObject map = new JSONObject(sp.getString(KEY_NATIVE_CHAR_PAUSES, "{}"));
+                JSONObject existing = map.optJSONObject(aiId);
+                if (existing != null && PAUSE_SOURCE_AI_INFERRED.equals(existing.optString("source", PAUSE_SOURCE_AI_INFERRED))) {
+                    map.remove(aiId);
+                    sp.edit().putString(KEY_NATIVE_CHAR_PAUSES, map.toString()).commit();
+                    Log.i(TAG, "Cleared AI_INFERRED pause for " + aiId + ": " + reason);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    public static JSONObject getEffectivePauseForCharacter(Context context, String aiId, long now) {
+        if (context == null) return null;
+        synchronized (LOCK) {
+            try {
+                SharedPreferences sp = prefs(context);
+                long globalUntil = sp.getLong(KEY_NATIVE_PAUSED_UNTIL, 0L);
+                if (globalUntil > now) {
+                    String raw = sp.getString(KEY_NATIVE_PAUSE_STATE, null);
+                    JSONObject g = (raw != null && !raw.trim().isEmpty()) ? new JSONObject(raw) : new JSONObject();
+                    g.put("pausedUntil", globalUntil);
+                    if (!g.has("reason")) g.put("reason", sp.getString(KEY_NATIVE_PAUSE_REASON, ""));
+                    if (!g.has("source")) g.put("source", PAUSE_SOURCE_USER_MANUAL);
+                    return g;
+                }
+                if (aiId != null && !aiId.trim().isEmpty()) {
+                    JSONObject map = new JSONObject(sp.getString(KEY_NATIVE_CHAR_PAUSES, "{}"));
+                    JSONObject cp = map.optJSONObject(aiId);
+                    if (cp != null && cp.optLong("pausedUntil", 0L) > now) {
+                        return cp;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            return null;
+        }
+    }
+
+    public static JSONObject loadDormancyStates(Context context) {
+        if (context == null) return new JSONObject();
+        synchronized (LOCK) {
+            try {
+                String raw = prefs(context).getString(KEY_NATIVE_DORMANCY, "{}");
+                return new JSONObject(raw != null ? raw : "{}");
+            } catch (Exception ignored) {
+                return new JSONObject();
+            }
+        }
+    }
+
+    public static void saveDormancyStates(Context context, JSONObject states) {
+        if (context == null || states == null) return;
+        synchronized (LOCK) {
+            prefs(context).edit().putString(KEY_NATIVE_DORMANCY, states.toString()).commit();
+        }
+    }
+
+    public static void recordMinimalDailyEval(Context context, String aiId, String dateStr, long nowMs) {
+        if (context == null || aiId == null || aiId.isEmpty()) return;
+        synchronized (LOCK) {
+            try {
+                JSONObject all = loadDormancyStates(context);
+                JSONObject st = all.optJSONObject(aiId);
+                if (st == null) {
+                    st = new JSONObject();
+                    st.put("characterId", aiId);
+                }
+                st.put("lastDailyEvalDate", dateStr);
+                st.put("lastMinimalEvalAt", nowMs);
+                st.put("updatedAt", nowMs);
+                all.put(aiId, st);
+                prefs(context).edit().putString(KEY_NATIVE_DORMANCY, all.toString()).commit();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /**
+     * Idempotent startup / worker / upgrade cleanup:
+     * - Removes expired global & per-character pauses
+     * - Closes expired WAIT episodes so they never block future triggers
+     * - Cancels orphaned pending follow-up steps on closed/cancelled/answered episodes
+     * - Releases stale execution locks older than LOCK_TTL_MS
+     */
+    public static void cleanupExpiredAndStaleState(Context context, long now) {
+        if (context == null) return;
+        synchronized (LOCK) {
+            try {
+                SharedPreferences sp = prefs(context);
+                SharedPreferences.Editor ed = sp.edit();
+                boolean dirty = false;
+
+                // 1. Stale execution lock
+                long lockAt = sp.getLong(KEY_EXECUTION_LOCK_AT, 0L);
+                if (lockAt > 0L && (now - lockAt) >= LOCK_TTL_MS) {
+                    ed.putLong(KEY_EXECUTION_LOCK_AT, 0L);
+                    dirty = true;
+                }
+
+                // 2. Expired global pause
+                long globalUntil = sp.getLong(KEY_NATIVE_PAUSED_UNTIL, 0L);
+                if (globalUntil > 0L && globalUntil <= now) {
+                    ed.putLong(KEY_NATIVE_PAUSED_UNTIL, 0L);
+                    ed.putString(KEY_NATIVE_PAUSE_REASON, "");
+                    ed.remove(KEY_NATIVE_PAUSE_STATE);
+                    dirty = true;
+                }
+
+                // 3. Expired per-character AI pauses
+                JSONObject charPauses = new JSONObject(sp.getString(KEY_NATIVE_CHAR_PAUSES, "{}"));
+                JSONArray expiredCharKeys = new JSONArray();
+                Iterator<String> cpIt = charPauses.keys();
+                while (cpIt.hasNext()) {
+                    String k = cpIt.next();
+                    JSONObject cp = charPauses.optJSONObject(k);
+                    if (cp == null || cp.optLong("pausedUntil", 0L) <= now) {
+                        expiredCharKeys.put(k);
+                    }
+                }
+                if (expiredCharKeys.length() > 0) {
+                    for (int i = 0; i < expiredCharKeys.length(); i++) {
+                        charPauses.remove(expiredCharKeys.optString(i));
+                    }
+                    ed.putString(KEY_NATIVE_CHAR_PAUSES, charPauses.toString());
+                    dirty = true;
+                }
+
+                // 4. Clean expired WAIT episodes & orphaned pending follow-ups
+                JSONArray episodes = new JSONArray(sp.getString(KEY_NATIVE_EPISODES, "[]"));
+                boolean epChanged = false;
+                for (int i = 0; i < episodes.length(); i++) {
+                    JSONObject ep = episodes.optJSONObject(i);
+                    if (ep == null) continue;
+                    String status = ep.optString("status", "");
+                    boolean isTerminal = "answered".equals(status) || "completed".equals(status)
+                        || "cancelled".equals(status) || "closed".equals(status);
+                    JSONArray plan = ep.optJSONArray("followUpPlan");
+
+                    if (isTerminal && plan != null) {
+                        for (int j = 0; j < plan.length(); j++) {
+                            JSONObject s = plan.optJSONObject(j);
+                            if (s != null && "pending".equals(s.optString("status", ""))) {
+                                s.put("status", "cancelled");
+                                s.put("cancelReason", "migrated_orphan_terminal_episode");
+                                plan.put(j, s);
+                                epChanged = true;
+                            }
+                        }
+                        ep.put("followUpPlan", plan);
+                    } else if ("scheduled".equals(status) || "active".equals(status) || "waiting_for_user".equals(status)) {
+                        long waitExpiresAt = ep.optLong("waitExpiresAt", ep.optLong("nextCheckAt", 0L));
+                        long startedAt = ep.optLong("startedAt", ep.optLong("updatedAt", now));
+                        boolean expiredWait = "scheduled".equals(status) && waitExpiresAt > 0L && waitExpiresAt <= now;
+                        boolean staleActive = ("active".equals(status) || "waiting_for_user".equals(status))
+                            && (now - startedAt) > 24L * 3600_000L;
+                        if (expiredWait || staleActive) {
+                            ep.put("status", "closed");
+                            ep.put("closedAt", now);
+                            ep.put("updatedAt", now);
+                            ep.put("endReason", expiredWait ? "wait_expired" : "stale_episode_cleaned");
+                            if (plan != null) {
+                                for (int j = 0; j < plan.length(); j++) {
+                                    JSONObject s = plan.optJSONObject(j);
+                                    if (s != null && "pending".equals(s.optString("status", ""))) {
+                                        s.put("status", "cancelled");
+                                        s.put("cancelReason", expiredWait ? "wait_expired" : "stale_episode_cleaned");
+                                        plan.put(j, s);
+                                    }
+                                }
+                                ep.put("followUpPlan", plan);
+                            }
+                            epChanged = true;
+                        }
+                    }
+                    episodes.put(i, ep);
+                }
+                if (epChanged) {
+                    ed.putString(KEY_NATIVE_EPISODES, episodes.toString());
+                    dirty = true;
+                }
+
+                // 5. Expired backoff / quota timestamps
+                if (sp.getLong(KEY_BACKOFF_UNTIL, 0L) > 0L && sp.getLong(KEY_BACKOFF_UNTIL, 0L) <= now) {
+                    ed.putLong(KEY_BACKOFF_UNTIL, 0L);
+                    dirty = true;
+                }
+
+                if (dirty) {
+                    ed.commit();
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "cleanupExpiredAndStaleState warning: " + e.getClass().getSimpleName());
+            }
+        }
+    }
+
     public static long getNativePausedUntil(Context context) {
         synchronized (LOCK) {
-            return prefs(context).getLong(KEY_NATIVE_PAUSED_UNTIL, 0L);
+            long until = prefs(context).getLong(KEY_NATIVE_PAUSED_UNTIL, 0L);
+            return until > System.currentTimeMillis() ? until : 0L;
         }
     }
 
     public static String getNativePauseReason(Context context) {
         synchronized (LOCK) {
-            return prefs(context).getString(KEY_NATIVE_PAUSE_REASON, "");
+            return getNativePausedUntil(context) > 0L ? prefs(context).getString(KEY_NATIVE_PAUSE_REASON, "") : "";
         }
     }
 
@@ -566,24 +1066,30 @@ public final class ProactiveBackgroundStore {
     }
 
     /**
-     * Drain all pending inbox messages and return full delta payload for WebView merge.
+     * Non-destructive read of pending inbox items & delta state for WebView sync.
+     * Caller MUST invoke ackPendingInbox() ONLY AFTER IndexedDB persistence succeeds.
      */
-    public static JSONObject drainPendingInbox(Context context) {
+    public static JSONObject peekPendingInbox(Context context) {
         synchronized (LOCK) {
             JSONObject result = new JSONObject();
             try {
+                long now = System.currentTimeMillis();
                 SharedPreferences sp = prefs(context);
-                JSONArray queue = new JSONArray(sp.getString(KEY_PENDING_INBOX, "[]"));
-                result.put("messages", queue);
+                result.put("messages", new JSONArray(sp.getString(KEY_PENDING_INBOX, "[]")));
                 result.put("apiLogs", new JSONArray(sp.getString(KEY_PENDING_API_LOGS, "[]")));
                 result.put("activityLogs", new JSONArray(sp.getString(KEY_PENDING_ACTIVITY_LOGS, "[]")));
                 result.put("backgroundEvaluations", new JSONArray(sp.getString(KEY_PENDING_BG_EVALUATIONS, "[]")));
-                result.put("pausedUntil", sp.getLong(KEY_NATIVE_PAUSED_UNTIL, 0L));
-                result.put("pauseReason", sp.getString(KEY_NATIVE_PAUSE_REASON, ""));
+                long pausedUntil = sp.getLong(KEY_NATIVE_PAUSED_UNTIL, 0L);
+                result.put("pausedUntil", pausedUntil > now ? pausedUntil : 0L);
+                result.put("pauseReason", pausedUntil > now ? sp.getString(KEY_NATIVE_PAUSE_REASON, "") : "");
+                result.put("pauseClearedAt", sp.getLong(KEY_NATIVE_PAUSE_CLEARED_AT, 0L));
+                result.put("pauseVersion", sp.getLong(KEY_NATIVE_PAUSE_VERSION, 0L));
                 String pauseStateRaw = sp.getString(KEY_NATIVE_PAUSE_STATE, null);
-                if (pauseStateRaw != null && !pauseStateRaw.trim().isEmpty()) {
+                if (pausedUntil > now && pauseStateRaw != null && !pauseStateRaw.trim().isEmpty()) {
                     result.put("pauseState", new JSONObject(pauseStateRaw));
                 }
+                result.put("characterPauses", new JSONObject(sp.getString(KEY_NATIVE_CHAR_PAUSES, "{}")));
+                result.put("dormancyStates", new JSONObject(sp.getString(KEY_NATIVE_DORMANCY, "{}")));
                 result.put("episodes", new JSONArray(sp.getString(KEY_NATIVE_EPISODES, "[]")));
                 result.put("runtimeState", new JSONObject(sp.getString(KEY_NATIVE_RUNTIME, "{}")));
                 result.put("quotaExhaustedUntil", sp.getLong(KEY_QUOTA_EXHAUSTED_UNTIL, 0L));
@@ -592,25 +1098,110 @@ public final class ProactiveBackgroundStore {
                 result.put("executedStepIds", new JSONArray(sp.getString(KEY_EXECUTED_STEP_IDS, "[]")));
                 result.put("executedMessageIds", new JSONArray(sp.getString(KEY_EXECUTED_MSG_IDS, "[]")));
                 result.put("handledEventIds", new JSONArray(sp.getString(KEY_HANDLED_EVENT_IDS, "[]")));
-
-                // Clear drained inbox queue only after reading
-                sp.edit()
-                    .putString(KEY_PENDING_INBOX, "[]")
-                    .putString(KEY_PENDING_API_LOGS, "[]")
-                    .putString(KEY_PENDING_ACTIVITY_LOGS, "[]")
-                    .putString(KEY_PENDING_BG_EVALUATIONS, "[]")
-                    .commit();
             } catch (Exception e) {
-                Log.w(TAG, "drainPendingInbox error: " + e.getClass().getSimpleName());
+                Log.w(TAG, "peekPendingInbox error: " + e.getClass().getSimpleName());
             }
             return result;
         }
+    }
+
+    /**
+     * Remove ONLY the explicitly ACKed IDs from pending native queues.
+     * Unconfirmed items remain safely persisted until next successful sync.
+     */
+    public static int ackPendingInbox(
+        Context context,
+        JSONArray ackMsgIds,
+        JSONArray ackApiLogIds,
+        JSONArray ackActivityLogIds,
+        JSONArray ackEvalIds
+    ) {
+        if (context == null) return 0;
+        synchronized (LOCK) {
+            int removedTotal = 0;
+            try {
+                SharedPreferences sp = prefs(context);
+                SharedPreferences.Editor ed = sp.edit();
+                boolean changed = false;
+
+                int r1 = removeAckedFromQueue(sp, ed, KEY_PENDING_INBOX, "id", ackMsgIds);
+                if (r1 > 0) { removedTotal += r1; changed = true; }
+
+                int r2 = removeAckedFromQueue(sp, ed, KEY_PENDING_API_LOGS, "id", ackApiLogIds);
+                if (r2 > 0) { removedTotal += r2; changed = true; }
+
+                int r3 = removeAckedFromQueue(sp, ed, KEY_PENDING_ACTIVITY_LOGS, "id", ackActivityLogIds);
+                if (r3 > 0) { removedTotal += r3; changed = true; }
+
+                int r4 = removeAckedFromQueue(sp, ed, KEY_PENDING_BG_EVALUATIONS, "id", ackEvalIds);
+                if (r4 > 0) { removedTotal += r4; changed = true; }
+
+                if (changed) {
+                    ed.commit();
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "ackPendingInbox error: " + e.getClass().getSimpleName());
+            }
+            return removedTotal;
+        }
+    }
+
+    private static int removeAckedFromQueue(
+        SharedPreferences sp,
+        SharedPreferences.Editor ed,
+        String key,
+        String idField,
+        JSONArray ackIds
+    ) {
+        if (ackIds == null || ackIds.length() == 0) return 0;
+        Set<String> ackSet = new HashSet<>();
+        for (int i = 0; i < ackIds.length(); i++) {
+            String val = ackIds.optString(i, "");
+            if (!val.isEmpty()) ackSet.add(val);
+        }
+        if (ackSet.isEmpty()) return 0;
+        try {
+            JSONArray queue = new JSONArray(sp.getString(key, "[]"));
+            JSONArray kept = new JSONArray();
+            int removed = 0;
+            for (int i = 0; i < queue.length(); i++) {
+                JSONObject item = queue.optJSONObject(i);
+                if (item == null) {
+                    removed++;
+                    continue;
+                }
+                String idVal = item.optString(idField, "");
+                if (!idVal.isEmpty() && ackSet.contains(idVal)) {
+                    removed++;
+                } else if (idVal.isEmpty() && "id".equals(idField) && ackSet.contains(item.optString("eventId", ""))) {
+                    removed++;
+                } else {
+                    kept.put(item);
+                }
+            }
+            if (removed > 0) {
+                ed.putString(key, kept.toString());
+            }
+            return removed;
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    /**
+     * Kept for compatibility: non-destructive peek (no longer wipes unconfirmed items).
+     */
+    public static JSONObject drainPendingInbox(Context context) {
+        return peekPendingInbox(context);
     }
 
     public static boolean enqueuePendingBgEvaluation(Context context, JSONObject evalObj) {
         if (context == null || evalObj == null) return false;
         synchronized (LOCK) {
             try {
+                if (!evalObj.has("id") || evalObj.optString("id", "").isEmpty()) {
+                    evalObj.put("id", "bgeval_" + System.currentTimeMillis() + "_" + Math.abs(evalObj.toString().hashCode()));
+                }
                 SharedPreferences sp = prefs(context);
                 JSONArray queue = new JSONArray(sp.getString(KEY_PENDING_BG_EVALUATIONS, "[]"));
                 queue.put(evalObj);
@@ -671,9 +1262,13 @@ public final class ProactiveBackgroundStore {
     }
 
     public static void recordInspectionMeta(Context context, String summary) {
+        recordLastInspection(context, System.currentTimeMillis(), summary);
+    }
+
+    public static void recordLastInspection(Context context, long atMs, String summary) {
         synchronized (LOCK) {
             prefs(context).edit()
-                .putLong(KEY_LAST_INSPECTION_AT, System.currentTimeMillis())
+                .putLong(KEY_LAST_INSPECTION_AT, atMs)
                 .putString(KEY_LAST_INSPECTION_SUMMARY, summary != null ? summary : "")
                 .commit();
         }

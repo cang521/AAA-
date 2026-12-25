@@ -27,7 +27,14 @@ import {
   loadProactiveSettings,
   saveProactiveSettings,
   clearTemporaryPause,
+  getActiveProactivePauseState,
 } from '../../lib/proactive/proactiveStore';
+import {
+  getCharacterDormancyState,
+  evaluateCharacterDormancy,
+  setCharacterManualDormant,
+  getDormancyTierLabel,
+} from '../../lib/proactive/proactiveDormancy';
 import { proactiveEngine } from '../../lib/proactive/proactiveEngine';
 import { chatMessageBridge } from '../../lib/agent/ChatMessageBridge';
 import { proactiveGate } from '../../lib/proactive/ProactiveGate';
@@ -56,9 +63,19 @@ export const ProactiveSettingsPanel: React.FC<ProactiveSettingsPanelProps> = ({ 
   const [characters, setCharacters] = useState(() => loadCharacters());
   const [activeTab, setActiveTab] = useState<'triggers' | 'life_state' | 'characters' | 'anti_harassment' | 'test'>('triggers');
   const [dndToday, setDndToday] = useState<boolean>(() => aiCapabilityGuard.isPaused());
+  const [dormancyTick, setDormancyTick] = useState(0);
   const [workerStatus, setWorkerStatus] = useState<NativeWorkerStatus | null>(() =>
     proactiveScheduler.getLastWorkerStatus()
   );
+  const activePause = getActiveProactivePauseState(Date.now());
+  const activePauseSourceLabel =
+    activePause?.source === 'USER_MANUAL'
+      ? '手动'
+      : activePause?.source === 'USER_EXPLICIT'
+      ? '约定'
+      : activePause?.source === 'AI_INFERRED'
+      ? 'AI推测'
+      : '';
 
   // Test Simulation Modal State
   const [showTestModal, setShowTestModal] = useState(false);
@@ -316,6 +333,7 @@ export const ProactiveSettingsPanel: React.FC<ProactiveSettingsPanelProps> = ({ 
           </div>
           {settings.pausedUntil && settings.pausedUntil > Date.now() && settings.pauseReason && (
             <span className="text-[10px] text-amber-200/80 pl-5 truncate">
+              {activePauseSourceLabel ? `[${activePauseSourceLabel}] ` : ''}
               原因：{settings.pauseReason}（仅拦截主动消息，正常聊天不受影响）
             </span>
           )}
@@ -460,7 +478,7 @@ export const ProactiveSettingsPanel: React.FC<ProactiveSettingsPanelProps> = ({ 
                 <div className="pt-2 border-t border-zinc-800/80 flex items-center justify-between text-xs">
                   <span className="text-zinc-400">未聊时长阈值：</span>
                   <div className="flex gap-1">
-                    {[2, 6, 12, 24].map((hr) => (
+                    {[2, 3, 6, 12, 24].map((hr) => (
                       <button
                         key={hr}
                         onClick={() =>
@@ -933,6 +951,38 @@ export const ProactiveSettingsPanel: React.FC<ProactiveSettingsPanelProps> = ({ 
                 </button>
               </div>
             </div>
+
+            {/* 9. Autonomous Free Chat */}
+            <div className="p-3.5 rounded-2xl bg-zinc-850 border border-zinc-800 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center">
+                    <Sparkles className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-xs font-bold text-zinc-100">9. 自主自由聊天（无外部事件也可自然找你）</h3>
+                    <p className="text-[10px] text-zinc-400">仅对活跃角色生效，严格遵守冷却、上限与休眠规则</p>
+                  </div>
+                </div>
+                <button
+                  onClick={() =>
+                    setSettings((p) => ({
+                      ...p,
+                      autonomousChat: { enabled: p.autonomousChat?.enabled === false ? true : false },
+                    }))
+                  }
+                  className={`w-8 h-4.5 rounded-full relative transition-colors ${
+                    settings.autonomousChat?.enabled !== false ? 'bg-emerald-500' : 'bg-zinc-700'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-0.5 left-0.5 w-3.5 h-3.5 rounded-full bg-white transition-transform ${
+                      settings.autonomousChat?.enabled !== false ? 'translate-x-3.5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
@@ -965,36 +1015,59 @@ export const ProactiveSettingsPanel: React.FC<ProactiveSettingsPanelProps> = ({ 
               {characters.map((char) => {
                 const perAi = settings.perAiConfigs[char.id];
                 const isEnabled = perAi?.enabled !== undefined ? perAi.enabled : settings.allowAllCharacters;
+                const dormState = getCharacterDormancyState(char.id);
+                const dormEval = evaluateCharacterDormancy(dormState);
+                void dormancyTick;
 
                 return (
                   <div
                     key={char.id}
-                    className="p-3 rounded-2xl bg-zinc-850 border border-zinc-800 flex items-center justify-between"
+                    className="p-3 rounded-2xl bg-zinc-850 border border-zinc-800 flex items-center justify-between gap-2"
                   >
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
                       <img
                         src={char.avatar}
                         alt=""
-                        className="w-10 h-10 rounded-xl object-cover border border-zinc-700"
+                        className="w-10 h-10 rounded-xl object-cover border border-zinc-700 shrink-0"
                       />
-                      <div>
-                        <h4 className="text-xs font-bold text-zinc-100">{char.name}</h4>
-                        <p className="text-[10px] text-zinc-400">{char.relationship || '微信好友'}</p>
+                      <div className="min-w-0">
+                        <h4 className="text-xs font-bold text-zinc-100 truncate">{char.name}</h4>
+                        <p className="text-[10px] text-zinc-400 truncate">
+                          {char.relationship || '微信好友'} · {getDormancyTierLabel(dormEval.tier)}
+                        </p>
                       </div>
                     </div>
 
-                    <button
-                      onClick={() => handleTogglePerAi(char.id, !isEnabled)}
-                      className={`w-8 h-4.5 rounded-full relative transition-colors ${
-                        isEnabled ? 'bg-emerald-500' : 'bg-zinc-700'
-                      }`}
-                    >
-                      <span
-                        className={`absolute top-0.5 left-0.5 w-3.5 h-3.5 rounded-full bg-white transition-transform ${
-                          isEnabled ? 'translate-x-3.5' : 'translate-x-0'
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCharacterManualDormant(char.id, !dormState.manualDormant);
+                          setDormancyTick((t) => t + 1);
+                          window.dispatchEvent(new Event('proactive_settings_updated'));
+                        }}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-medium transition ${
+                          dormState.manualDormant
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                            : 'bg-zinc-800 text-zinc-400 border border-zinc-700 hover:text-white'
                         }`}
-                      />
-                    </button>
+                      >
+                        {dormState.manualDormant ? '唤醒' : '休眠'}
+                      </button>
+
+                      <button
+                        onClick={() => handleTogglePerAi(char.id, !isEnabled)}
+                        className={`w-8 h-4.5 rounded-full relative transition-colors ${
+                          isEnabled ? 'bg-emerald-500' : 'bg-zinc-700'
+                        }`}
+                      >
+                        <span
+                          className={`absolute top-0.5 left-0.5 w-3.5 h-3.5 rounded-full bg-white transition-transform ${
+                            isEnabled ? 'translate-x-3.5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
                   </div>
                 );
               })}
@@ -1081,8 +1154,9 @@ export const ProactiveSettingsPanel: React.FC<ProactiveSettingsPanelProps> = ({ 
                 >
                   <option value={1}>1 条/天</option>
                   <option value={2}>2 条/天</option>
-                  <option value={3}>3 条/天 (默认)</option>
+                  <option value={3}>3 条/天</option>
                   <option value={5}>5 条/天</option>
+                  <option value={8}>8 条/天 (默认)</option>
                   <option value={10}>10 条/天</option>
                 </select>
               </div>
@@ -1097,8 +1171,9 @@ export const ProactiveSettingsPanel: React.FC<ProactiveSettingsPanelProps> = ({ 
                   className="px-2 py-1 rounded-lg bg-zinc-800 border border-zinc-700 text-white text-xs"
                 >
                   <option value={30}>30 分钟</option>
+                  <option value={45}>45 分钟 (默认)</option>
                   <option value={60}>1 小时</option>
-                  <option value={120}>2 小时 (默认)</option>
+                  <option value={120}>2 小时</option>
                   <option value={240}>4 小时</option>
                   <option value={480}>8 小时</option>
                 </select>

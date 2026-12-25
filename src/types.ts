@@ -208,10 +208,12 @@ export interface ProactiveFollowUpStep {
   delayAfterPreviousMinutes?: number;
   scheduledAt?: number;
   messages: string[];
-  status: 'pending' | 'sent' | 'cancelled';
+  status: 'pending' | 'sent' | 'cancelled' | 'failed';
   executedAt?: number;
   messageIds?: string[];
   workTag?: string;
+  cancelReason?: string;
+  failureReason?: string;
 }
 
 export interface ProactiveStructuredApiResponse {
@@ -270,6 +272,13 @@ export interface ProactiveEpisode {
   answeredAt?: number;
   answeredByMessageId?: string;
   cancelReason?: string;
+  // Structured WAIT metadata (next re-evaluation only, never permanent block)
+  waitReason?: string;
+  waitCreatedAt?: number;
+  waitExpiresAt?: number;
+  waitEventId?: string;
+  // End reason for diagnostics
+  endReason?: string;
 }
 
 export interface ProactiveStructuredContextMessage {
@@ -675,14 +684,64 @@ export interface ApiLog {
   triggerType?: string;
 }
 
+export type ProactivePauseSource = 'USER_MANUAL' | 'USER_EXPLICIT' | 'AI_INFERRED';
+
 export interface ProactivePauseState {
   pausedUntil: number;
   reason: string;
+  source?: ProactivePauseSource;
+  characterId?: string; // undefined => global pause; set => per-character pause (typically AI_INFERRED)
   sourceMessageId?: string;
   sourceAiId?: string;
   createdAt: number;
+  effectiveAt?: number;
   updatedAt?: number;
+  expiresAt?: number;
+  allowDynamicReeval?: boolean;
+  version?: number;
+  clearedAt?: number;
   category?: 'work' | 'sleep' | 'meeting' | 'busy' | 'explicit_time' | 'ai_inferred' | 'manual';
+}
+
+export type ProactiveDormancyTier =
+  | 'manual_dormant'
+  | 'never_chatted'
+  | 'active'          // <= 24h since lastUserMsgAt
+  | 'reduced'         // > 24h and < 3d
+  | 'minimal_daily'   // >= 3d and < 7d (max 1 AI eval/day)
+  | 'dormant_7d';     // >= 7d since lastUserMsgAt
+
+export interface CharacterDormancyState {
+  characterId: string;
+  lastUserMsgAt: number;
+  manualDormant?: boolean;
+  manualDormantUpdatedAt?: number;
+  lastDailyEvalDate?: string; // YYYY-MM-DD for minimal_daily 1/day cap
+  lastMinimalEvalAt?: number;
+  tier?: ProactiveDormancyTier;
+  updatedAt: number;
+}
+
+export interface ProactiveStageTrace {
+  eventId: string;
+  triggerSource: string;
+  registeredAt?: number;
+  wokeAt: number;
+  evaluatedCharacterIds: string[];
+  selectedCharacterId?: string;
+  activePauseSource?: ProactivePauseSource | 'MASTER_DND' | 'NONE';
+  activePauseRemainingMs?: number;
+  gateResult: 'PASS' | 'BLOCK' | 'SKIP';
+  gateReason?: string;
+  apiCalled: boolean;
+  aiAction?: string;
+  generationOk?: boolean;
+  nativeSaveOk?: boolean;
+  dbSyncAckOk?: boolean;
+  notificationSubmitted?: boolean;
+  notificationOk?: boolean;
+  endReason: string;
+  nextEvalAt?: number;
 }
 
 export interface AppUsageDetail {
@@ -1075,11 +1134,21 @@ export interface ProactiveSettings {
   // Temporary Pause (DND)
   pausedUntil?: number;
   pauseReason?: string;
+  pauseSource?: ProactivePauseSource;
+  pauseVersion?: number;
 
   // App Usage Proactive Engagement
   appUsage?: {
     enabled: boolean;
   };
+
+  // Autonomous Free Chat (no external event strictly required)
+  autonomousChat?: {
+    enabled: boolean;
+  };
+
+  // Settings schema version for idempotent one-time migrations
+  schemaVersion?: number;
 }
 
 // ==================== 外部设备与智能中心系统 ====================

@@ -205,15 +205,51 @@ public class ProactiveBackgroundPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void peekPendingInbox(PluginCall call) {
+        try {
+            JSONObject payload = ProactiveBackgroundStore.peekPendingInbox(getContext().getApplicationContext());
+            JSObject ret = new JSObject();
+            ret.put("payloadJson", payload.toString());
+            call.resolve(ret);
+        } catch (Throwable t) {
+            Log.w(TAG, "peekPendingInbox error: " + t.getClass().getSimpleName());
+            call.reject("Failed to peek native proactive inbox");
+        }
+    }
+
+    @PluginMethod
+    public void ackPendingInbox(PluginCall call) {
+        try {
+            String ackJson = call.getString("ackJson", "{}");
+            JSONObject ack = new JSONObject(ackJson != null && !ackJson.trim().isEmpty() ? ackJson : "{}");
+            int removed = ProactiveBackgroundStore.ackPendingInbox(
+                getContext().getApplicationContext(),
+                ack.optJSONArray("messageIds"),
+                ack.optJSONArray("apiLogIds"),
+                ack.optJSONArray("activityLogIds"),
+                ack.optJSONArray("evalIds")
+            );
+            JSObject ret = new JSObject();
+            ret.put("acked", true);
+            ret.put("removedCount", removed);
+            call.resolve(ret);
+        } catch (Throwable t) {
+            Log.w(TAG, "ackPendingInbox error: " + t.getClass().getSimpleName());
+            call.reject("Failed to ACK native proactive inbox");
+        }
+    }
+
+    @PluginMethod
     public void drainPendingInbox(PluginCall call) {
         try {
-            JSONObject payload = ProactiveBackgroundStore.drainPendingInbox(getContext().getApplicationContext());
+            // Non-destructive: callers must call ackPendingInbox after persisting to IndexedDB!
+            JSONObject payload = ProactiveBackgroundStore.peekPendingInbox(getContext().getApplicationContext());
             JSObject ret = new JSObject();
             ret.put("payloadJson", payload.toString());
             call.resolve(ret);
         } catch (Throwable t) {
             Log.w(TAG, "drainPendingInbox error: " + t.getClass().getSimpleName());
-            call.reject("Failed to drain native proactive inbox");
+            call.reject("Failed to read native proactive inbox");
         }
     }
 
@@ -273,6 +309,7 @@ public class ProactiveBackgroundPlugin extends Plugin {
                 call.resolve(ret);
                 return;
             }
+            ProactiveBackgroundStore.setForegroundServiceEnabled(context, true);
             AiBackgroundEvaluationService.startService(context);
             JSObject ret = new JSObject();
             ret.put("running", true);
@@ -291,6 +328,7 @@ public class ProactiveBackgroundPlugin extends Plugin {
     public void stopBackgroundService(PluginCall call) {
         try {
             Context context = getContext().getApplicationContext();
+            ProactiveBackgroundStore.setForegroundServiceEnabled(context, false);
             AiBackgroundEvaluationService.stopService(context);
             JSObject ret = new JSObject();
             ret.put("running", false);

@@ -87,8 +87,8 @@ export class AgentExecutionStore {
   private persist(): void {
     if (typeof localStorage === 'undefined') return;
     try {
-      const trimmed = this.records.slice(-300); // Keep last 300 records
-      localStorage.setItem(EXECUTION_LOGS_KEY, JSON.stringify(trimmed));
+      this.records = this.records.slice(0, 300); // Keep newest 300 records
+      localStorage.setItem(EXECUTION_LOGS_KEY, JSON.stringify(this.records));
       this.listeners.forEach((fn) => fn());
     } catch (e) {
       console.warn('Failed to persist agent execution records:', e);

@@ -146,7 +146,7 @@ export interface InstalledAppsListResult {
 }
 
 export interface AndroidPermissionBridgePlugin {
-  requestSceneUnlock(options: {aiId: string; request: string}): Promise<{success:boolean}>;
+  requestSceneUnlock(options: {aiId: string; request: string}): Promise<{success: boolean; message?: string}>;
   setAiPermissionsPaused(options: {
     paused: boolean;
     reason?: string;
@@ -2151,6 +2151,37 @@ export class AndroidPermissionBridgeClient {
         activeCount: 0,
         monitorState: 'UNKNOWN',
         logs: [],
+      };
+    }
+  }
+
+  public async requestSceneUnlock(
+    aiId: string,
+    request: string
+  ): Promise<{ success: boolean; message?: string }> {
+    const guard = aiCapabilityGuard.canExecute('app_time_limit');
+    if (!guard.allowed) {
+      return {
+        success: false,
+        message: guard.reason || '已开启「今天别打扰我」，应用解锁审批已暂停',
+      };
+    }
+    if (!this.isNativeAndroid()) {
+      return {
+        success: false,
+        message: '当前为非 Android 原生环境，无法执行原生场景休息页解锁。',
+      };
+    }
+    try {
+      const res = await AndroidPermissionBridge.requestSceneUnlock({ aiId, request });
+      return {
+        success: Boolean(res?.success),
+        message: res?.message || (res?.success ? '已提交解锁审批请求' : '当前无匹配的锁定会话或解锁审批未通过'),
+      };
+    } catch (e: any) {
+      return {
+        success: false,
+        message: e?.message || '提交解锁审批请求失败',
       };
     }
   }
