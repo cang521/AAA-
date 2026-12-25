@@ -364,9 +364,34 @@ export async function executeAiReplyTask(
       }
     : permissions;
 
+  const sortedTurnUserMsgs = [...freshCurrentTurnUserMsgs].sort(
+    (a, b) => (a.sentAt || a.timestamp || 0) - (b.sentAt || b.timestamp || 0)
+  );
+  const currentTurnItems = sortedTurnUserMsgs
+    .map((m) => ({
+      id: m.id,
+      text: m.text || (m.imageDescription ? `[图片:${m.imageDescription}]` : ''),
+      sentAt: m.sentAt || m.timestamp || undefined,
+      timestamp: m.timestamp || m.sentAt || undefined,
+      virtualSentAt: m.virtualSentAt || undefined,
+    }))
+    .filter((m) => m.text || m.id);
+  const latestTurnUserTs =
+    currentTurnItems.length > 0
+      ? currentTurnItems[currentTurnItems.length - 1].sentAt ||
+        currentTurnItems[currentTurnItems.length - 1].timestamp
+      : undefined;
+  const firstTurnUserTs =
+    currentTurnItems.length > 0
+      ? currentTurnItems[0].sentAt || currentTurnItems[0].timestamp
+      : undefined;
+
   const baseChatPayload = {
     character: activeCharacter,
     userMessage: effectiveUserMessage,
+    userMessageTimestamp: latestTurnUserTs || Date.now(),
+    firstUserMessageTimestamp: firstTurnUserTs || latestTurnUserTs || Date.now(),
+    userMessageItems: currentTurnItems.length > 0 ? currentTurnItems : undefined,
     currentTurnMessageIds: task.currentTurnMessageIds,
     currentImageAnalysis: resolvedCurrentImageAnalysis,
     conversationHistory: contextProtection.rawMessages,

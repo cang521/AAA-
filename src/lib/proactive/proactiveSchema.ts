@@ -314,8 +314,9 @@ export function validateAndNormalizeProactiveResponse(
   }
 
   const pauseProactiveMinutes = clampAiPauseMinutes(obj.pauseProactiveMinutes);
-  const followUpAt = parseFollowUpAtMs(obj.followUpAt, nowMs);
-  const followUpPlan = action === 'send' ? normalizeFollowUpPlan(obj.followUpPlan) : [];
+  const followUpAt = parseFollowUpAtMs(obj.followUpAt ?? obj.nextCheckAt, nowMs);
+  // Pre-generated future follow-up message bodies are deprecated; only schedule re-evaluation metadata (`followUpAt`).
+  const followUpPlan: ProactiveFollowUpStep[] = [];
 
   let eventStatus: ProactiveEventStatus;
   if (
@@ -324,7 +325,7 @@ export function validateAndNormalizeProactiveResponse(
   ) {
     eventStatus = obj.eventStatus.trim() as ProactiveEventStatus;
   } else if (action === 'send') {
-    eventStatus = followUpPlan.length > 0 ? 'waiting_for_user' : 'completed';
+    eventStatus = followUpAt ? 'waiting_for_user' : 'completed';
   } else if (action === 'defer' || action === 'review_later') {
     eventStatus = followUpAt ? 'scheduled' : 'waiting_for_user';
   } else if (action === 'skip') {

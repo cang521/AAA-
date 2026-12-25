@@ -8,7 +8,11 @@ import {
   ProactivePauseState,
 } from '../../types';
 import { clampAiPauseMinutes } from './proactiveSchema';
-import { parseUserBusyPauseIntent, isExplicitUserFreeIntent } from './proactiveBusyParser';
+import {
+  parseUserBusyPauseIntent,
+  isExplicitUserFreeIntent,
+  isExplicitGlobalFreeIntent,
+} from './proactiveBusyParser';
 import { recordRealUserMessageForDormancy } from './proactiveDormancy';
 import { updateOngoingTopicsFromUserMessage } from './ongoingTopicsStore';
 export type { ProactiveSettings, ProactivePauseState };
@@ -1313,11 +1317,18 @@ export function settleActiveEpisodeByUserMessage(
   // Parse ONLY unambiguous explicit user DND commands or explicit free intents (never bare keywords!).
   // Contextual busy/sleep inference is handled by the normal chat AI's structured response (AI_INFERRED per-char).
   if (typeof userText === 'string' && userText.trim().length > 0) {
-    if (isExplicitUserFreeIntent(userText)) {
+    if (isExplicitGlobalFreeIntent(userText)) {
       clearCharacterAiInferredPause(characterId);
       const activeGlobal = getActiveProactivePauseState(timestamp);
       if (!activeGlobal || activeGlobal.source !== 'USER_MANUAL') {
         clearTemporaryPause(timestamp);
+      }
+    } else if (isExplicitUserFreeIntent(userText)) {
+      // Casual "我忙完了" / "不忙了" / "睡醒了" in one chat MUST ONLY clear THAT character's AI_INFERRED pause!
+      // Never wipe global or other characters' pauses!
+      clearCharacterAiInferredPause(characterId);
+      if (settled) {
+        notifyProactiveStateMutated();
       }
     } else {
       const busyIntent = parseUserBusyPauseIntent(userText, timestamp);

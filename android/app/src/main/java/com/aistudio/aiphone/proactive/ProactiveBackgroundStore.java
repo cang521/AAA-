@@ -401,6 +401,7 @@ public final class ProactiveBackgroundStore {
                     editor.putString(KEY_NATIVE_RUNTIME, incoming.optJSONObject("runtimeState").toString());
                 }
                 editor.commit();
+                syncMemoryIndicesFromSnapshot(context, incoming);
             } catch (Exception e) {
                 Log.w(TAG, "saveStateSnapshot parse error: " + e.getClass().getSimpleName());
             }
@@ -1333,22 +1334,84 @@ public final class ProactiveBackgroundStore {
         }
     }
 
+    /** Check whether OS-level foreground app sensing permission (Accessibility or UsageStats) is granted. */
+    private static boolean hasSystemAppSensingGrant(Context context) {
+        if (context == null) return false;
+        try {
+            if (com.aistudio.aiphone.services.AiAccessibilityService.getInstance() != null) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            android.app.AppOpsManager appOps = (android.app.AppOpsManager) context.getSystemService(Context.APP_OPS_SERVICE);
+            if (appOps != null) {
+                int mode;
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    mode = appOps.unsafeCheckOpNoThrow(
+                        android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                        android.os.Process.myUid(),
+                        context.getPackageName()
+                    );
+                } else {
+                    mode = appOps.checkOpNoThrow(
+                        android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                        android.os.Process.myUid(),
+                        context.getPackageName()
+                    );
+                }
+                return mode == android.app.AppOpsManager.MODE_ALLOWED;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /** Re-verify full app-detail sensing gate for a specific package (default DENY). */
+    private static boolean canSensePackageDetail(Context context, String pkg) {
+        if (context == null || pkg == null || pkg.trim().isEmpty()) return false;
+        try {
+            if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) return false;
+            if (!com.aistudio.aiphone.applock.AppLockStore.isMonitoringEnabled(context)) return false;
+            if (!hasSystemAppSensingGrant(context)) return false;
+            java.util.Set<String> allowSet = com.aistudio.aiphone.applock.AppLockStore.getMonitoredPackagesSet(context);
+            // Default DENY: empty monitored list MUST NOT permit all apps!
+            if (allowSet == null || allowSet.isEmpty() || !allowSet.contains(pkg)) return false;
+            return com.aistudio.aiphone.applock.SceneSession.rule(context, pkg).optBoolean("allowSense", false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /** Event-driven recorder called from ACTION_SCREEN_OFF / ACTION_SCREEN_ON / ACTION_USER_PRESENT. */
     public static void recordDeviceScreenEvent(Context context, String action, long nowMs) {
         if (context == null || action == null) return;
+        boolean paused = false;
+        try {
+            paused = com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context);
+        } catch (Throwable ignored) {
+        }
         synchronized (LOCK) {
             try {
                 SharedPreferences sp = prefs(context);
                 JSONObject st = loadRawDeviceLifeStateLocked(sp);
                 if (android.content.Intent.ACTION_SCREEN_OFF.equals(action)) {
-                    // Record previous foreground session duration before clearing
+                    // Record previous foreground session duration only if still allowed
                     String curPkg = st.optString("currentAppPackage", "");
                     long curStart = st.optLong("currentAppEnteredAt", 0L);
-                    if (!curPkg.isEmpty() && curStart > 0L && nowMs > curStart) {
-                        int prevMin = (int) Math.max(0L, (nowMs - curStart) / 60_000L);
-                        st.put("previousAppPackage", curPkg);
-                        st.put("previousAppCategory", st.optString("currentAppCategory", classifyAppCategory(curPkg)));
-                        st.put("previousSessionMinutes", prevMin);
+                    if (!paused && !curPkg.isEmpty() && canSensePackageDetail(context, curPkg)) {
+                        if (curStart > 0L && nowMs > curStart) {
+                            int prevMin = (int) Math.max(0L, (nowMs - curStart) / 60_000L);
+                            st.put("previousAppPackage", curPkg);
+                            st.put("previousAppCategory", st.optString("currentAppCategory", classifyAppCategory(curPkg)));
+                            st.put("previousSessionMinutes", prevMin);
+                        }
+                    } else if (paused || (!curPkg.isEmpty() && !canSensePackageDetail(context, curPkg))) {
+                        st.remove("currentAppPackage");
+                        st.put("currentAppCategory", "none");
+                        st.remove("previousAppPackage");
+                        st.put("previousAppCategory", "none");
+                        st.put("previousSessionMinutes", 0);
                     }
                     st.put("screenOn", false);
                     st.put("unlocked", false);
@@ -1357,10 +1420,12 @@ public final class ProactiveBackgroundStore {
                     st.put("activeSessionStartedAt", 0L);
                     st.put("currentAppEnteredAt", 0L);
                 } else if (android.content.Intent.ACTION_SCREEN_ON.equals(action)) {
+                    if (paused) return;
                     st.put("screenOn", true);
                     st.put("lastScreenOnAt", nowMs);
                     // Do NOT assume unlocked on SCREEN_ON alone (brief time check stays locked)
                 } else if (android.content.Intent.ACTION_USER_PRESENT.equals(action)) {
+                    if (paused) return;
                     st.put("screenOn", true);
                     st.put("unlocked", true);
                     st.put("lastUnlockAt", nowMs);
@@ -1374,7 +1439,10 @@ public final class ProactiveBackgroundStore {
         }
     }
 
-    /** Event-driven recorder called on foreground package change (respects global pause). */
+    /**
+     * Event-driven recorder called on foreground package change (respects global pause & strict default-deny app sensing).
+     * Basic screen/unlock active state is tracked independently of AppLock; package/category details require full permission chain.
+     */
     public static void recordForegroundTransition(Context context, String packageName, boolean interactiveUnlocked, long nowMs) {
         if (context == null) return;
         if (com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context)) {
@@ -1396,23 +1464,13 @@ public final class ProactiveBackgroundStore {
                     st.put("activeSessionStartedAt", nowMs);
                 }
                 String prevPkg = st.optString("currentAppPackage", "");
-                boolean canRecordAppDetail = true;
-                try {
-                    if (com.aistudio.aiphone.applock.AppLockStore.isMonitoringEnabled(context)) {
-                        java.util.Set<String> allowSet = com.aistudio.aiphone.applock.AppLockStore.getMonitoredPackagesSet(context);
-                        if (allowSet != null && !allowSet.isEmpty()) {
-                            canRecordAppDetail = !pkg.isEmpty() && allowSet.contains(pkg);
-                        }
-                    } else {
-                        canRecordAppDetail = false;
-                    }
-                } catch (Throwable ignored) {
-                    canRecordAppDetail = false;
-                }
+                // Default DENY: require monitoring enabled + non-paused + OS grant + non-empty allowlist + scene allowSense
+                boolean canRecordAppDetail = canSensePackageDetail(context, pkg);
 
                 if (!canRecordAppDetail) {
-                    // Unmonitored app or monitoring disabled: flush previous monitored session without storing unmonitored package details
-                    if (!prevPkg.isEmpty()) {
+                    // Unmonitored app or permission revoked: clear stale current details; keep previous ONLY if previous is still permitted
+                    boolean prevStillPermitted = !prevPkg.isEmpty() && canSensePackageDetail(context, prevPkg);
+                    if (prevStillPermitted) {
                         long enteredAt = st.optLong("currentAppEnteredAt", 0L);
                         if (enteredAt > 0L && nowMs > enteredAt) {
                             int prevMinutes = (int) Math.max(0L, (nowMs - enteredAt) / 60_000L);
@@ -1420,17 +1478,26 @@ public final class ProactiveBackgroundStore {
                             st.put("previousAppCategory", st.optString("currentAppCategory", classifyAppCategory(prevPkg)));
                             st.put("previousSessionMinutes", prevMinutes);
                         }
-                        st.remove("currentAppPackage");
-                        st.put("currentAppCategory", "none");
-                        st.put("currentAppEnteredAt", 0L);
+                    } else if (!prevPkg.isEmpty()) {
+                        st.remove("previousAppPackage");
+                        st.put("previousAppCategory", "none");
+                        st.put("previousSessionMinutes", 0);
                     }
-                } else if (!pkg.isEmpty() && !pkg.equals(prevPkg)) {
+                    st.remove("currentAppPackage");
+                    st.put("currentAppCategory", "none");
+                    st.put("currentAppEnteredAt", 0L);
+                } else if (!pkg.equals(prevPkg)) {
+                    boolean prevStillPermitted = !prevPkg.isEmpty() && canSensePackageDetail(context, prevPkg);
                     long enteredAt = st.optLong("currentAppEnteredAt", 0L);
-                    if (!prevPkg.isEmpty() && enteredAt > 0L && nowMs > enteredAt) {
+                    if (prevStillPermitted && enteredAt > 0L && nowMs > enteredAt) {
                         int prevMinutes = (int) Math.max(0L, (nowMs - enteredAt) / 60_000L);
                         st.put("previousAppPackage", prevPkg);
                         st.put("previousAppCategory", st.optString("currentAppCategory", classifyAppCategory(prevPkg)));
                         st.put("previousSessionMinutes", prevMinutes);
+                    } else if (!prevStillPermitted) {
+                        st.remove("previousAppPackage");
+                        st.put("previousAppCategory", "none");
+                        st.put("previousSessionMinutes", 0);
                     }
                     st.put("currentAppPackage", pkg);
                     st.put("currentAppCategory", classifyAppCategory(pkg));
@@ -1446,13 +1513,28 @@ public final class ProactiveBackgroundStore {
 
     /**
      * Build a real device life state snapshot without fake defaults.
-     * Unavailable timestamps are omitted / -1; screenOn & unlocked are queried live from OS services.
+     * Re-checks permissions live on read so revoked monitoring / allowlist / scene rules never leak stale app details!
+     * Basic screenOn/unlocked state is separated from app-detail sensing (`appDetailAllowed`).
      */
     public static JSONObject getDeviceLifeState(Context context, long nowMs) {
         JSONObject out = new JSONObject();
         if (context == null) return out;
         try {
             out.put("nowMs", nowMs);
+            boolean paused = false;
+            try {
+                paused = com.aistudio.aiphone.guard.AiCapabilityGuard.isPaused(context);
+            } catch (Throwable ignored) {
+            }
+            if (paused) {
+                out.put("pausedByUser", true);
+                out.put("appDetailAllowed", false);
+                out.put("continuousActiveMinutes", 0L);
+                out.put("currentAppDurationMinutes", 0L);
+                out.put("hasLiveScreenState", false);
+                return out;
+            }
+
             boolean hasLiveScreenState = false;
             boolean screenOn = false;
             boolean unlocked = false;
@@ -1484,38 +1566,294 @@ public final class ProactiveBackgroundStore {
             long lastUnlockAt = st.optLong("lastUnlockAt", 0L);
             long lastScreenOnAt = st.optLong("lastScreenOnAt", 0L);
             long lastScreenOffAt = st.optLong("lastScreenOffAt", 0L);
+            long activeStart = st.optLong("activeSessionStartedAt", 0L);
             if (lastLockAt > 0L) out.put("lastLockAt", lastLockAt);
             if (lastUnlockAt > 0L) out.put("lastUnlockAt", lastUnlockAt);
             if (lastScreenOnAt > 0L) out.put("lastScreenOnAt", lastScreenOnAt);
             if (lastScreenOffAt > 0L) out.put("lastScreenOffAt", lastScreenOffAt);
+            if (activeStart > 0L) out.put("activeSessionStartedAt", activeStart);
 
-            String curPkg = st.optString("currentAppPackage", "");
-            String prevPkg = st.optString("previousAppPackage", "");
-            if (!curPkg.isEmpty()) {
-                out.put("currentAppPackage", curPkg);
-                out.put("currentAppCategory", st.optString("currentAppCategory", classifyAppCategory(curPkg)));
+            // Re-check app-detail permission live before exposing ANY package or category
+            boolean globalAppDetailPermitted = false;
+            try {
+                java.util.Set<String> allowSet = com.aistudio.aiphone.applock.AppLockStore.getMonitoredPackagesSet(context);
+                globalAppDetailPermitted = com.aistudio.aiphone.applock.AppLockStore.isMonitoringEnabled(context)
+                    && hasSystemAppSensingGrant(context)
+                    && allowSet != null && !allowSet.isEmpty();
+            } catch (Throwable ignored) {
+                globalAppDetailPermitted = false;
             }
-            if (!prevPkg.isEmpty()) {
-                out.put("previousAppPackage", prevPkg);
-                out.put("previousAppCategory", st.optString("previousAppCategory", classifyAppCategory(prevPkg)));
-                out.put("previousSessionMinutes", st.optInt("previousSessionMinutes", 0));
+            out.put("appDetailAllowed", globalAppDetailPermitted);
+
+            long currentAppDurationMins = 0L;
+            if (globalAppDetailPermitted) {
+                String curPkg = st.optString("currentAppPackage", "");
+                String prevPkg = st.optString("previousAppPackage", "");
+                if (!curPkg.isEmpty() && canSensePackageDetail(context, curPkg)) {
+                    out.put("currentAppPackage", curPkg);
+                    out.put("currentAppCategory", st.optString("currentAppCategory", classifyAppCategory(curPkg)));
+                    if ((!hasLiveScreenState || unlocked) && st.optLong("currentAppEnteredAt", 0L) > 0L && nowMs > st.optLong("currentAppEnteredAt", 0L)) {
+                        currentAppDurationMins = (nowMs - st.optLong("currentAppEnteredAt", 0L)) / 60_000L;
+                    }
+                }
+                if (!prevPkg.isEmpty() && canSensePackageDetail(context, prevPkg)) {
+                    out.put("previousAppPackage", prevPkg);
+                    out.put("previousAppCategory", st.optString("previousAppCategory", classifyAppCategory(prevPkg)));
+                    out.put("previousSessionMinutes", st.optInt("previousSessionMinutes", 0));
+                }
             }
 
-            long activeStart = st.optLong("activeSessionStartedAt", 0L);
             long continuousMins = 0L;
             if ((!hasLiveScreenState || unlocked) && activeStart > 0L && nowMs > activeStart) {
                 continuousMins = (nowMs - activeStart) / 60_000L;
             }
             out.put("continuousActiveMinutes", continuousMins);
-            out.put("currentAppDurationMinutes",
-                (!hasLiveScreenState || unlocked) && st.optLong("currentAppEnteredAt", 0L) > 0L && nowMs > st.optLong("currentAppEnteredAt", 0L)
-                    ? (nowMs - st.optLong("currentAppEnteredAt", 0L)) / 60_000L
-                    : 0L);
+            out.put("currentAppDurationMinutes", currentAppDurationMins);
             out.put("hasLiveScreenState", hasLiveScreenState);
             out.put("updatedAt", st.optLong("updatedAt", 0L));
         } catch (Exception e) {
             Log.w(TAG, "getDeviceLifeState failed: " + e.getClass().getSimpleName());
         }
         return out;
+    }
+
+    // ==================== Module 08 & 09: On-Demand Local Memory Index & Native Topic Review ====================
+
+    private static java.io.File getMemoryIndexDir(Context context) {
+        java.io.File dir = new java.io.File(context.getApplicationContext().getFilesDir(), "proactive_memory_index_v1");
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    private static String safeFileToken(String aiId) {
+        return aiId.replaceAll("[^a-zA-Z0-9_-]", "_");
+    }
+
+    /**
+     * Persist compact per-character memory index files (strictly isolated by characterId).
+     * Immediately deletes index files for revoked (context_care=DENY) or deleted characters.
+     */
+    public static void syncMemoryIndicesFromSnapshot(Context context, JSONObject snapshot) {
+        if (context == null || snapshot == null) return;
+        try {
+            java.io.File dir = getMemoryIndexDir(context);
+            Set<String> validFiles = new HashSet<>();
+            JSONArray chars = snapshot.optJSONArray("characters");
+            if (chars != null) {
+                for (int i = 0; i < chars.length(); i++) {
+                    JSONObject ch = chars.optJSONObject(i);
+                    if (ch == null) continue;
+                    String aiId = ch.optString("id", "").trim();
+                    if (aiId.isEmpty()) continue;
+                    String fileName = safeFileToken(aiId) + ".json";
+                    java.io.File idxFile = new java.io.File(dir, fileName);
+                    if (ch.optBoolean("memoryIndexRevoked", false)) {
+                        if (idxFile.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            idxFile.delete();
+                        }
+                        continue;
+                    }
+                    validFiles.add(fileName);
+                    JSONArray idxArr = ch.optJSONArray("memoryIndex");
+                    if (idxArr != null) {
+                        java.io.FileOutputStream fos = null;
+                        try {
+                            fos = new java.io.FileOutputStream(idxFile);
+                            fos.write(idxArr.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                            fos.flush();
+                        } finally {
+                            if (fos != null) {
+                                try { fos.close(); } catch (Exception ignored) {}
+                            }
+                        }
+                    }
+                }
+            }
+            // Purge orphaned index files belonging to deleted or revoked characters
+            java.io.File[] existing = dir.listFiles();
+            if (existing != null) {
+                for (java.io.File f : existing) {
+                    if (f != null && f.isFile() && f.getName().endsWith(".json") && !validFiles.contains(f.getName())) {
+                        //noinspection ResultOfMethodCallIgnored
+                        f.delete();
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "syncMemoryIndicesFromSnapshot failed: " + t.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * Real on-demand local memory retrieval for Android background execution (works without WebView!).
+     * Never accesses another character's index file; returns empty when contextCareAllowed is false.
+     */
+    public static JSONObject searchMemoryIndexForCharacter(
+        Context context,
+        String aiId,
+        String queryText,
+        int maxResults,
+        boolean contextCareAllowed
+    ) {
+        JSONObject res = new JSONObject();
+        JSONArray results = new JSONArray();
+        JSONArray sources = new JSONArray();
+        JSONArray failedSources = new JSONArray();
+        int searchedCount = 0;
+        try {
+            res.put("results", results);
+            res.put("sources", sources);
+            res.put("failedSources", failedSources);
+            res.put("hitCount", 0);
+            res.put("searchedCount", 0);
+            if (context == null || aiId == null || aiId.trim().isEmpty() || !contextCareAllowed) {
+                return res;
+            }
+            java.io.File idxFile = new java.io.File(getMemoryIndexDir(context), safeFileToken(aiId.trim()) + ".json");
+            if (!idxFile.exists()) {
+                return res;
+            }
+            StringBuilder sb = new StringBuilder();
+            java.io.BufferedReader br = null;
+            try {
+                br = new java.io.BufferedReader(new java.io.InputStreamReader(
+                    new java.io.FileInputStream(idxFile), java.nio.charset.StandardCharsets.UTF_8));
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line);
+                }
+            } finally {
+                if (br != null) {
+                    try { br.close(); } catch (Exception ignored) {}
+                }
+            }
+            JSONArray entries = new JSONArray(sb.toString());
+            searchedCount = entries.length();
+            res.put("searchedCount", searchedCount);
+
+            // Tokenize query into CJK bigrams + alphanumeric tokens
+            String cleanQ = (queryText != null ? queryText : "").toLowerCase(java.util.Locale.US)
+                .replaceAll("[^\\u4e00-\\u9fa5a-z0-9]", " ").trim();
+            Set<String> tokens = new HashSet<>();
+            for (String part : cleanQ.split("\\s+")) {
+                if (part.length() >= 2) {
+                    if (part.length() <= 4) {
+                        tokens.add(part);
+                    } else {
+                        for (int k = 0; k <= part.length() - 2 && tokens.size() < 24; k++) {
+                            tokens.add(part.substring(k, k + 2));
+                        }
+                    }
+                }
+            }
+            if (tokens.isEmpty()) return res;
+
+            java.util.List<JSONObject> scored = new java.util.ArrayList<>();
+            for (int i = 0; i < entries.length(); i++) {
+                JSONObject e = entries.optJSONObject(i);
+                if (e == null) continue;
+                String text = e.optString("text", "").trim();
+                if (text.isEmpty()) continue;
+                String lower = text.toLowerCase(java.util.Locale.US);
+                int score = 0;
+                for (String tk : tokens) {
+                    if (lower.contains(tk)) score += tk.length() >= 3 ? 3 : 2;
+                }
+                if (score <= 0) continue;
+                String src = e.optString("source", "chat_history");
+                if ("memory_vault".equals(src) || "long_term_memory".equals(src) || "offline_session".equals(src)) {
+                    score += 1;
+                }
+                JSONObject item = new JSONObject(e.toString());
+                item.put("_score", score);
+                scored.add(item);
+            }
+            java.util.Collections.sort(scored, (a, b) -> Integer.compare(b.optInt("_score", 0), a.optInt("_score", 0)));
+
+            Set<String> hitSourceSet = new HashSet<>();
+            int limit = Math.max(1, Math.min(12, maxResults));
+            for (int i = 0; i < scored.size() && i < limit; i++) {
+                JSONObject item = scored.get(i);
+                item.remove("_score");
+                results.put(item);
+                hitSourceSet.add(item.optString("source", "chat_history"));
+            }
+            for (String s : hitSourceSet) sources.put(s);
+            res.put("hitCount", results.length());
+        } catch (Throwable t) {
+            failedSources.put("native_memory_index");
+            Log.w(TAG, "searchMemoryIndexForCharacter failed: " + t.getClass().getSimpleName());
+        }
+        return res;
+    }
+
+    /**
+     * Independent Android native update for ongoingTopics (never suppresses whole character on 1 unreplied message!).
+     * outcome: "prompted" | "closed" | "cancelled"
+     */
+    public static void updateNativeOngoingTopic(
+        Context context,
+        String aiId,
+        String topicTitleOrId,
+        String outcome,
+        long nowMs
+    ) {
+        if (context == null || aiId == null || aiId.isEmpty() || topicTitleOrId == null || topicTitleOrId.trim().isEmpty()) {
+            return;
+        }
+        synchronized (LOCK) {
+            try {
+                SharedPreferences sp = prefs(context);
+                String raw = sp.getString(KEY_STATE_SNAPSHOT, null);
+                if (raw == null || raw.trim().isEmpty()) return;
+                JSONObject snap = new JSONObject(raw);
+                JSONArray chars = snap.optJSONArray("characters");
+                if (chars == null) return;
+                String target = topicTitleOrId.trim().toLowerCase(java.util.Locale.US);
+                boolean modified = false;
+                for (int i = 0; i < chars.length(); i++) {
+                    JSONObject ch = chars.optJSONObject(i);
+                    if (ch == null || !aiId.equals(ch.optString("id", ""))) continue;
+                    JSONArray topics = ch.optJSONArray("ongoingTopics");
+                    if (topics == null) break;
+                    for (int j = 0; j < topics.length(); j++) {
+                        JSONObject tp = topics.optJSONObject(j);
+                        if (tp == null) continue;
+                        String tid = tp.optString("topicId", "").trim().toLowerCase(java.util.Locale.US);
+                        String title = tp.optString("title", "").trim().toLowerCase(java.util.Locale.US);
+                        if (tid.equals(target) || title.equals(target) || (target.length() >= 2 && title.contains(target))) {
+                            if ("closed".equals(outcome) || "cancelled".equals(outcome)) {
+                                tp.put("status", "cancelled".equals(outcome) ? "cancelled" : "completed");
+                                tp.put("suppressedByIgnore", true);
+                            } else if ("prompted".equals(outcome)) {
+                                int unreplied = tp.optInt("unrepliedCount", 0) + 1;
+                                tp.put("unrepliedCount", unreplied);
+                                // Single unreplied greeting (==1) does NOT suppress; repeated ignore (>=2) lowers ONLY this topic
+                                if (unreplied >= 2) {
+                                    tp.put("priority", "low");
+                                    tp.put("suppressedByIgnore", true);
+                                }
+                            }
+                            tp.put("updatedAt", nowMs);
+                            topics.put(j, tp);
+                            modified = true;
+                        }
+                    }
+                    ch.put("ongoingTopics", topics);
+                    chars.put(i, ch);
+                    break;
+                }
+                if (modified) {
+                    snap.put("characters", chars);
+                    sp.edit().putString(KEY_STATE_SNAPSHOT, snap.toString()).commit();
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "updateNativeOngoingTopic failed: " + t.getClass().getSimpleName());
+            }
+        }
     }
 }

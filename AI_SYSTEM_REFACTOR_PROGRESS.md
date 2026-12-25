@@ -1,64 +1,87 @@
-# AI 小手机系统专项重构与功能补全进度文档
+# AI 小手机系统专项重构与功能补全进度文档（第217版专项修复后）
 
 更新时间：2026-12-24  
-任务范围：Modules 01–10 增量重构（React/TS、Capacitor、Android Java、`server.ts`、本地存储）
+任务范围：第217版专项修复（M01–M10 实际运行链路补全与 BUG 修复）
+
+> **诚实状态说明**：本表严格区分 ①代码已编写、②正式调用链已接入、③单元测试已通过、④集成/回归测试已通过、⑤Android APK 构建已通过、⑥真机已验证。当前环境**无本地 JDK/Gradle 且无真机连接**，因此所有 Android 原生代码均标注为**待 GitHub Actions APK 构建 / 待真机验证**，**不虚报 100% 完成**。
 
 ---
 
-## 一、模块完成状态总览
+## 一、十个模块完成度对比（修复前 → 修复后）
 
-| 模块 | 内容 | 代码状态 | 涉及主要文件 | 自动化验证 | 真机验证 |
-|---|---|---|---|---|---|
-| M01 | 真实生活状态感知与 Android 原生联动 | 已完成 | `ProactiveBackgroundStore.java`, `NativeAppLimitMonitor.java`, `ProactiveBackgroundPlugin.java`, `proactiveLifeSignals.ts`, `proactiveNativeBridge.ts`, `proactiveEngine.ts`, `ProactiveNativeExecutor.java` | 已覆盖（S01–S03） | 待真机验证 |
-| M02 | 免打扰来源区分、结构化判断与恢复 | 已完成 | `AiReplyExecutor.ts`, `turnMetaHelpers.ts`, `server.ts`, `proactiveBusyParser.ts`, `proactiveStore.ts` | 已覆盖（S04–S05） | 待真机验证 |
-| M03 | WAIT 语义与追问残留清理 | 已完成 | `ProactiveNativeExecutor.java`, `ProactiveFollowUpWorker.java`, `proactiveSchema.ts`, `proactiveStore.ts` | 已覆盖（S06–S07） | 待真机验证 |
-| M04 | 前后端与原生 API 配置统一 | 已完成 | `apiCapabilities.ts`, `proactiveNativeBridge.ts`, `ProactiveNativeExecutor.java` | 已覆盖（S08–S09） | 待真机验证 |
-| M05 | 原生 AI 模式与角色扮演模式分离 | 已完成 | `types.ts`, `characterIdentity.ts`, `server.ts`, `proactiveNativeBridge.ts`, `ProactiveNativeExecutor.java`, `WeChatApp.tsx`, `CustomAiCreatorModal.tsx` | 已覆盖（S10–S11） | 待真机验证 |
-| M06 | 消息双时间戳与独立时间感知 | 已完成 | `types.ts`, `characterTimePerception.ts`, `server.ts`, `AiReplyExecutor.ts`, `WeChatApp.tsx`, `proactiveNativeBridge.ts`, `ProactiveNativeExecutor.java` | 已覆盖（S12–S15） | 待真机验证 |
-| M07 | 单角色独立消息发送模式（分段/整体） | 已完成 | `types.ts`, `wechatMultiBubble.ts`, `AiReplyExecutor.ts`, `ChatMessageBridge.ts`, `WeChatApp.tsx`, `proactiveNativeBridge.ts` | 已覆盖（S16–S17） | 待真机验证 |
-| M08 | 主动消息统一跨源记忆检索与上下文连续性 | 已完成 | `UnifiedMemoryRetriever.ts`, `proactiveEngine.ts`, `server.ts`, `proactiveNativeBridge.ts` | 已覆盖（S18–S19） | 待真机验证 |
-| M09 | 主动消息复盘、`OngoingTopic` 有效性及多事件关联 | 已完成 | `types.ts`, `ongoingTopicsStore.ts`, `proactiveStore.ts`, `proactiveEngine.ts`, `proactiveNativeBridge.ts`, `ProactiveNativeExecutor.java`, `server.ts` | 已覆盖（S20–S24） | 待真机验证 |
-| M10 | 主动介入模式（`SEND`/`WAIT`/`SKIP`/`CLOSE`/`REVIEW_LATER`）、反馈与克制 | 已完成 | `types.ts`, `proactiveSchema.ts`, `ongoingTopicsStore.ts`, `proactiveEngine.ts`, `server.ts` | 已覆盖（S06–S07, S20–S24） | 待真机验证 |
-
----
-
-## 二、核心根因修复与真实调用链
-
-1. **M01 真实生活状态**：移除前端硬编码 `unlocked: true`；在 Android `ProactiveBackgroundStore` 中通过 `PowerManager.isInteractive()` 与 `KeyguardManager.isKeyguardLocked()` 采集真实状态，并受 `AiCapabilityGuard.isPaused` 与 `AppLockStore.isMonitoringEnabled` / `getMonitoredPackagesSet` 双重门控，未授权监控应用绝不记录包名与分类；`sleep_reeval`、`possible_wake_up`、`leisure_session_long` 均要求明确 `unlocked === true`。
-2. **M02 免打扰来源与恢复**：取消将模型返回的大时长误升格为 `USER_EXPLICIT` 的逻辑，AI 推断暂停统一使用 `AI_INFERRED`（15–1440 分钟，按角色隔离），不得覆盖或延长用户手动/明确约定；7 类日常陈述/疑问句（如“我今天上班”“我好困”“你怎么还没有睡觉？”）全部不误触发免打扰；`turnMetaHelpers.ts` 与 `server.ts` 支持结构化 `pauseDecision`。
-3. **M03 WAIT 与追问残留**：全局暂停生效时，`ProactiveNativeExecutor.java` 与 `ProactiveFollowUpWorker.java` 统一调用 `cancelFollowUpStepOnGlobalPause`，避免挂起步骤卡死；`proactiveSchema.ts` 强制非 `send` 决策清空 `messages` 与 `followUpPlan`。
-4. **M04 API 配置统一**：`resolveTextGenerationConfig` 统一按“角色 `modelConfig` → `textApiConfig` → 全局 `apiConfig`”解析模型、`temperature`、`maxTokens`；`proactiveNativeBridge.ts` 同步完整配置；`ProactiveNativeExecutor.java` 移除硬编码 `gemini-2.5-flash` 回退，缺失模型或密钥时返回明确错误类型。
-5. **M05 身份模式分离**：新增 `native_ai` 与 `roleplay`，新建角色留空人设默认 `native_ai`；`WeChatApp.tsx`「AI 人设与记忆管理」提供独立切换并同步到 `server.ts` 与 Android 原生。
-6. **M06 双时间戳与独立时间感知**：AI 消息写入 `sentAt` / `generatedAt` / 可选 `virtualSentAt`；支持 `realtime`（自主感知）、`custom`（独立虚拟时间、自动流逝、流速、暂停、手动推进 +1 小时/+1 天）、`disabled`（隐藏真实时间与消息时间戳）；数据库真实时间戳永不被虚拟时间覆盖。
-7. **M07 单角色发送模式**：`WeChatApp.tsx` 将原全局连发开关升级为按角色保存的「消息发送方式（分段发送 / 整体发送）」，`AiReplyExecutor.ts`、`ChatMessageBridge.ts` 与 `WeChatApp.tsx` 回退发送器统一走 `applyCharacterReplyMode`。
-8. **M08 统一跨源记忆检索**：直接复用并增强 `UnifiedMemoryRetriever.ts`（新增 `provenance`、`sources`、`failedSources`、授权生活事件/约定/持续话题检索与严格角色隔离），通过 `buildProactiveMemoryContext` 接入 `proactiveEngine.ts`；当 `context_care=DENY` 时严格屏蔽全部记忆源。
-9. **M09 `OngoingTopic` 与多事件关联**：新增 `ongoingTopicsStore.ts`，维护 `active/completed/cancelled/expired/uncertain` 生命周期；用户完成计划后自动标记 `completed` 并停止重复追问，明确拒绝标记 `cancelled`，重新提起自动恢复；支持多事件关键词关联；休眠角色返回空候选列表（0 额外模型调用）；同步活跃话题至 Android 原生。
-10. **M10 介入模式与克制反馈**：扩展 `proactiveSchema.ts` 支持 `SEND` / `WAIT` / `SKIP` / `CLOSE` / `REVIEW_LATER`（`skip` / `review_later` 不关闭有效话题且不保存未来消息正文）；单次未回复问候不会降低角色活跃度，仅连续 2 次及以上未回复才降低**该话题**优先级。
+| 模块 | 修复前 | 修复后（含未验证扣减） | ①代码编写 | ②正式调用链 | ③单元测试 | ④回归测试 | ⑤APK构建 | ⑥真机验证 |
+|---|---:|---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| M01 真实生活状态感知与权限防泄漏 | ~55% | **~82%** | 已完成 | 已接入 | 已通过 | 源码守卫通过 | 待构建 | 待真机 |
+| M02 免打扰来源、跨角色隔离与睡眠复核 | ~50% | **~85%** | 已完成 | 已接入 | 已通过 | R01–R03 通过 | 待构建 | 待真机 |
+| M03 WAIT/SKIP/REVIEW_LATER 与取消预生成追问 | ~45% | **~85%** | 已完成 | 已接入 | 已通过 | R04–R05/R08 通过 | 待构建 | 待真机 |
+| M04 前后端与原生 API 配置统一 | ~80% | **~85%** | 已完成 | 已接入 | 已通过 | S08–S09 通过 | 待构建 | 待真机 |
+| M05 原生 AI 模式与角色扮演模式分离 | ~85% | **~88%** | 已完成 | 已接入 | 已通过 | S10–S11 + 提示词审计 | 待构建 | 待真机 |
+| M06 消息双时间戳与独立时间感知 | ~60% | **~85%** | 已完成 | 已接入 | 已通过 | S12–S15 + R06 通过 | 待构建 | 待真机 |
+| M07 单角色独立消息发送模式（分段/整体） | ~65% | **~85%** | 已完成 | 已接入 | 已通过 | S16–S17 + R07 通过 | 待构建 | 待真机 |
+| M08 跨源记忆检索（含原生按需本地索引） | ~55% | **~80%** | 已完成 | 已接入 | 已通过 | S18–S19 + R07 通过 | 待构建 | 待真机 |
+| M09 `OngoingTopic` 复盘与多事件关联 | ~70% | **~82%** | 已完成 | 已接入 | 已通过 | S20–S24 + R07 通过 | 待构建 | 待真机 |
+| M10 主动介入模式、反馈与克制 | ~75% | **~85%** | 已完成 | 已接入 | 已通过 | S06–S07, S20–S24 | 待构建 | 待真机 |
 
 ---
 
-## 三、数据安全性与保留功能
+## 二、本次已修复的实际 BUG 与调用链改动
 
-- 未删除或篡改现有聊天记录、角色人设、长期记忆、权限设置或用户自定义 API 地址/模型/密钥。
-- 保留：Android 原生定时调度、锁屏主动消息、自主自由聊天、默认及自定义频率、发送前先落盘再触发暂停、原生收件箱 `peek`+`ack`、自动休眠与真实用户消息唤醒、诊断日志、AI 权限与场景规则、“今天别打扰我”总暂停。
+1. **【紧急 #01】修复 Android #217 构建失败**：在 `ProactiveNativeExecutor.java` 的 `runBackgroundInspection` 作用域内补全声明 `aiAppAwarenessPermissions` 与 `deviceLifeState`，并对缺失权限映射改为 fail-closed（默认拒绝）。4 个受改 Java 文件均通过大括号配平与符号引用检查。
+2. **【紧急 #02】修复应用感知权限泄漏**：
+   - `ProactiveBackgroundStore.java` 新增 `hasSystemAppSensingGrant` 与 `canSensePackageDetail`：默认拒绝，**空白监控列表不再放行所有应用**，同时校验全局监测开关、`AiCapabilityGuard.isPaused`、系统授权、非空监控白名单与 `SceneSession.allowSense`。
+   - `getDeviceLifeState` 读取时实时复核权限，权限撤销后立即隐藏/清空旧包名与分类快照；将基础屏幕/解锁状态与 `appDetailAllowed` 分离。
+   - `NativeAppLimitMonitor.java` 不再将未授权包名透传给生活状态记录器。
+3. **【紧急 #03】修复跨角色误清除免打扰**：
+   - `proactiveBusyParser.ts` 新增严格 `isExplicitGlobalFreeIntent`，仅匹配“解除免打扰/取消免打扰/关闭免打扰/不用免打扰/恢复主动消息/全部解除”。
+   - `proactiveStore.ts` 的 `settleActiveEpisodeByUserMessage` 收到“我忙完了/不忙了/睡醒了”等日常表达时，**仅清除当前角色的 `AI_INFERRED` 暂停**，不再调用 `clearTemporaryPause` 抹除全局或其他角色的免打扰；`USER_MANUAL` 始终受保护。
+4. **【运行 #04】修复睡眠复核提前清除暂停**：
+   - 移除 `ProactiveNativeExecutor.java` 与 `proactiveEngine.ts` 在 Gate/API 前提前调用 `clearCharacterAiInferredPause` 的逻辑；保持原 `AI_INFERRED` 暂停有效，直到收到合法 AI 决策（`keep`/`shorten`/`clear`/`clear_and_send`），API 失败或被拦截时完整保留原暂停。
+   - 45 分钟连续活跃判定改为从 `max(activeSessionStartedAt/lastUnlockAt, pause.createdAt)` 起算，防止睡前长时用手机刚入睡即误触发复核。
+5. **【运行 #05】补全消息双时间戳与原生时间模式**：
+   - `AiReplyExecutor.ts` 与 `server.ts` (`/api/gemini/chat`) 支持 `userMessageItems`，多条连发消息逐条保留真实发送时间（如 08:00、08:15）并与回复生成时间区分。
+   - `ProactiveNativeExecutor.java` 为双方历史消息逐条附带时间戳，按 `autoFlow` / `flowRate` / `paused` 动态计算 `custom` 虚拟时间，并在 `disabled` 模式下严格隐藏真实时间与触发摘要钟点。
+6. **【运行 #06】补全 Android 原生单角色 `replyMode`**：`ProactiveNativeExecutor.java` 读取 `replySettings.replyMode`，为 `"whole"` 时按顺序以换行合并为单条气泡及单条通知，不影响其他角色。
+7. **【运行 #07】统一五种介入模式并停用预生成追问正文**：
+   - `ProactiveNativeExecutor.java` 解析器支持 `skip` 与 `review_later`（兼容大小写），`skip` 跳过本次机会不关闭话题，`review_later` 保留话题并仅安排 `followUpAt` 复核。
+   - 从 `ProactiveNativeExecutor.java`、`ProactiveFollowUpWorker.java`、`server.ts` (`/api/gemini/proactive-generate`)、`proactiveSchema.ts` 与 `proactiveEngine.ts` 移除未来追问正文的预生成与落盘，改为仅保存 `followUpAt`/`nextCheckAt`/`followUpReason`/`expiresAt`，到期重新读取最新上下文与权限后再评估；旧版预生成 pending 步骤会被安全取消而不发送陈旧文案。
+8. **【检索 #08】补全 Android 原生按需本地记忆检索**：
+   - `proactiveNativeBridge.ts` 按角色 `maxSearchableMessages`（上限 600）同步精简 `memoryIndex`（聊天历史、长期记忆、记忆库、线下事件、持续话题），标注 `isAiGenerated`，并在 `context_care=DENY` 时下发 `memoryIndexRevoked=true`。
+   - `ProactiveBackgroundStore.java` 将索引按角色隔离写入私有文件目录 `proactive_memory_index_v1/`，权限撤销或角色删除时立即清理；新增 `searchMemoryIndexForCharacter`，由 `ProactiveNativeExecutor.java` 在后台无 WebView 时按需检索并记录来源与命中数。
+9. **【话题 #09–#10】补全原生持续话题反馈与克制更新**：新增 `ProactiveBackgroundStore.updateNativeOngoingTopic`，`close`/`cancel` 更新话题状态，单次未回复不抑制，连续 ≥2 次仅降低该话题优先级。
+10. **【审计】提示词与 API 兼容性审计**：全文检查未发现强制覆盖 `native_ai` 的“假装真人/禁止承认AI”提示词，未发现 API Key/Authorization 日志泄漏；确认 `callAiProviderDirectly` 支持角色级模型/温度/maxTokens 覆盖与三种协议。
 
 ---
 
-## 四、验证状态（已更新）
+## 三、修改文件清单
 
-- 自动化测试（`node --import tsx scripts/test-proactive-refactor.ts`）：**26 passed, 0 failed**（覆盖原 16 项回归 + M01–M10 的 24 个验收场景调用链测试）
-- TypeScript 检查（`tsc --noEmit` / `lint_applet`）：**通过（0 errors）**
+- `android/app/src/main/java/com/aistudio/aiphone/proactive/ProactiveNativeExecutor.java`
+- `android/app/src/main/java/com/aistudio/aiphone/proactive/ProactiveBackgroundStore.java`
+- `android/app/src/main/java/com/aistudio/aiphone/proactive/ProactiveFollowUpWorker.java`
+- `android/app/src/main/java/com/aistudio/aiphone/applock/NativeAppLimitMonitor.java`
+- `src/lib/proactive/proactiveBusyParser.ts`
+- `src/lib/proactive/proactiveStore.ts`
+- `src/lib/proactive/proactiveSchema.ts`
+- `src/lib/proactive/proactiveEngine.ts`
+- `src/lib/proactive/proactiveNativeBridge.ts`
+- `src/lib/aiReply/AiReplyExecutor.ts`
+- `server.ts`
+- `scripts/test-proactive-refactor.ts`
+- `AI_SYSTEM_REFACTOR_PROGRESS.md`
+
+---
+
+## 四、验证结果与未验证项
+
+- 自动化测试（`node --import tsx scripts/test-proactive-refactor.ts`）：**34 passed, 0 failed**（含原有 26 项 + 新增 R01–R08 回归与源码守卫测试）
+- TypeScript 检查（`lint_applet` / `tsc --noEmit`）：**通过（0 错误）**
 - Web 构建（`compile_applet`）：**构建成功**
-- Android APK 编译：**当前容器无本地 JDK/Gradle，无法直接编译 APK**，需在 GitHub Actions 或 Android Studio 中执行构建与真机验证。
+- **Android APK 构建**：未执行（当前容器无 JDK/Gradle，需通过 GitHub Actions CI 或 Android Studio 验证）
+- **Android 真机运行验证**：未执行（需安装 APK 后逐项验收锁屏感知、权限撤销、睡眠复核、后台记忆检索、整条/分段发送、五种介入模式与 API 失败恢复）
 
 ---
 
-## 五、Android 真机验证清单（待真机核对）
+## 五、下一步建议
 
-1. 锁屏/亮屏未解锁不误判起床；解锁且授权应用监控后才记录前台分类并在 ≥30 分钟休闲活动时产生 `leisure_session_long`。
-2. 聊天输入“我今天上班”“我好困”“你怎么还没有睡觉？”不触发免打扰；输入“两小时内不要打扰我”触发 `USER_EXPLICIT` 120 分钟暂停。
-3. 开启“今天别打扰我”后，挂起的追问步骤被安全取消而不卡死。
-4. 角色自定义模型、`temperature`、`maxTokens` 在前后端与原生主动消息链路中保持一致；缺失模型/密钥时明确报错而非静默回退。
-5. 切换角色 `原生AI模式` / `角色扮演模式`、`自主感知` / `自定义时间` / `关闭时间感知`、`分段发送` / `整体发送` 后重启 App 持久化正常且角色间互不串扰。
-6. 锁屏/后台主动消息能读取已同步的 `ongoingTopics` 与 `timeConfig`，并在 `context_care=DENY` 时屏蔽记忆源。
-7. 完成某项计划后停止重复追问；单次未回复问候不降低角色活跃度；连续多次未回复仅降低该话题优先级。
+1. 推送本次修复至 GitHub 触发 Actions 构建，确认 #217 的 `ProactiveNativeExecutor.java` 编译错误彻底消除且全量 APK 构建通过。
+2. 真机安装 APK 后优先验收：权限撤销与空监控白名单、多角色免打扰隔离、睡眠复核在断网/429 时的暂停保留、连发双时间戳、`replyMode=whole` 后台通知与气泡、后台离线按需记忆检索。
+3. 待真机验证发现的具体细节再做针对性收尾。

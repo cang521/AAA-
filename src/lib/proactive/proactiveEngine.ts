@@ -551,9 +551,7 @@ class ProactiveEngine {
             activeAiPause: activePauseForChar,
           });
           for (const sig of lifeSignals) {
-            if (sig.shouldReevalAiSleepPause && activePauseForChar?.source === 'AI_INFERRED') {
-              clearCharacterAiInferredPause(char.id);
-            }
+            // Do NOT clear AI_INFERRED sleep pause here! Keep pause intact until Gate + valid AI decision succeeds.
             if (!charRuntime.handledEventIds.includes(sig.eventId)) {
               candidates.push({
                 characterId: char.id,
@@ -565,6 +563,7 @@ class ProactiveEngine {
                   summary: sig.summary,
                   durationMinutes: sig.durationMinutes,
                   appCategory: sig.appCategory,
+                  shouldReevalAiSleepPause: Boolean(sig.shouldReevalAiSleepPause),
                 },
               });
             }
@@ -1467,21 +1466,14 @@ class ProactiveEngine {
 
             const nowSent = Date.now();
             const followUpEnabled = settings.followUpEnabled !== false;
-            const plan: ProactiveFollowUpStep[] =
-              followUpEnabled && Array.isArray(approvedDecision.followUpPlan)
-                ? approvedDecision.followUpPlan.slice(0, 2).map((step, idx) => ({
-                    ...step,
-                    status: 'pending' as const,
-                    scheduledAt:
-                      idx === 0 ? nowSent + (step.delayMinutes || 15) * 60000 : undefined,
-                    workTag: `proactive_ep_${currentEp.episodeId}`,
-                  }))
-                : [];
+            // Pre-generated future follow-up bodies are no longer persisted; schedule metadata re-evaluation via followUpAt only.
+            const plan: ProactiveFollowUpStep[] = [];
+            const reevalAt =
+              followUpEnabled && approvedDecision.followUpAt && approvedDecision.followUpAt > nowSent
+                ? approvedDecision.followUpAt
+                : null;
 
-            const nextEpisodeStatus =
-              plan.length > 0 && approvedDecision.eventStatus !== 'completed'
-                ? 'waiting_for_user'
-                : 'completed';
+            const nextEpisodeStatus = reevalAt ? 'waiting_for_user' : 'completed';
 
             appendProactiveMessagesToEpisode(currentEp.episodeId, persistedIds, {
               intent: approvedDecision.intent,
@@ -1490,29 +1482,20 @@ class ProactiveEngine {
               action: approvedDecision.action,
               decisionSummary: approvedDecision.decisionSummary,
               suggestedNextAction: approvedDecision.suggestedNextAction,
-              nextCheckAt: approvedDecision.nextCheckAt,
+              nextCheckAt: reevalAt ?? approvedDecision.nextCheckAt,
               status: nextEpisodeStatus,
               followUpPlan: plan,
-              followUpAt: approvedDecision.followUpAt ?? null,
+              followUpAt: reevalAt,
               pauseProactiveMinutes: approvedDecision.pauseProactiveMinutes,
               stepId: 'initial',
             });
 
-            // Schedule first follow-up step (+15m) on Android WorkManager (0 extra API calls when due!)
-            if (plan.length > 0 && nextEpisodeStatus === 'waiting_for_user') {
-              const firstStep = plan[0];
-              void scheduleNativeFollowUpStep({
-                episodeId: currentEp.episodeId,
-                aiId: char.id,
-                stepId: firstStep.stepId,
-                delayMinutes: firstStep.delayMinutes || 15,
-              });
-            } else if (approvedDecision.followUpAt && approvedDecision.followUpAt > nowSent) {
+            if (reevalAt) {
               void scheduleNativeFollowUpAt({
                 episodeId: currentEp.episodeId,
                 aiId: char.id,
                 eventId: selected.eventId,
-                targetTimestampMs: approvedDecision.followUpAt,
+                targetTimestampMs: reevalAt,
               });
             }
 
@@ -1673,75 +1656,21 @@ class ProactiveEngine {
       return { sent: false, reason: gateCheck.reason };
     }
 
-    const plan = ep.followUpPlan || [];
-    const stepIndex = plan.findIndex((s) => s.stepId === stepId);
-    const step = stepIndex >= 0 ? plan[stepIndex] : null;
-    if (!step || step.status !== 'pending' || step.messages.length === 0) {
-      return { sent: false, reason: '追问步骤无效或已取消' };
-    }
-
-    const deterministicMessageIds = step.messages.map(
-      (_, idx) => `msg_proactive_${episodeId}_${stepId}_${idx}`
-    );
-
-    const dispatchRes = await proactiveGate.dispatchProactiveMessage({
-      aiId: ep.characterId,
-      triggerType: ep.triggerSource || 'inactivity_timeout',
-      priority: 'low',
-      eventId: ep.eventId || `${episodeId}_${stepId}`,
-      sourceSystem: 'proactiveEngine',
-      proposedText: step.messages.join('\n'),
-      explicitMessages: step.messages,
-      deterministicMessageIds,
+    // Cancel legacy pre-generated follow-up bodies instead of sending stale text.
+    // Re-evaluation should be triggered cleanly through normal background/foreground inspection with latest context.
+    updateEpisodeFollowUpStep(
       episodeId,
       stepId,
-      intent: ep.currentIntent || '未回复轻量追问',
-      generatedAt: nowMs,
-      isFollowUpStep: true,
-      skipTypingDelay: true,
-      nowMs,
-    });
-
-    if (!dispatchRes.sent) {
-      const remainingAfterFail = (ep.followUpPlan || []).some(
-        (s) => s.stepId !== stepId && s.status === 'pending'
-      );
-      updateEpisodeFollowUpStep(
-        episodeId,
-        stepId,
-        {
-          status: 'failed',
-          failureReason: dispatchRes.reason || 'send_failed',
-        },
-        remainingAfterFail
-          ? undefined
-          : {
-              status: 'closed',
-              closedAt: nowMs,
-              endReason: dispatchRes.reason || 'followup_failed',
-            }
-      );
-      activityLogger.upsertByEventId({
-        eventId: stepEventId,
-        aiId: ep.characterId,
-        aiName: charName,
-        triggerType: ep.triggerSource || 'followup_topic',
-        triggerSource: 'SCHEDULED_FOLLOWUP',
-        triggerReason: stepTriggerReason,
-        requestedAction: `执行定时追问 (${stepId})`,
-        status: 'SEND_FAILED',
-        failureReason: dispatchRes.reason || '发送定时追问失败',
-        apiCallMade: false,
-        tokenUsed: 0,
-        episodeId,
-        timestamp: nowMs,
-      });
-      return { sent: false, reason: dispatchRes.reason };
-    }
-
-    markStepIdExecuted(episodeId, stepId);
-
-    const sentMsgIds = dispatchRes.messageIds || deterministicMessageIds;
+      {
+        status: 'cancelled',
+        cancelReason: 'legacy_pregenerated_followup_removed',
+      },
+      {
+        status: 'completed',
+        closedAt: nowMs,
+        endReason: 'legacy_pregenerated_followup_removed',
+      }
+    );
     activityLogger.upsertByEventId({
       eventId: stepEventId,
       aiId: ep.characterId,
@@ -1749,56 +1678,18 @@ class ProactiveEngine {
       triggerType: ep.triggerSource || 'followup_topic',
       triggerSource: 'SCHEDULED_FOLLOWUP',
       triggerReason: stepTriggerReason,
-      requestedAction: `执行定时追问 (${stepId} · ${sentMsgIds.length}条)`,
-      status: 'SENT',
+      requestedAction: `清理旧版预生成追问 (${stepId})`,
+      status: 'BLOCKED',
+      blockReason: '已停用预生成追问正文，改为到期重新读取最新上下文与权限后再评估',
+      failureReason: 'legacy_pregenerated_followup_removed',
       apiCallMade: false,
       tokenUsed: 0,
-      messageIds: sentMsgIds,
       episodeId,
       timestamp: nowMs,
     });
-
-    // Determine whether a 2nd follow-up step (+60m after previous) remains
-    let nextStepScheduled: string | undefined;
-    const remainingStep = plan.slice(stepIndex + 1).find((s) => s.status === 'pending');
-
-    updateEpisodeFollowUpStep(
-      episodeId,
-      stepId,
-      {
-        status: 'sent',
-        executedAt: nowMs,
-        messageIds: sentMsgIds,
-      },
-      {
-        sentCount: ep.sentCount + 1,
-        proactiveMessageIds: [
-          ...ep.proactiveMessageIds,
-          ...sentMsgIds.filter((id) => !ep.proactiveMessageIds.includes(id)),
-        ],
-        status: remainingStep ? 'waiting_for_user' : 'completed',
-        closedAt: remainingStep ? undefined : nowMs,
-      }
-    );
-
-    if (remainingStep) {
-      const delayMins = remainingStep.delayAfterPreviousMinutes || 60;
-      updateEpisodeFollowUpStep(episodeId, remainingStep.stepId, {
-        scheduledAt: nowMs + delayMins * 60000,
-      });
-      nextStepScheduled = remainingStep.stepId;
-      void scheduleNativeFollowUpStep({
-        episodeId,
-        aiId: ep.characterId,
-        stepId: remainingStep.stepId,
-        delayMinutes: delayMins,
-      });
-    }
-
     return {
-      sent: true,
-      messageIds: dispatchRes.messageIds,
-      nextStepScheduled,
+      sent: false,
+      reason: '已停用预生成追问正文，请改为到期重新评估',
     };
   }
 

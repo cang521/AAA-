@@ -19,9 +19,11 @@ const memStore = new Map<string, string>();
   },
 };
 
-const { parseUserBusyPauseIntent, isExplicitUserFreeIntent } = await import(
-  '../src/lib/proactive/proactiveBusyParser'
-);
+const {
+  parseUserBusyPauseIntent,
+  isExplicitUserFreeIntent,
+  isExplicitGlobalFreeIntent,
+} = await import('../src/lib/proactive/proactiveBusyParser');
 const { detectLifeSignals } = await import('../src/lib/proactive/proactiveLifeSignals');
 const {
   DEFAULT_PROACTIVE_SETTINGS,
@@ -38,6 +40,7 @@ const {
   getPauseClearedAtTombstone,
   runProactiveUpgradeMigration,
   syncProactiveRuntimeOnMessageSaved,
+  settleActiveEpisodeByUserMessage,
 } = await import('../src/lib/proactive/proactiveStore');
 const {
   evaluateCharacterDormancy,
@@ -668,6 +671,159 @@ test('S20-S24 OngoingTopic completion, TTL expiry, multi-event correlation, sing
   assert.ok(done.completed.includes(t1.topicId));
   assert.equal(isTopicClosedOrSuppressed('char_t', t1.topicId, NOW + 4000), true);
   assert.equal(evaluateTopicRestraint('char_t', t1.topicId).restrained, true);
+});
+
+// ---------------- #217 Regression Suite (R01–R08) ----------------
+import fs from 'node:fs';
+import path from 'node:path';
+
+test('R01 settleActiveEpisodeByUserMessage casual free intent clears ONLY active char AI_INFERRED pause', () => {
+  applyAiTemporaryPause(120, 'A忙碌', NOW, { sourceAiId: 'char_a', category: 'ai_inferred' });
+  applyAiTemporaryPause(120, 'B忙碌', NOW, { sourceAiId: 'char_b', category: 'ai_inferred' });
+  settleActiveEpisodeByUserMessage('char_a', 'u_free_1', NOW + 1000, '我忙完了');
+  assert.equal(getActiveProactivePauseState(NOW + 2000, 'char_a'), null, 'char_a pause should be cleared');
+  const bPause = getActiveProactivePauseState(NOW + 2000, 'char_b');
+  assert.ok(bPause && bPause.source === 'AI_INFERRED', 'char_b pause MUST remain active');
+
+  // Repeat with "不忙了" and "睡醒了" while global USER_EXPLICIT is active
+  applyAiTemporaryPause(120, 'A睡了', NOW + 3000, { sourceAiId: 'char_a', category: 'ai_inferred' });
+  applyUserTemporaryPause(NOW + 3 * HOUR, '两小时勿扰', NOW + 3000, {
+    category: 'explicit_time',
+    source: 'USER_EXPLICIT',
+  });
+  settleActiveEpisodeByUserMessage('char_a', 'u_free_2', NOW + 4000, '睡醒了');
+  const globalAfterCasual = getActiveProactivePauseState(NOW + 5000, 'char_b');
+  assert.ok(
+    globalAfterCasual && globalAfterCasual.source === 'USER_EXPLICIT',
+    'Casual "睡醒了" must NOT wipe global USER_EXPLICIT pause'
+  );
+});
+
+test('R02 settleActiveEpisodeByUserMessage explicit global cancel clears USER_EXPLICIT but protects USER_MANUAL', () => {
+  applyAiTemporaryPause(120, 'B忙碌', NOW, { sourceAiId: 'char_b', category: 'ai_inferred' });
+  applyUserTemporaryPause(NOW + 2 * HOUR, '明确勿扰', NOW, {
+    category: 'explicit_time',
+    source: 'USER_EXPLICIT',
+  });
+  settleActiveEpisodeByUserMessage('char_a', 'u_global_1', NOW + 1000, '解除免打扰');
+  assert.equal(getActiveProactivePauseState(NOW + 2000, 'char_b'), null);
+
+  applyUserTemporaryPause(NOW + 2 * HOUR, '手动暂停', NOW + 3000, {
+    category: 'manual',
+    source: 'USER_MANUAL',
+  });
+  settleActiveEpisodeByUserMessage('char_a', 'u_global_2', NOW + 4000, '解除免打扰');
+  const stillManual = getActiveProactivePauseState(NOW + 5000, 'char_a');
+  assert.ok(stillManual && stillManual.source === 'USER_MANUAL', 'USER_MANUAL must remain protected');
+});
+
+test('R03 isExplicitGlobalFreeIntent distinguishes global commands from casual chat', () => {
+  assert.equal(isExplicitGlobalFreeIntent('解除免打扰'), true);
+  assert.equal(isExplicitGlobalFreeIntent('取消免打扰'), true);
+  assert.equal(isExplicitGlobalFreeIntent('恢复主动消息'), true);
+  assert.equal(isExplicitGlobalFreeIntent('我忙完了'), false);
+  assert.equal(isExplicitGlobalFreeIntent('不忙了'), false);
+  assert.equal(isExplicitGlobalFreeIntent('别解除免打扰'), false);
+  assert.equal(isExplicitGlobalFreeIntent('解除免打扰吗？'), false);
+});
+
+test('R04 validateAndNormalizeProactiveResponse NEVER stores pre-generated followUpPlan even on action=send', () => {
+  const res = validateAndNormalizeProactiveResponse(
+    {
+      action: 'send',
+      messages: ['你好呀'],
+      followUpPlan: [{ stepId: 'f1', delayMinutes: 15, messages: ['预生成追问不应保存'] }],
+      followUpAt: NOW + 2 * HOUR,
+    },
+    NOW
+  );
+  assert.equal(res.valid, true);
+  assert.deepEqual(res.data?.followUpPlan, [], 'followUpPlan MUST be empty');
+  assert.equal(res.data?.followUpAt, NOW + 2 * HOUR, 'followUpAt metadata MUST be kept');
+  assert.equal(res.data?.eventStatus, 'waiting_for_user');
+});
+
+test('R05 validateAndNormalizeProactiveResponse handles uppercase & lowercase 5 modes consistently', () => {
+  for (const m of ['SEND', 'WAIT', 'SKIP', 'CLOSE', 'REVIEW_LATER', 'defer', 'cancel']) {
+    const isSend = m === 'SEND';
+    const res = validateAndNormalizeProactiveResponse(
+      {
+        action: m,
+        messages: isSend ? ['ok'] : ['should drop'],
+      },
+      NOW
+    );
+    assert.equal(res.valid, true, `Mode ${m} must validate`);
+    assert.equal(res.data?.messages.length, isSend ? 1 : 0);
+  }
+});
+
+test('R06 multi-message burst timestamps & custom paused / disabled redaction', () => {
+  const realChar = { timeConfig: { timeMode: 'realtime' as const } };
+  const t1 = new Date(2026, 11, 24, 8, 0, 0).getTime();
+  const t2 = new Date(2026, 11, 24, 8, 15, 0).getTime();
+  const p1 = formatMessageTimestampForPrompt({ sentAt: t1 }, realChar);
+  const p2 = formatMessageTimestampForPrompt({ sentAt: t2 }, realChar);
+  assert.ok(p1.includes('08:00:00') && p2.includes('08:15:00'), 'Each burst message keeps its original time');
+
+  const customPaused = {
+    timeConfig: {
+      timeMode: 'custom' as const,
+      virtualDateTimeMs: t1,
+      virtualAnchorRealMs: NOW,
+      autoFlow: true,
+      flowRate: 60,
+      paused: true,
+    },
+  };
+  assert.equal(resolveEffectiveCharacterNow(customPaused, NOW + HOUR).effectiveNowMs, t1);
+
+  const disabledChar = { timeConfig: { timeMode: 'disabled' as const } };
+  assert.equal(formatMessageTimestampForPrompt({ sentAt: t1, timestamp: t2 }, disabledChar), '');
+});
+
+test('R07 Android Java source guard: #217 compile errors fixed & default-deny app sensing & sleep re-eval', () => {
+  const execJava = fs.readFileSync(
+    path.resolve('android/app/src/main/java/com/aistudio/aiphone/proactive/ProactiveNativeExecutor.java'),
+    'utf8'
+  );
+  const storeJava = fs.readFileSync(
+    path.resolve('android/app/src/main/java/com/aistudio/aiphone/proactive/ProactiveBackgroundStore.java'),
+    'utf8'
+  );
+
+  // Compile fix declarations exist
+  assert.ok(execJava.includes('JSONObject aiAppAwarenessPermissions = snapshot.optJSONObject("aiAppAwarenessPermissions");'));
+  assert.ok(execJava.includes('JSONObject deviceLifeState = ProactiveBackgroundStore.getDeviceLifeState(context, now);'));
+
+  // No premature clear inside runBackgroundInspection gate block
+  const gateSlice = execJava.slice(
+    execJava.indexOf('boolean canReevalAiSleepPause ='),
+    execJava.indexOf('String blockReason = null;')
+  );
+  assert.equal(gateSlice.includes('clearCharacterAiInferredPause'), false);
+
+  // replyMode whole support & 5 modes parser & no pre-generated followUpPlan prompt
+  assert.ok(execJava.includes('"whole".equalsIgnoreCase(replyMode)'));
+  assert.ok(execJava.includes('"review_later".equals(rawAction)'));
+  assert.ok(execJava.includes('"skip".equals(rawAction)'));
+  assert.equal(execJava.includes('请一次性在 followUpPlan 中生成'), false);
+
+  // On-demand retrieval & ongoing topic native updates wired
+  assert.ok(execJava.includes('searchMemoryIndexForCharacter('));
+  assert.ok(execJava.includes('updateNativeOngoingTopic('));
+
+  // Default DENY on empty monitored list & live re-check on read
+  assert.ok(storeJava.includes('allowSet == null || allowSet.isEmpty() || !allowSet.contains(pkg)'));
+  assert.ok(storeJava.includes('out.put("appDetailAllowed", globalAppDetailPermitted);'));
+  assert.ok(storeJava.includes('canSensePackageDetail(context, curPkg)'));
+});
+
+test('R08 Server source guard: dual burst timestamps & no pre-generated followUpPlan bodies', () => {
+  const serverSrc = fs.readFileSync(path.resolve('server.ts'), 'utf8');
+  assert.ok(serverSrc.includes('burstUserItems'));
+  assert.ok(serverSrc.includes('const followUpPlan: any[] = [];'));
+  assert.equal(serverSrc.includes('一次性生成 followUpPlan'), false);
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed`);

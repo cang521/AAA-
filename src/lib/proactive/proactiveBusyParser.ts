@@ -83,11 +83,27 @@ const QUESTION_OR_OTHER_SUBJECT_PATTERN =
 const NEGATION_OR_PAST_PATTERN =
   /(不上班|不用上班|没上班|没在上班|不工作|不用工作|没开会|不开会|不想睡|没睡|还没睡|没在睡|睡了[零〇一二两俩三四五六七八九十\d\.]+(?:个)?(?:小时|钟头|分钟)|睡醒|刚醒|刚起|已经下班|昨天|前天|刚才|刚刚|昨晚|上个)/;
 
+const EXPLICIT_GLOBAL_FREE_PATTERN =
+  /(解除免打扰|取消免打扰|关闭免打扰|不用免打扰|恢复主动消息|全部解除)/;
+
 export function isExplicitUserFreeIntent(text: string): boolean {
   const cleaned = (text || '').trim();
   if (!cleaned) return false;
   if (/[?？]$|(吗|呢)\s*$/.test(cleaned)) return false;
   return EXPLICIT_FREE_PATTERN.test(cleaned) && !/(还要|再忙|去上班|再去睡|别打扰|别找我)/.test(cleaned);
+}
+
+/**
+ * Strictly matches ONLY explicit global DND cancellation commands.
+ * Casual per-character statements like "我忙完了", "不忙了", "睡醒了", "有空了"
+ * MUST return false so they never wipe global or other characters' pauses.
+ */
+export function isExplicitGlobalFreeIntent(text: string): boolean {
+  const cleaned = (text || '').trim();
+  if (!cleaned) return false;
+  if (/[?？]$|(吗|呢)\s*$/.test(cleaned)) return false;
+  if (/(别|不要)(解除|取消|关闭|恢复)/.test(cleaned)) return false;
+  return EXPLICIT_GLOBAL_FREE_PATTERN.test(cleaned);
 }
 
 function detectCategoryAndReason(text: string): {

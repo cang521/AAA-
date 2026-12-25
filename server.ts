@@ -5477,9 +5477,14 @@ ${JSON.stringify(svStructuredObs, null, 2)}
     const currentChatTimeStr = formatFullDateTime(currentMs);
 
     if (chatTimeConfig.timeMode === 'realtime') {
+      const burstItems = Array.isArray(req.body.userMessageItems) ? req.body.userMessageItems : [];
+      const firstSentMs =
+        typeof req.body.firstUserMessageTimestamp === 'number' && req.body.firstUserMessageTimestamp > 0
+          ? req.body.firstUserMessageTimestamp
+          : currentMs;
       contextPrompt += `\n【⏰ 真实聊天时间感知与时间间隔】:
 - 当前 AI 回复生成时间：${formatFullDateTime(Date.now())}
-- 用户最新消息实际发送时间：${currentChatTimeStr}
+- 用户本轮${burstItems.length > 1 ? `连发 ${burstItems.length} 条消息（首条 ${formatFullDateTime(firstSentMs)}，末条 ${currentChatTimeStr}）` : `最新消息实际发送时间：${currentChatTimeStr}`}
 - 上次与该角色对话时间：${lastChatTimeStr}
 - 两次对话真实时间差：${gapSummary}
 `;
@@ -5571,15 +5576,39 @@ ${JSON.stringify(svStructuredObs, null, 2)}
         contents.push(msgStr);
       });
     }
-    const currentUserPrefix = formatMessageTimestampForPrompt(
-      { sentAt: req.body.userMessageTimestamp || Date.now() },
-      character
-    );
-    let currentMsgStr = `${currentUserPrefix}${userProfile?.name || '用户'}: ${userMessage || ''}`;
-    if (req.body.currentImageAnalysis) {
-      currentMsgStr += `\n${req.body.currentImageAnalysis}`;
+    const burstUserItems = Array.isArray(req.body.userMessageItems)
+      ? req.body.userMessageItems.filter((item: any) => item && typeof item.text === 'string' && item.text.trim())
+      : [];
+    if (burstUserItems.length > 1) {
+      burstUserItems.forEach((item: any, idx: number) => {
+        const itemPrefix = formatMessageTimestampForPrompt(
+          {
+            sentAt: item.sentAt || item.timestamp || req.body.userMessageTimestamp || Date.now(),
+            virtualSentAt: item.virtualSentAt,
+          },
+          character
+        );
+        let line = `${itemPrefix}${userProfile?.name || '用户'}: ${item.text.trim()}`;
+        if (idx === burstUserItems.length - 1 && req.body.currentImageAnalysis) {
+          line += `\n${req.body.currentImageAnalysis}`;
+        }
+        contents.push(line);
+      });
+    } else {
+      const singleItem = burstUserItems[0];
+      const currentUserPrefix = formatMessageTimestampForPrompt(
+        {
+          sentAt: singleItem?.sentAt || singleItem?.timestamp || req.body.userMessageTimestamp || Date.now(),
+          virtualSentAt: singleItem?.virtualSentAt,
+        },
+        character
+      );
+      let currentMsgStr = `${currentUserPrefix}${userProfile?.name || '用户'}: ${userMessage || ''}`;
+      if (req.body.currentImageAnalysis) {
+        currentMsgStr += `\n${req.body.currentImageAnalysis}`;
+      }
+      contents.push(currentMsgStr);
     }
-    contents.push(currentMsgStr);
 
     // Inject up to latest 10 recent innerThought entries for THIS character only (turn-deduplicated, internal monologue only)
     const characterIdStr = typeof character?.id === 'string' ? character.id : '';
@@ -9016,19 +9045,8 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
   "action": "send" | "defer" | "skip" | "review_later" | "cancel" | "close",
   "messages": ["首条自然短消息", "可选第二条短消息"],
   "pauseProactiveMinutes": 0,
-  "followUpPlan": [
-    {
-      "stepId": "follow_1",
-      "delayMinutes": 15,
-      "messages": ["15分钟未回复时的轻柔补问（不催促不指责）"]
-    },
-    {
-      "stepId": "follow_2",
-      "delayAfterPreviousMinutes": 60,
-      "messages": ["再过1小时仍未回复时的温柔收尾（之后停止追问）"]
-    }
-  ],
   "followUpAt": null,
+  "followUpReason": "可选：下次重新评估的原因或话题",
   "eventStatus": "waiting_for_user" | "scheduled" | "answered" | "completed" | "cancelled",
   "intent": "本次主动联系意图简述",
   "topic": "当前核心话题",
@@ -9037,11 +9055,11 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
   "suggestedNextAction": "给下一次触发的策略建议"
 }
 【结构化字段硬性约束】：
-- action="send" 时，messages 必须为 1~2 条自然微信口语短句；保持自然陪伴感，不要像机械任务助理一样生硬汇报；若为天气/电量/日程提醒，messages 只需 1 条且 followUpPlan 可为空数组 []。
-- 若希望在用户未回复时按“15分钟 + 1小时”节奏追问，请在本次调用中一次性生成 followUpPlan（最多 2 步），后续由本地后台定时送达，不再额外调用模型 API。
+- action="send" 时，messages 必须为 1~2 条自然微信口语短句；保持自然陪伴感，不要像机械任务助理一样生硬汇报；若为天气/电量/日程提醒，messages 只需 1 条。
+- 严禁预生成未来未回复时的追问消息正文！如需后续跟进或延后复核，仅在 followUpAt 填 ISO 时间字符串（或时间戳）并在 followUpReason 填写复核主题，系统会在到期后重新读取最新上下文、权限与免打扰状态再决定是否联系。
 - 若判断用户正在上班/睡觉/很忙，或发完这条后暂不宜再打扰，请设置 pauseProactiveMinutes（范围 15~1440 分钟；不需要临时免打扰则填 0）。
 - action="defer"(WAIT) 表示暂缓并等待下次复核；"skip"(SKIP) 表示跳过本次触发但不关闭有效话题；"review_later"(REVIEW_LATER) 表示保留话题待下次时机再评估；"cancel"/"close"(CLOSE) 表示结束该话题/会话。
-- action 为 defer / skip / review_later / cancel / close 时，messages 必须为空数组 []，followUpPlan 为空数组 []（严禁预生成未来消息正文）；若 defer/review_later 且有明确延后时间，可在 followUpAt 填 ISO 时间字符串。`;
+- action 为 defer / skip / review_later / cancel / close 时，messages 必须为空数组 []（严禁预生成未来消息正文）；若 defer/review_later 且有明确延后时间，可在 followUpAt 填 ISO 时间字符串。`;
 
     const detailedProactive = await callAiServiceDetailed({
       prompt: systemPrompt,
@@ -9214,46 +9232,17 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
     const pauseProactiveMinutes =
       Number.isFinite(rawPause) && rawPause > 0 ? Math.min(1440, Math.max(15, Math.round(rawPause))) : 0;
 
-    const rawPlan = Array.isArray(parsedJson.followUpPlan) ? parsedJson.followUpPlan : [];
-    const followUpPlan =
-      structuredAction === 'send'
-        ? rawPlan
-            .slice(0, 2)
-            .map((step: any, idx: number) => {
-              const stepMsgs = Array.isArray(step?.messages)
-                ? step.messages
-                    .filter((m: any) => typeof m === 'string')
-                    .map((m: string) => sanitizeReplyText(m).trim())
-                    .filter((m: string) => m.length > 0 && !m.startsWith('{'))
-                    .slice(0, 2)
-                : [];
-              if (stepMsgs.length === 0) return null;
-              if (idx === 0) {
-                const d = Number(step?.delayMinutes);
-                return {
-                  stepId: typeof step?.stepId === 'string' && step.stepId.trim() ? step.stepId.trim() : 'follow_1',
-                  delayMinutes: Number.isFinite(d) && d >= 5 && d <= 120 ? Math.round(d) : 15,
-                  messages: stepMsgs,
-                  status: 'pending',
-                };
-              }
-              const dPrev = Number(step?.delayAfterPreviousMinutes ?? step?.delayMinutes);
-              return {
-                stepId: typeof step?.stepId === 'string' && step.stepId.trim() ? step.stepId.trim() : 'follow_2',
-                delayAfterPreviousMinutes: Number.isFinite(dPrev) && dPrev >= 15 && dPrev <= 240 ? Math.round(dPrev) : 60,
-                messages: stepMsgs,
-                status: 'pending',
-              };
-            })
-            .filter(Boolean)
-        : [];
+    // Deprecated: never persist pre-generated future follow-up message bodies!
+    const followUpPlan: any[] = [];
+    const followUpReason =
+      typeof parsedJson.followUpReason === 'string' ? parsedJson.followUpReason.trim().slice(0, 160) : '';
 
     const validStatuses = new Set(['waiting_for_user', 'scheduled', 'answered', 'completed', 'cancelled']);
     const eventStatus =
       typeof parsedJson.eventStatus === 'string' && validStatuses.has(parsedJson.eventStatus.trim())
         ? parsedJson.eventStatus.trim()
         : structuredAction === 'send'
-        ? followUpPlan.length > 0
+        ? parsedJson.followUpAt
           ? 'waiting_for_user'
           : 'completed'
         : structuredAction === 'cancel'
@@ -9290,6 +9279,7 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
       pauseProactiveMinutes,
       followUpPlan,
       followUpAt,
+      followUpReason,
       eventStatus,
       intent,
       topic,

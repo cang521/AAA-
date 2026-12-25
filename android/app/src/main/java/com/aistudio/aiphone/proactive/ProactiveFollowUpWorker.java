@@ -52,6 +52,7 @@ public class ProactiveFollowUpWorker extends Worker {
             }
 
             if (MODE_FOLLOWUP_STEP.equals(mode)) {
+                // Legacy pre-generated steps are cleaned up safely and converted to fresh context re-evaluation.
                 ProactiveNativeExecutor.executePreGeneratedFollowUpStep(
                     getApplicationContext(),
                     episodeId,

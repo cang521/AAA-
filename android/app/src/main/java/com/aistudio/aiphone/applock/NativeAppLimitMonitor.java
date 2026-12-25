@@ -244,9 +244,20 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
             return;
         }
 
-        // Record real foreground transition for life-state perception (zero polling)
+        boolean allowAppDetailForLifeState = false;
+        try {
+            if (AppLockStore.isMonitoringEnabled(appContext) && !AppLockStore.isDndToday(appContext)) {
+                Set<String> allowSet = AppLockStore.getMonitoredPackagesSet(appContext);
+                if (allowSet != null && !allowSet.isEmpty() && allowSet.contains(pkg)) {
+                    allowAppDetailForLifeState = SceneSession.rule(appContext, pkg).optBoolean("allowSense", false);
+                }
+            }
+        } catch (Throwable ignored) {
+            allowAppDetailForLifeState = false;
+        }
+        // Record real foreground transition for life-state perception (zero polling; empty pkg hides unmonitored app details)
         com.aistudio.aiphone.proactive.ProactiveBackgroundStore.recordForegroundTransition(
-            appContext, pkg, true, System.currentTimeMillis()
+            appContext, allowAppDetailForLifeState ? pkg : "", true, System.currentTimeMillis()
         );
 
         // Check active lock first

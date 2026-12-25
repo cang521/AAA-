@@ -262,23 +262,56 @@ export async function syncProactiveStateToNative(opts?: {
       }
 
       // Module 05: Sync richer per-character context snapshot (up to 35 recent messages & 20 memories & 8 vault chunks)
-      const recentMsgs = await getRecentChatMessages(ch.id, 35).catch(() => []);
+      const searchableLimit = Math.min(600, Math.max(30, Number(ch.maxSearchableMessages) || 100));
+      const allWindowMsgs = await getRecentChatMessages(ch.id, searchableLimit).catch(() => []);
+      const recentMsgs = allWindowMsgs.slice(-35);
       const leanMsgs = recentMsgs.map((m) => ({
         id: m.id,
         sender: m.sender,
         text: (m.text || '').slice(0, 360),
         timestamp: m.timestamp,
+        sentAt: m.sentAt || m.timestamp,
+        virtualSentAt: m.virtualSentAt || undefined,
         isProactive: Boolean(m.isProactive),
       }));
 
       // Strictly isolate long-term memories to ch.id ONLY, and omit completely if context_care === DENY
       let leanMemories: string[] = [];
       let vaultSummary = '';
+      const memoryIndexEntries: Array<{
+        id: string;
+        source: string;
+        text: string;
+        sentAt?: number;
+        virtualSentAt?: number;
+        isAiGenerated?: boolean;
+      }> = [];
       if (contextCarePerm !== 'DENY') {
         leanMemories = (ch.memories || [])
           .slice(-20)
           .map((m) => String(m || '').slice(0, 180))
           .filter(Boolean);
+        // Index chat history beyond the 35 recent window for on-demand native retrieval
+        for (const hm of allWindowMsgs) {
+          const t = String(hm.text || '').trim();
+          if (!t || t.length < 2) continue;
+          memoryIndexEntries.push({
+            id: hm.id,
+            source: hm.type === 'offline_session_event' ? 'offline_session' : 'chat_history',
+            text: t.slice(0, 220),
+            sentAt: hm.sentAt || hm.timestamp || undefined,
+            virtualSentAt: hm.virtualSentAt || undefined,
+            isAiGenerated: hm.sender === 'ai' || Boolean(hm.isProactive),
+          });
+        }
+        leanMemories.forEach((memText, idx) => {
+          memoryIndexEntries.push({
+            id: `mem_${ch.id}_${idx}`,
+            source: 'long_term_memory',
+            text: memText.slice(0, 200),
+            isAiGenerated: false,
+          });
+        });
         try {
           const chunks = await getAiMemoryChunks(ch.id);
           if (chunks.length > 0) {
@@ -287,9 +320,28 @@ export async function syncProactiveStateToNative(opts?: {
               .map((c) => `${c.fileName}: ${(c.text || '').replace(/\s+/g, ' ').slice(0, 110)}`)
               .join('；')
               .slice(0, 720);
+            for (const [idx, c] of chunks.slice(-80).entries()) {
+              const ct = String(c.text || '').replace(/\s+/g, ' ').trim();
+              if (!ct) continue;
+              memoryIndexEntries.push({
+                id: c.id || `vault_${c.fileName || 'doc'}_${idx}`,
+                source: 'memory_vault',
+                text: `${c.fileName || '文档'}: ${ct.slice(0, 200)}`,
+                isAiGenerated: false,
+              });
+            }
           }
         } catch {
           vaultSummary = '';
+        }
+        for (const tp of getActiveOngoingTopics(ch.id).slice(0, 12)) {
+          memoryIndexEntries.push({
+            id: `topic_${tp.topicId}`,
+            source: 'ongoing_topic',
+            text: `${tp.title || ''} ${tp.summary || ''}`.trim().slice(0, 200),
+            sentAt: tp.updatedAt,
+            isAiGenerated: false,
+          });
         }
       }
 
@@ -334,6 +386,8 @@ export async function syncProactiveStateToNative(opts?: {
                 unrepliedCount: t.unrepliedCount || 0,
               }))
           : [],
+        memoryIndexRevoked: contextCarePerm === 'DENY',
+        memoryIndex: contextCarePerm !== 'DENY' ? memoryIndexEntries.slice(-600) : [],
         recentMessages: leanMsgs,
       });
     }
