@@ -5,6 +5,7 @@ import { searchAiMemoryChunks } from './aiMemoryVaultDb';
 import { getSavedSessionsForCharacter } from './offline/OfflineSessionDb';
 import { loadFromStorage } from './storage';
 import { activityLogger } from './agent/ActivityLogger';
+import { searchTheaterSessionsForCharacter } from './theater/theaterMemory';
 
 export type MemoryEvidenceTier = 'VERIFIED' | 'PARTIAL' | 'NOT_FOUND' | 'CONFLICTED';
 export type MemoryProvenance =
@@ -287,11 +288,43 @@ export async function retrieveUnifiedMemories(params: {
     }
   }
 
+  // Source 10: Theater Co-Play Experiences (strictly isolated to characterId & tagged fictional_story)
+  if (searchMode !== 'off') {
+    sourcesSearched.add('theater_experience');
+    try {
+      const theaterHits = await searchTheaterSessionsForCharacter(character.id, trimmedQuery, {
+        forceHistoryIntent,
+        maxResults: 4,
+      });
+      for (const hit of theaterHits) {
+        items.push({
+          sourceId: 'theater_experience',
+          sourceName: `小剧场共游《${hit.title}》`,
+          sourceCategoryTag: '【小剧场虚构共游记录·非现实事件】',
+          tier: hit.matchedBy.some((m) => m === 'dialogue' || m === 'summary' || m === 'date')
+            ? 'VERIFIED'
+            : 'PARTIAL',
+          provenance: 'history_summary',
+          content: hit.excerpt,
+          relevanceScore: Math.min(0.92, 0.55 + hit.relevanceScore * 0.25),
+          timestamp: hit.realTimestamp,
+        });
+      }
+    } catch {
+      failedSources.push('theater_experience');
+    }
+  }
+
   // Sort items by relevance score descending
   items.sort((a, b) => b.relevanceScore - a.relevanceScore);
 
   // Determine overall evidence tier & rule enforcement (Rule VI & VII)
-  const hasUserVerified = items.some((i) => i.tier === 'VERIFIED' && (i.sourceCategoryTag === '【用户真实原话】' || i.sourceCategoryTag === '【手动长期记忆】' || i.sourceCategoryTag === '【线下经历记录】'));
+  const hasUserVerified = items.some((i) => i.tier === 'VERIFIED' && (
+    i.sourceCategoryTag === '【用户真实原话】' ||
+    i.sourceCategoryTag === '【手动长期记忆】' ||
+    i.sourceCategoryTag === '【线下经历记录】' ||
+    i.sourceCategoryTag === '【小剧场虚构共游记录·非现实事件】'
+  ));
   const hasOnlyAiReplies = items.length > 0 && items.every((i) => i.sourceCategoryTag === '【AI历史回复，仅供语气参考，不可作为事实证明】');
 
   let overallTier: MemoryEvidenceTier = 'VERIFIED';
@@ -315,6 +348,9 @@ export async function retrieveUnifiedMemories(params: {
     promptLines.push(`[状态: ${overallTier}] 成功从多源记忆库匹配到以下片段：`);
     for (const item of items.slice(0, 8)) {
       promptLines.push(`${item.sourceCategoryTag} ${item.content}`);
+    }
+    if (items.some((i) => i.sourceId === 'theater_experience')) {
+      promptLines.push('[虚构与现实隔离规则] 标注为【小剧场虚构共游记录·非现实事件】的内容是双方共同玩过的虚构剧本，严禁当作现实生活中真实发生过的经历。');
     }
     if (overallTier === 'PARTIAL') {
       promptLines.push(`[状态: MEMORY_PARTIAL]

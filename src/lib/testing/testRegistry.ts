@@ -127,6 +127,42 @@ export const TEST_MODULES: TestModuleDefinition[] = [
     uiFile: 'src/components/apps/testing/MessageModeTest.tsx',
     runnerFile: 'src/lib/testing/messageModeTestRunner.ts',
   },
+  {
+    id: 'app_usage',
+    order: 11,
+    title: '应用使用监测测试',
+    shortTitle: '应用监测',
+    description: '12项模拟验证跨午夜拆分、5分钟暂停接续、独立总亮屏、真实日期文案与系统包过滤。',
+    accentColor: 'sky',
+    supportsRealMode: false,
+    includedInSelfCheck: true,
+    uiFile: 'src/components/apps/testing/AppUsageTest.tsx',
+    runnerFile: 'src/lib/testing/appUsageTestRunner.ts',
+  },
+  {
+    id: 'theater_memory',
+    order: 12,
+    title: '小剧场记忆与检索测试',
+    shortTitle: '剧场记忆',
+    description: '验证突破60条召回、500+条全历史摘要、双时间戳、跨日期/原话检索、隔离与回滚清理。',
+    accentColor: 'indigo',
+    supportsRealMode: false,
+    includedInSelfCheck: true,
+    uiFile: 'src/components/apps/testing/TheaterMemoryTest.tsx',
+    runnerFile: 'src/lib/testing/theaterMemoryTestRunner.ts',
+  },
+  {
+    id: 'theater_transition',
+    order: 13,
+    title: '剧场与微信衔接测试',
+    shortTitle: '剧场衔接',
+    description: '验证共游感知、暂退不总结、完整总结不截断、单次幂等恢复真身微信及虚构/现实隔离。',
+    accentColor: 'teal',
+    supportsRealMode: false,
+    includedInSelfCheck: true,
+    uiFile: 'src/components/apps/testing/TheaterTransitionTest.tsx',
+    runnerFile: 'src/lib/testing/theaterTransitionTestRunner.ts',
+  },
 ];
 
 export function getRegisteredTestModule(moduleId: string): TestModuleDefinition | undefined {
@@ -187,6 +223,21 @@ export async function collectSelfCheckTasks(character: AiCharacter): Promise<Sel
         case 'message_mode': {
           const { getMessageModeSelfCheckTasks } = await import('./messageModeTestRunner');
           tasks.push(...getMessageModeSelfCheckTasks(character));
+          break;
+        }
+        case 'app_usage': {
+          const { getAppUsageSelfCheckTasks } = await import('./appUsageTestRunner');
+          tasks.push(...getAppUsageSelfCheckTasks(character));
+          break;
+        }
+        case 'theater_memory': {
+          const { getTheaterMemorySelfCheckTasks } = await import('./theaterMemoryTestRunner');
+          tasks.push(...getTheaterMemorySelfCheckTasks(character));
+          break;
+        }
+        case 'theater_transition': {
+          const { getTheaterTransitionSelfCheckTasks } = await import('./theaterTransitionTestRunner');
+          tasks.push(...getTheaterTransitionSelfCheckTasks(character));
           break;
         }
         default:

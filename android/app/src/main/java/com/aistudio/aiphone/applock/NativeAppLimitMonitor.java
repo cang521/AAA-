@@ -146,7 +146,10 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
                 );
             }
             if (Intent.ACTION_SCREEN_OFF.equals(action)) {
-                resetContinuousSession("屏幕关闭，停止并清零连续使用计时");
+                // Persist/pause continuous app-usage snapshot (5-min resume grace handled independently by AppUsageSessionTracker).
+                // App-Lock reminder/grace timer is strictly separate and stops immediately on screen off.
+                AppUsageSessionTracker.computeSnapshot(appContext, nowMs);
+                pauseContinuousSessionForScreenOff("屏幕关闭，暂停连续使用计时（5分钟内返回可接续）");
             } else if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
                 recheckNow();
             }
@@ -282,23 +285,37 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
         }
 
         // Entering or switching monitored app: never merge durations across apps!
+        // Restore unexpired per-package continuous duration from AppUsageSessionTracker (5-min pause/resume grace).
         String appName = resolveAppLabel(pkg);
+        long nowWall = System.currentTimeMillis();
+        long priorContinuousMs = 0L;
+        try {
+            AppUsageSessionTracker.Snapshot snap = AppUsageSessionTracker.computeSnapshot(appContext, nowWall);
+            AppUsageSessionTracker.AppSummary sum = snap.apps.get(pkg);
+            if (sum != null && sum.continuousMs > 0L) {
+                priorContinuousMs = sum.continuousMs;
+            }
+        } catch (Throwable ignored) {}
+
         synchronized (stateLock) {
             if (!pkg.equals(currentMonitoredPackage)) {
                 currentMonitoredPackage = pkg;
                 currentMonitoredAppName = appName;
-                continuousStartElapsedMs = SystemClock.elapsedRealtime();
-                continuousStartWallMs = System.currentTimeMillis();
+                continuousStartElapsedMs = SystemClock.elapsedRealtime() - priorContinuousMs;
+                continuousStartWallMs = nowWall - priorContinuousMs;
                 if (state == MonitorState.IDLE) {
-                    setStateLocked(MonitorState.MONITORING, "开始连续监测【" + appName + "】");
+                    String detail = priorContinuousMs > 0L
+                        ? "接续连续监测【" + appName + "】（已累计 " + (priorContinuousMs / 60_000L) + " 分钟）"
+                        : "开始连续监测【" + appName + "】";
+                    setStateLocked(MonitorState.MONITORING, detail);
                 }
                 AppLockStore.appendMonitorLog(appContext, state.name(), pkg, appName, "START_MONITOR",
-                    "切换至受管控应用，从 0 重新开始连续计时", "");
+                    priorContinuousMs > 0L ? "5分钟内返回应用，接续连续计时" : "切换至受管控应用，从 0 重新开始连续计时", "");
                 persistRuntimeLocked();
                 startTickerLocked();
             } else if (continuousStartElapsedMs <= 0L) {
-                continuousStartElapsedMs = SystemClock.elapsedRealtime();
-                continuousStartWallMs = System.currentTimeMillis();
+                continuousStartElapsedMs = SystemClock.elapsedRealtime() - priorContinuousMs;
+                continuousStartWallMs = nowWall - priorContinuousMs;
                 startTickerLocked();
             }
         }
@@ -759,6 +776,28 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
             }
         }
         return null;
+    }
+
+    private void pauseContinuousSessionForScreenOff(String reason) {
+        synchronized (stateLock) {
+            stopTickerLocked();
+            generation++;
+            cancelPendingGraceLocked(); // App-Lock reminder grace is strictly separate and stops on screen off
+            boolean hadSession = !currentMonitoredPackage.isEmpty();
+            String prevPkg = currentMonitoredPackage;
+            String prevApp = currentMonitoredAppName;
+            currentMonitoredPackage = "";
+            currentMonitoredAppName = "";
+            continuousStartElapsedMs = 0L;
+            continuousStartWallMs = 0L;
+            if (state != MonitorState.IDLE) {
+                setStateLocked(MonitorState.IDLE, reason);
+            }
+            if (hadSession) {
+                AppLockStore.appendMonitorLog(appContext, state.name(), prevPkg, prevApp, "PAUSE_MONITOR", reason, "");
+                persistRuntimeLocked();
+            }
+        }
     }
 
     private void resetContinuousSession(String reason) {

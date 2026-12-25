@@ -7,7 +7,7 @@ import {
 } from '../../../types';
 import {
   sendTheaterChatMessage,
-  generateTheaterMemoirSummary,
+  generateTheaterMemoirSummaryResult,
   buildUnifiedTheaterReplyText,
 } from '../../../lib/theater/theaterEngine';
 import {
@@ -28,6 +28,12 @@ import {
   restoreSessionToPlotNode,
   truncateAndRollbackSession,
 } from '../../../lib/theater/theaterHistory';
+import {
+  buildTheaterEndingEventId,
+  formatRealDateShort,
+  removeTheaterMemoryForSession,
+  triggerPostTheaterWeChatReply,
+} from '../../../lib/theater/theaterMemory';
 import { useStableTextEditing } from '../../../hooks/useStableTextEditing';
 import { TheaterFormattedText } from './TheaterFormattedText';
 import { TheaterConquestPanel } from './TheaterConquestPanel';
@@ -85,6 +91,8 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   const [destinyResult, setDestinyResult] = useState<string | null>(null);
   const [showEndModal, setShowEndModal] = useState<boolean>(false);
   const [memoirSummary, setMemoirSummary] = useState<string>(session.memoirSummary || '');
+  const [memoirFailed, setMemoirFailed] = useState<boolean>(Boolean(session.memoirFailed));
+  const [memoirError, setMemoirError] = useState<string>(session.memoirErrorMessage || '');
   const [saveToMemory, setSaveToMemory] = useState<boolean>(true);
   const [showMoreMenu, setShowMoreMenu] = useState<boolean>(false);
   const [showDeleteConfirmModal, setShowDeleteConfirmModal] = useState<boolean>(false);
@@ -529,6 +537,9 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
       sender: 'user',
       text: cleanText,
       timestamp: Date.now(),
+      storyTime: curr.currentTime,
+      storyLocation: curr.currentLocation,
+      chapter: curr.chapter,
       stateBefore: captureSessionSnapshot(curr),
     };
 
@@ -601,6 +612,9 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
       sender: 'system',
       text: `🎲 【命运判定】${outcome}`,
       timestamp: Date.now(),
+      storyTime: curr.currentTime,
+      storyLocation: curr.currentLocation,
+      chapter: curr.chapter,
       stateBefore: captureSessionSnapshot(curr),
     };
     const updated = [...messages, systemMsg];
@@ -608,20 +622,53 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
     await commitSessionUpdate(updatedSession);
   };
 
+  const handleTemporaryExit = async () => {
+    const curr = latestSessionRef.current;
+    // Temporary exit pauses co-play state ONLY — never generates summary or triggers WeChat ending reply
+    if (curr.status === 'playing') {
+      const pausedSession: TheaterSession = {
+        ...curr,
+        status: 'paused',
+        sourceType: 'theater',
+        realityScope: 'fictional_story',
+        sharedActivity: true,
+        updatedAt: Date.now(),
+      };
+      await commitSessionUpdate(pausedSession);
+    }
+    onBack();
+  };
+
   const handleEndGame = async () => {
     setIsGenerating(true);
-    const summary = await generateTheaterMemoirSummary(latestSessionRef.current);
-    setMemoirSummary(summary);
+    setMemoirFailed(false);
+    setMemoirError('');
+    const result = await generateTheaterMemoirSummaryResult(latestSessionRef.current);
+    if (result.ok && result.summary) {
+      setMemoirSummary(result.summary);
+      setMemoirFailed(false);
+      setMemoirError('');
+    } else {
+      setMemoirSummary('');
+      setMemoirFailed(true);
+      setMemoirError(result.errorMessage || '生成总结失败，完整剧情存档已保留');
+    }
     setIsGenerating(false);
     setShowEndModal(true);
   };
 
   const handleConfirmEnd = async () => {
     const curr = latestSessionRef.current;
-    const memoryEntryText = `[小剧场经历: ${curr.title}] ${memoirSummary.slice(0, 100)}`;
+    const endedAt = curr.endedAt || Date.now();
+    const endingEventId = buildTheaterEndingEventId({ ...curr, endedAt });
+    const fullSummary = (memoirSummary || '').trim();
+    const realDateStr = formatRealDateShort(endedAt);
+    const memoryEntryText = fullSummary
+      ? `[小剧场虚构共游·《${curr.title}》|session:${curr.id}|真实日期:${realDateStr}|剧本时间:${curr.currentTime}|非现实经历] ${fullSummary}`
+      : '';
     let didSyncMemory = false;
 
-    if (saveToMemory && aiChar) {
+    if (saveToMemory && aiChar && memoryEntryText && curr.allowAiMemoryAccess !== false) {
       try {
         const memKey = `phone_ai_characters`;
         const raw = localStorage.getItem(memKey);
@@ -630,6 +677,10 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
           const idx = chars.findIndex((c) => c.id === aiChar.id);
           if (idx >= 0) {
             if (!chars[idx].memories) chars[idx].memories = [];
+            // Deduplicate by session id tag before inserting full unsliced summary
+            chars[idx].memories = chars[idx].memories.filter(
+              (m) => !m.includes(`session:${curr.id}`) && m !== curr.memoirSyncedText
+            );
             chars[idx].memories.unshift(memoryEntryText);
             localStorage.setItem(memKey, JSON.stringify(chars));
             didSyncMemory = true;
@@ -640,21 +691,50 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
       }
     }
 
-    const endedSession: TheaterSession = {
+    let endedSession: TheaterSession = {
       ...curr,
       status: 'ended',
-      memoirSummary,
+      endedAt,
+      endingEventId,
+      sourceType: 'theater',
+      realityScope: 'fictional_story',
+      sharedActivity: true,
+      memoirSummary: fullSummary || curr.memoirSummary,
+      memoirFailed: memoirFailed && !fullSummary,
+      memoirErrorMessage: memoirFailed && !fullSummary ? memoirError : undefined,
       memoirSyncedText: didSyncMemory ? memoryEntryText : curr.memoirSyncedText,
-      updatedAt: Date.now(),
+      updatedAt: endedAt,
     };
     await commitSessionUpdate(endedSession);
+
+    // Trigger EXACTLY ONE idempotent post-theater WeChat reply (reverts to real AI identity)
+    if (aiChar && !endedSession.endingReplySentAt) {
+      const replyRes = await triggerPostTheaterWeChatReply({
+        session: endedSession,
+        character: aiChar,
+        fullSummary:
+          fullSummary ||
+          `我们刚刚正式玩完了虚构剧本《${curr.title}》（共${curr.messages?.length || 0}条剧情，最后停在${curr.currentTime}·${curr.currentLocation}）。`,
+        nowMs: Date.now(),
+      });
+      if (replyRes.sent) {
+        endedSession = {
+          ...endedSession,
+          endingReplySentAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        await commitSessionUpdate(endedSession);
+      }
+    }
 
     setShowEndModal(false);
     onBack();
   };
 
   const handleConfirmDeleteSession = async () => {
-    const targetId = latestSessionRef.current.id;
+    const curr = latestSessionRef.current;
+    const targetId = curr.id;
+    removeTheaterMemoryForSession(curr);
     await deleteTheaterSessionFromDb(targetId);
     setShowDeleteConfirmModal(false);
     setShowMoreMenu(false);
@@ -683,7 +763,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
         <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
           <button
             type="button"
-            onClick={onBack}
+            onClick={() => void handleTemporaryExit()}
             className="theater-back-btn w-9 h-9 rounded-2xl bg-[#EAF6FF] dark:bg-zinc-800 flex items-center justify-center text-[#2B6CB0] dark:text-zinc-300 hover:bg-[#D9EDFC] transition shrink-0 active:scale-95"
           >
             <ArrowLeft className="w-5 h-5" />
@@ -1617,9 +1697,28 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
               </button>
             </div>
 
-            <div className="p-4 rounded-2xl bg-[#F6FBFF] dark:bg-zinc-950 border border-[#CFE8F7] dark:border-zinc-800 text-xs sm:text-sm text-[#24445C] dark:text-zinc-200 leading-relaxed italic space-y-2">
-              <p>“{memoirSummary}”</p>
-            </div>
+            {memoirFailed ? (
+              <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 text-xs text-amber-800 dark:text-amber-200 space-y-2.5">
+                <div className="font-bold flex items-center gap-1.5">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>总结生成失败，但完整剧情存档已保留</span>
+                </div>
+                <p className="leading-relaxed opacity-90">{memoirError || '请检查网络或模型接口后重试生成。'}</p>
+                <button
+                  type="button"
+                  disabled={isGenerating}
+                  onClick={() => void handleEndGame()}
+                  className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isGenerating ? 'animate-spin' : ''}`} />
+                  <span>重试生成总结</span>
+                </button>
+              </div>
+            ) : (
+              <div className="p-4 rounded-2xl bg-[#F6FBFF] dark:bg-zinc-950 border border-[#CFE8F7] dark:border-zinc-800 text-xs sm:text-sm text-[#24445C] dark:text-zinc-200 leading-relaxed italic space-y-2 max-h-60 overflow-y-auto">
+                <p>“{memoirSummary}”</p>
+              </div>
+            )}
 
             <div className="flex items-center gap-3 pt-1">
               <label className="flex items-center gap-2 text-xs text-[#24445C] dark:text-zinc-300 cursor-pointer select-none">
@@ -1629,7 +1728,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
                   onChange={(e) => setSaveToMemory(e.target.checked)}
                   className="w-4 h-4 rounded text-[#3182CE] focus:ring-[#3182CE]"
                 />
-                同时将这段经历沉淀为「{aiChar?.name}」的长期记忆
+                同时将完整虚构共游总结沉淀至「{aiChar?.name}」记忆库（与现实隔离）
               </label>
             </div>
 
@@ -1643,7 +1742,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={handleConfirmEnd}
+                onClick={() => void handleConfirmEnd()}
                 className="px-6 py-2.5 rounded-xl bg-[#3182CE] hover:bg-[#2B6CB0] text-white text-xs font-bold shadow-md shadow-sky-500/20 transition"
               >
                 确认完结并归档

@@ -30,9 +30,14 @@ export interface AndroidNativeInfo {
 export interface ScreenUsageStatsResult {
   hasPermission: boolean;
   totalScreenTimeMinutes: number;
+  screenTimeAvailable?: boolean;
+  dataStatus?: 'ok' | 'incomplete' | 'unavailable' | 'permission_denied';
+  activePackageName?: string;
+  activeContinuousMs?: number;
   appUsageTimeMinutes: number;
   continuousUsageMinutes: number;
   minutes: number;
+  computedAtMs?: number;
 }
 
 export interface ShowAiMessageNotificationOptions {
@@ -124,8 +129,17 @@ export interface ForegroundAppStatusResult {
   iconDataUrl?: string;
   continuousUsageSeconds?: number;
   continuousUsageMinutes?: number;
+  continuousMs?: number;
+  todayTotalMs?: number;
   todayTotalMinutes?: number;
   todayScreenTimeMinutes?: number;
+  screenTimeAvailable?: boolean;
+  dataStatus?: 'ok' | 'incomplete' | 'unavailable' | 'permission_denied';
+  activePackageName?: string;
+  activeContinuousMs?: number;
+  sessionState?: 'active' | 'paused' | 'idle' | 'unknown';
+  pauseRemainingSeconds?: number;
+  computedAtMs?: number;
   lastSwitchAt?: number;
   source?: string;
   timestamp: number;

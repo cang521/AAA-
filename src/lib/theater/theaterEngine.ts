@@ -21,6 +21,10 @@ import {
   resolveDrawnRoleAssignment,
 } from './theaterDrawHelpers';
 import { applyAiConquestOutcome, buildConquestPromptSection } from './theaterConquest';
+import {
+  buildLayeredTheaterContext,
+  buildFullTheaterSummaryDigest,
+} from './theaterMemory';
 
 /**
  * 合并剧场动作与台词为统一气泡文本，确保括号内为动作神态描写、括号外为台词。
@@ -416,21 +420,12 @@ export async function sendTheaterChatMessage(
 
   const { userRole: resolvedUserRole, aiRole: resolvedAiRole } = getResolvedSessionRoles(session);
 
-  // 上下文扩展至当前会话最近 60 条消息
-  const allHistory = session.messages || [];
-  const maxHistoryCount = 60;
-  const recentMessages = allHistory.slice(-maxHistoryCount);
-
-  const formattedHistory = recentMessages.map((m, idx) => {
-    const isAi = m.sender === 'ai';
-    const isUser = m.sender === 'user';
-    const roleName = isUser ? resolvedUserRole.name : isAi ? resolvedAiRole.name : '【系统/命运】';
-    const unifiedBody = m.action && !m.text.includes(m.action)
-      ? `（${m.action.replace(/^[（\(]+|[）\)]+$/g, '')}） ${m.text}`
-      : m.text;
-    const thoughtsPart = isAi && m.thoughts ? ` [隐秘心声: ${m.thoughts}]` : '';
-    return `${idx + 1}. ${roleName}: ${unifiedBody}${thoughtsPart}`;
-  }).join('\n');
+  // 分层长线记忆上下文（突破固定最近60条限制：状态/伏笔 + 分段摘要 + 关键转折 + 早期关键词召回 + 近期双时间戳原文）
+  const layeredContext = buildLayeredTheaterContext(session, userMessageText, {
+    recentWindowSize: 28,
+    maxBudgetChars: 16000,
+  });
+  const formattedHistory = layeredContext.formattedPrompt;
 
   const formattedUserInput = actionText && !userMessageText.includes(actionText)
     ? `（${actionText.replace(/^[（\(]+|[）\)]+$/g, '')}）\n${userMessageText}`
@@ -499,7 +494,7 @@ export async function sendTheaterChatMessage(
 - 名字：${resolvedUserRole.name}
 - 身份：${resolvedUserRole.identity}
 ${worldBookPrompt}${conquestPromptSection ? `\n${conquestPromptSection}\n` : ''}
-【对话历史记录（最近${recentMessages.length}条，请保持剧情与情感递进的连续性）】
+【分层长线剧情记忆（总消息${layeredContext.stats.totalMessages}条｜近期原文${layeredContext.stats.recentWindowCount}条｜早期召回${layeredContext.stats.olderKeywordHitCount}条）】
 ${formattedHistory}
 
 【用户最新行动与发言】
@@ -601,6 +596,9 @@ ${responseSchemaSection}`;
     sender: 'ai',
     text: unifiedContent || '……',
     timestamp: Date.now(),
+    storyTime: parsed.updatedTime?.trim() || session.currentTime,
+    storyLocation: parsed.updatedLocation?.trim() || session.currentLocation,
+    chapter: parsed.updatedChapter?.trim() || session.chapter,
     thoughts: typeof parsed.thoughts === 'string' ? parsed.thoughts : '',
   };
 
@@ -617,21 +615,25 @@ ${responseSchemaSection}`;
 }
 
 /**
- * 生成完结回忆录
+ * 生成完结回忆录（返回显式成败状态，基于全历史分段摘要，不再仅取最后25条）
  */
-export async function generateTheaterMemoirSummary(session: TheaterSession): Promise<string> {
+export async function generateTheaterMemoirSummaryResult(
+  session: TheaterSession
+): Promise<{ ok: boolean; summary: string; errorMessage?: string }> {
   const { userRole, aiRole } = getResolvedSessionRoles(session);
   const apiConfig = getApiConfigForEngine();
   const { textApiConfig } = apiConfig;
 
-  const summaryPrompt = `请为以下「小剧场」角色扮演游戏会话生成一段文笔优美、感情细腻真挚的“结局回忆录”（150-250字），回顾用户(${userRole.name})与AI角色(${aiRole.name})在这场冒险中的转折与最终羁绊：
+  const fullDigest = buildFullTheaterSummaryDigest(session);
+
+  const summaryPrompt = `请为以下「小剧场」角色扮演游戏会话生成一段完整、细腻真挚且覆盖开头/中段转折/结局的“结局回忆录”（200-400字），回顾用户(${userRole.name})与AI角色(${aiRole.name})在这场虚构共游冒险中的完整脉络、关键选择与最终羁绊：
 【剧场标题】${session.title}
 【世界观】${session.worldBackground}
 【最终亲密度】${session.intimacy}/100
-【核心剧情片段回顾】
-${session.messages.slice(-25).map(m => `${m.sender === 'user' ? userRole.name : aiRole.name}: ${m.text}`).join('\n')}
+【全流程剧情脉络回顾】
+${fullDigest}
 
-请直接返回纯文本摘要，不需要JSON。`;
+请直接返回纯文本摘要，不需要JSON，也不要截断重要早期转折。`;
 
   try {
     await ensureBackendReady('theater-memoir');
@@ -645,12 +647,29 @@ ${session.messages.slice(-25).map(m => `${m.sender === 'user' ? userRole.name : 
         theaterType: 'memoir',
       }),
     });
-    const data = await res.json();
-    if (res.ok && data.ok && data.text) {
-      return data.text.trim();
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok && data?.text) {
+      return { ok: true, summary: data.text.trim() };
     }
-  } catch {}
+    return {
+      ok: false,
+      summary: '',
+      errorMessage: data?.errorMessage || data?.error || `生成总结失败 (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      summary: '',
+      errorMessage: err?.message || '网络连接失败，未能生成剧场总结',
+    };
+  }
+}
 
-  return `在这场名为《${session.title}》的旅程中，${userRole.name}与${aiRole.name}并肩经历了波折与考验，两人的故事在此刻定格，成为彼此心中最珍贵的记忆。`;
+export async function generateTheaterMemoirSummary(session: TheaterSession): Promise<string> {
+  const result = await generateTheaterMemoirSummaryResult(session);
+  if (result.ok && result.summary) return result.summary;
+  return `在这场名为《${session.title}》的虚构共游旅程（共${session.messages?.length || 0}条记录）中，${
+    getResolvedSessionRoles(session).userRole.name
+  }与${getResolvedSessionRoles(session).aiRole.name}经历了从初遇到结局的波折与考验。`;
 }
 

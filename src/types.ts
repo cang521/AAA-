@@ -822,6 +822,11 @@ export interface AppUsageDetail {
   iconDataUrl?: string;
   totalUsageMinutesToday: number;
   continuousUsageMinutes: number;
+  continuousUsageSeconds?: number;
+  todayTotalMs?: number;
+  continuousMs?: number;
+  sessionState?: 'active' | 'paused' | 'idle' | 'unknown';
+  pauseRemainingSeconds?: number;
   lastTimeUsed: number;
   isMonitored: boolean;
 }
@@ -830,6 +835,12 @@ export interface AppUsageListResult {
   hasPermission: boolean;
   apps: AppUsageDetail[];
   isSimulation?: boolean;
+  totalScreenTimeMinutes?: number;
+  screenTimeAvailable?: boolean;
+  dataStatus?: 'ok' | 'incomplete' | 'unavailable' | 'permission_denied';
+  activePackageName?: string;
+  activeContinuousMs?: number;
+  computedAtMs?: number;
 }
 
 export interface AppUsageMonitoringConfig {
@@ -1977,6 +1988,9 @@ export interface TheaterMessage {
   sender: 'user' | 'ai' | 'system' | 'narrator';
   text: string;
   timestamp: number;
+  storyTime?: string;
+  storyLocation?: string;
+  chapter?: string;
   action?: string;
   thoughts?: string;
   stateBefore?: TheaterStateSnapshot;
@@ -2041,6 +2055,25 @@ export interface TheaterConquestState {
   logs: TheaterConquestLogEntry[];
 }
 
+export interface TheaterLayeredMemorySegment {
+  id: string;
+  startIndex: number;
+  endIndex: number;
+  realDateRange: string;
+  storyTimeRange: string;
+  summary: string;
+  keyMessageIds: string[];
+}
+
+export interface TheaterLayeredMemory {
+  version: number;
+  updatedAt: number;
+  messageCountAtBuild: number;
+  segments: TheaterLayeredMemorySegment[];
+  keyEvents: string[];
+  foreshadowing: string[];
+}
+
 export interface TheaterSession {
   id: string;
   characterId: string;
@@ -2070,6 +2103,16 @@ export interface TheaterSession {
   memoirSyncedText?: string;
   status: 'playing' | 'paused' | 'ended';
   memoirSummary?: string;
+  memoirFailed?: boolean;
+  memoirErrorMessage?: string;
+  allowAiMemoryAccess?: boolean;
+  endedAt?: number;
+  endingEventId?: string;
+  endingReplySentAt?: number;
+  layeredMemory?: TheaterLayeredMemory;
+  sourceType?: 'theater';
+  realityScope?: 'fictional_story';
+  sharedActivity?: boolean;
   lastError?: {
     message: string;
     userMessageId?: string;

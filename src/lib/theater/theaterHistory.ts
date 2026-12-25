@@ -13,6 +13,10 @@ import {
   normalizeConquestState,
   normalizeConquestStats,
 } from './theaterConquest';
+import {
+  invalidateTheaterDerivedMemory,
+  removeTheaterMemoryForSession,
+} from './theaterMemory';
 
 export function cloneConquestState(c?: TheaterConquestState): TheaterConquestState | undefined {
   const norm = normalizeConquestState(c);
@@ -71,25 +75,7 @@ export function applySnapshotToSession(
  * remove only that exact entry upon rollback/truncation, without touching any other memories.
  */
 export function removeSyncedTheaterMemoirIfNeeded(session: TheaterSession): void {
-  if (!session.memoirSyncedText) return;
-  const targetAiId = session.selectedAiId || session.characterId;
-  try {
-    if (typeof localStorage === 'undefined') return;
-    const raw = localStorage.getItem('phone_ai_characters');
-    if (!raw) return;
-    const chars: AiCharacter[] = JSON.parse(raw);
-    if (!Array.isArray(chars)) return;
-    const idx = chars.findIndex((c) => c.id === targetAiId);
-    if (idx >= 0 && Array.isArray(chars[idx].memories)) {
-      const nextMemories = chars[idx].memories.filter((m) => m !== session.memoirSyncedText);
-      if (nextMemories.length !== chars[idx].memories.length) {
-        chars[idx].memories = nextMemories;
-        localStorage.setItem('phone_ai_characters', JSON.stringify(chars));
-      }
-    }
-  } catch (e) {
-    console.warn('Failed to rollback synced theater memoir:', e);
-  }
+  removeTheaterMemoryForSession(session);
 }
 
 function subtractConquestDelta(
@@ -180,15 +166,17 @@ export function truncateAndRollbackSession(
     lastKeptAfter ||
     (keptMessages.length <= 1 ? session.initialBaselineSnapshot : undefined);
 
-  let nextSession: TheaterSession = {
+  let nextSession: TheaterSession = invalidateTheaterDerivedMemory({
     ...session,
     messages: keptMessages,
     memoirSummary: undefined,
+    memoirFailed: undefined,
+    memoirErrorMessage: undefined,
     memoirSyncedText: undefined,
     status: session.status === 'ended' ? 'playing' : session.status,
     lastError: undefined,
     updatedAt: Date.now(),
-  };
+  });
 
   if (fallbackSnap) {
     nextSession = applySnapshotToSession(nextSession, fallbackSnap);
@@ -376,7 +364,7 @@ export function removeSingleAiMessageAndRollback(
     };
   }
 
-  return {
+  return invalidateTheaterDerivedMemory({
     ...session,
     messages: nextMessages,
     currentLocation: nextLocation,
@@ -387,7 +375,7 @@ export function removeSingleAiMessageAndRollback(
     tempMemories: nextTempMemories,
     lastError: undefined,
     updatedAt: Date.now(),
-  };
+  });
 }
 
 export interface TheaterPlotCheckpoint {

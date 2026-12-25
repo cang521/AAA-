@@ -73,6 +73,7 @@ import android.os.SystemClock;
 import android.util.LruCache;
 import com.aistudio.aiphone.alarm.ScheduledAlarmManager;
 import com.aistudio.aiphone.applock.AppLockStore;
+import com.aistudio.aiphone.applock.AppUsageSessionTracker;
 import com.aistudio.aiphone.applock.SceneBreakActivity;
 import com.aistudio.aiphone.applock.SceneSession;
 import com.aistudio.aiphone.applock.NativeAppLimitMonitor;
@@ -1365,71 +1366,34 @@ public class AndroidPermissionBridge extends Plugin {
             long lastSwitchAt = 0L;
             long todayPkgTotalMs = 0L;
             long totalScreenMsToday = 0L;
+            boolean screenTimeAvailable = false;
+            String dataStatus = usageGranted ? "incomplete" : "permission_denied";
+            String activePkgFromTracker = "";
+            long activeContinuousMs = 0L;
+            String sessionState = "idle";
+            int pauseRemainingSeconds = 0;
             String source = "";
+            AppUsageSessionTracker.Snapshot usageSnap = null;
 
             if (usageGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                UsageStatsManager usm = (UsageStatsManager) context.getSystemService(Context.USAGE_STATS_SERVICE);
-                if (usm != null) {
-                    java.util.Calendar cal = java.util.Calendar.getInstance();
-                    cal.set(java.util.Calendar.HOUR_OF_DAY, 0);
-                    cal.set(java.util.Calendar.MINUTE, 0);
-                    cal.set(java.util.Calendar.SECOND, 0);
-                    cal.set(java.util.Calendar.MILLISECOND, 0);
-                    long todayMidnight = cal.getTimeInMillis();
-                    long queryStart = Math.min(todayMidnight, now - 6 * 3600_000L);
+                usageSnap = AppUsageSessionTracker.computeSnapshot(context, now);
+                totalScreenMsToday = usageSnap.totalScreenOnTodayMs;
+                screenTimeAvailable = usageSnap.screenTimeAvailable;
+                dataStatus = usageSnap.dataStatus;
+                activePkgFromTracker = usageSnap.activePackageName;
+                activeContinuousMs = usageSnap.activeContinuousMs;
 
-                    UsageEvents events = usm.queryEvents(queryStart, now);
-                    String activePkgFromEvents = "";
-                    long activeStartFromEvents = 0L;
-                    long latestEventTs = 0L;
-
-                    if (events != null) {
-                        UsageEvents.Event event = new UsageEvents.Event();
-                        while (events.hasNextEvent()) {
-                            events.getNextEvent(event);
-                            String pkg = event.getPackageName();
-                            int type = event.getEventType();
-                            long ts = event.getTimeStamp();
-                            if (pkg == null || pkg.isEmpty()) continue;
-
-                            if (type == UsageEvents.Event.ACTIVITY_RESUMED) {
-                                if (!pkg.equals(activePkgFromEvents) || activeStartFromEvents <= 0L) {
-                                    activeStartFromEvents = ts;
-                                }
-                                activePkgFromEvents = pkg;
-                                latestEventTs = ts;
-                            } else if (type == UsageEvents.Event.ACTIVITY_PAUSED) {
-                                if (pkg.equals(activePkgFromEvents)) {
-                                    // Keep activePkgFromEvents until replaced or screen locked, but reset start if paused long
-                                }
-                            } else if (type == 16 /* SCREEN_NON_INTERACTIVE */ || type == 18 /* KEYGUARD_SHOWN */ || type == 26 /* DEVICE_SHUTDOWN */) {
-                                activePkgFromEvents = "";
-                                activeStartFromEvents = 0L;
-                            }
-                        }
-                    }
-
-                    List<UsageStats> statsList = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, todayMidnight, now);
-                    java.util.Map<String, Long> pkgTodayMap = new java.util.HashMap<>();
-                    if (statsList != null) {
-                        for (UsageStats st : statsList) {
-                            long fg = st.getTotalTimeInForeground();
-                            if (fg > 0) {
-                                totalScreenMsToday += fg;
-                                Long prev = pkgTodayMap.get(st.getPackageName());
-                                pkgTodayMap.put(st.getPackageName(), (prev != null ? prev : 0L) + fg);
-                            }
-                        }
-                    }
-
-                    if (!activePkgFromEvents.isEmpty()) {
-                        detectedPkg = activePkgFromEvents;
-                        sessionStartMs = activeStartFromEvents;
-                        lastSwitchAt = latestEventTs > 0L ? latestEventTs : activeStartFromEvents;
-                        source = "usage_stats";
-                        Long tot = pkgTodayMap.get(detectedPkg);
-                        if (tot != null) todayPkgTotalMs = tot;
-                    }
+                if (activePkgFromTracker != null && !activePkgFromTracker.isEmpty()) {
+                    AppUsageSessionTracker.AppSummary activeSum = usageSnap.apps.get(activePkgFromTracker);
+                    detectedPkg = activePkgFromTracker;
+                    sessionStartMs = activeSum != null && activeSum.activeStartMs > 0L
+                        ? activeSum.activeStartMs
+                        : (now - activeContinuousMs);
+                    lastSwitchAt = activeSum != null && activeSum.lastTimeUsedMs > 0L ? activeSum.lastTimeUsedMs : now;
+                    todayPkgTotalMs = activeSum != null ? activeSum.todayTotalMs : 0L;
+                    sessionState = activeSum != null ? activeSum.state : "active";
+                    pauseRemainingSeconds = activeSum != null ? activeSum.pauseRemainingSeconds : 0;
+                    source = "usage_events";
                 }
             }
 
@@ -1438,30 +1402,59 @@ public class AndroidPermissionBridge extends Plugin {
                 String accPkg = AiAccessibilityService.getLatestForegroundPackage();
                 long accTs = AiAccessibilityService.getLatestForegroundChangedAt();
                 long accElapsed = AiAccessibilityService.getLatestForegroundChangedElapsedAt();
-                if (accPkg != null && !accPkg.isEmpty()) {
+                if (accPkg != null && !accPkg.isEmpty() && !AppUsageSessionTracker.isIgnoredSystemUiPackage(accPkg)) {
                     if (detectedPkg.isEmpty()) {
                         detectedPkg = accPkg;
                         sessionStartMs = accTs > 0L ? accTs : now;
                         lastSwitchAt = accTs > 0L ? accTs : now;
                         accElapsedStart = accElapsed;
                         source = "accessibility";
+                        if (usageSnap != null) {
+                            AppUsageSessionTracker.AppSummary sum = usageSnap.apps.get(accPkg);
+                            if (sum != null) {
+                                todayPkgTotalMs = sum.todayTotalMs;
+                                activeContinuousMs = sum.continuousMs;
+                                sessionState = sum.state;
+                                pauseRemainingSeconds = sum.pauseRemainingSeconds;
+                            }
+                        }
                     } else if (accTs > lastSwitchAt && !accPkg.equals(detectedPkg)) {
                         detectedPkg = accPkg;
                         sessionStartMs = accTs;
                         lastSwitchAt = accTs;
                         accElapsedStart = accElapsed;
-                        source = "accessibility+usage_stats";
+                        source = "accessibility+usage_events";
+                        if (usageSnap != null) {
+                            AppUsageSessionTracker.AppSummary sum = usageSnap.apps.get(accPkg);
+                            if (sum != null) {
+                                todayPkgTotalMs = sum.todayTotalMs;
+                                activeContinuousMs = sum.continuousMs;
+                                sessionState = sum.state;
+                                pauseRemainingSeconds = sum.pauseRemainingSeconds;
+                            } else {
+                                todayPkgTotalMs = 0L;
+                                activeContinuousMs = 0L;
+                                sessionState = "active";
+                                pauseRemainingSeconds = 0;
+                            }
+                        }
                     } else if (accPkg.equals(detectedPkg)) {
-                        source = "accessibility+usage_stats";
+                        source = "accessibility+usage_events";
                     }
                 }
             }
+
+            ret.put("screenTimeAvailable", screenTimeAvailable);
+            ret.put("dataStatus", dataStatus);
+            ret.put("computedAtMs", now);
+            ret.put("activePackageName", activePkgFromTracker != null ? activePkgFromTracker : "");
+            ret.put("activeContinuousMs", Math.max(0L, activeContinuousMs));
 
             if (detectedPkg.isEmpty()) {
                 ret.put("available", false);
                 ret.put("unavailableReason", usageGranted ? "NO_ACTIVE_FOREGROUND_EVENT" : "USAGE_STATS_DENIED");
                 ret.put("message", usageGranted ? "暂未捕获到有效的前台应用切换事件（可能刚解锁或处于桌面）。" : "未授权使用情况访问权限，无法识别当前前台 App。");
-                ret.put("todayScreenTimeMinutes", (int) (totalScreenMsToday / 60_000L));
+                ret.put("todayScreenTimeMinutes", screenTimeAvailable ? (int) (totalScreenMsToday / 60_000L) : 0);
                 call.resolve(ret);
                 return;
             }
@@ -1469,14 +1462,16 @@ public class AndroidPermissionBridge extends Plugin {
             String appName = resolveAppLabel(pm, detectedPkg);
             String iconDataUrl = getOrCacheAppIconBase64(pm, detectedPkg);
             long contMs;
-            if (accElapsedStart > 0L && SystemClock.elapsedRealtime() >= accElapsedStart) {
+            if (activeContinuousMs > 0L) {
+                contMs = activeContinuousMs;
+            } else if (accElapsedStart > 0L && SystemClock.elapsedRealtime() >= accElapsedStart) {
                 contMs = SystemClock.elapsedRealtime() - accElapsedStart;
             } else {
                 contMs = sessionStartMs > 0L && now >= sessionStartMs ? (now - sessionStartMs) : 0L;
             }
             int contSecs = (int) Math.max(0L, contMs / 1000L);
             int contMins = contSecs / 60;
-            int todayPkgMins = (int) Math.max(contMins, todayPkgTotalMs / 60_000L);
+            int todayPkgMins = (int) Math.max(0L, todayPkgTotalMs / 60_000L);
 
             ret.put("available", true);
             ret.put("packageName", detectedPkg);
@@ -1484,8 +1479,12 @@ public class AndroidPermissionBridge extends Plugin {
             ret.put("iconDataUrl", iconDataUrl != null ? iconDataUrl : "");
             ret.put("continuousUsageSeconds", contSecs);
             ret.put("continuousUsageMinutes", contMins);
+            ret.put("continuousMs", contMs);
+            ret.put("todayTotalMs", todayPkgTotalMs);
             ret.put("todayTotalMinutes", todayPkgMins);
-            ret.put("todayScreenTimeMinutes", (int) (totalScreenMsToday / 60_000L));
+            ret.put("sessionState", sessionState);
+            ret.put("pauseRemainingSeconds", pauseRemainingSeconds);
+            ret.put("todayScreenTimeMinutes", screenTimeAvailable ? (int) (totalScreenMsToday / 60_000L) : 0);
             ret.put("lastSwitchAt", lastSwitchAt > 0L ? lastSwitchAt : now);
             ret.put("source", source);
             call.resolve(ret);
@@ -1638,77 +1637,34 @@ public class AndroidPermissionBridge extends Plugin {
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                UsageStatsManager usm = (UsageStatsManager) context.getSystemService(Context.USAGE_STATS_SERVICE);
-                if (usm != null) {
-                    long now = System.currentTimeMillis();
-                    java.util.Calendar cal = java.util.Calendar.getInstance();
-                    cal.set(java.util.Calendar.HOUR_OF_DAY, 0);
-                    cal.set(java.util.Calendar.MINUTE, 0);
-                    cal.set(java.util.Calendar.SECOND, 0);
-                    cal.set(java.util.Calendar.MILLISECOND, 0);
-                    long startTime = cal.getTimeInMillis();
+                long now = System.currentTimeMillis();
+                AppUsageSessionTracker.Snapshot snap = AppUsageSessionTracker.computeSnapshot(context, now);
+                String myPackage = context.getPackageName();
+                AppUsageSessionTracker.AppSummary myApp = snap.apps.get(myPackage);
+                long appMs = myApp != null ? myApp.todayTotalMs : 0L;
+                int totalMinutes = snap.screenTimeAvailable ? (int) (snap.totalScreenOnTodayMs / 60_000L) : 0;
+                int appMinutes = (int) (appMs / 60_000L);
+                int continuousMinutes = (int) (snap.activeContinuousMs / 60_000L);
 
-                    List<UsageStats> statsList = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, startTime, now);
-                    long totalForegroundMs = 0;
-                    long appMs = 0;
-
-                    if (statsList != null) {
-                        String myPackage = context.getPackageName();
-                        for (UsageStats stats : statsList) {
-                            long fgTime = stats.getTotalTimeInForeground();
-                            if (fgTime > 0) {
-                                totalForegroundMs += fgTime;
-                                if (myPackage.equals(stats.getPackageName())) {
-                                    appMs += fgTime;
-                                }
-                            }
-                        }
-                    }
-
-                    // Compute genuine active continuous session minutes instead of copying totalMinutes
-                    long continuousSessionMs = 0L;
-                    UsageEvents events = usm.queryEvents(Math.min(startTime, now - 6 * 3600_000L), now);
-                    if (events != null) {
-                        String activePkg = "";
-                        long activeStart = 0L;
-                        UsageEvents.Event ev = new UsageEvents.Event();
-                        while (events.hasNextEvent()) {
-                            events.getNextEvent(ev);
-                            int et = ev.getEventType();
-                            String p = ev.getPackageName();
-                            if (p == null) continue;
-                            if (et == UsageEvents.Event.ACTIVITY_RESUMED) {
-                                if (!p.equals(activePkg) || activeStart <= 0L) {
-                                    activeStart = ev.getTimeStamp();
-                                }
-                                activePkg = p;
-                            } else if (et == 16 /* SCREEN_NON_INTERACTIVE */ || et == 18 /* KEYGUARD_SHOWN */ || et == 26 /* DEVICE_SHUTDOWN */) {
-                                activePkg = "";
-                                activeStart = 0L;
-                            }
-                        }
-                        if (!activePkg.isEmpty() && activeStart > 0L && now > activeStart) {
-                            continuousSessionMs = now - activeStart;
-                        }
-                    }
-
-                    int totalMinutes = (int) (totalForegroundMs / (1000 * 60));
-                    int appMinutes = (int) (appMs / (1000 * 60));
-                    int continuousMinutes = (int) (continuousSessionMs / (1000 * 60));
-
-                    ret.put("totalScreenTimeMinutes", totalMinutes);
-                    ret.put("appUsageTimeMinutes", appMinutes);
-                    ret.put("continuousUsageMinutes", continuousMinutes);
-                    ret.put("minutes", totalMinutes);
-                    call.resolve(ret);
-                    return;
-                }
+                ret.put("totalScreenTimeMinutes", totalMinutes);
+                ret.put("screenTimeAvailable", snap.screenTimeAvailable);
+                ret.put("dataStatus", snap.dataStatus);
+                ret.put("activePackageName", snap.activePackageName);
+                ret.put("activeContinuousMs", snap.activeContinuousMs);
+                ret.put("appUsageTimeMinutes", appMinutes);
+                ret.put("continuousUsageMinutes", continuousMinutes);
+                ret.put("minutes", totalMinutes);
+                ret.put("computedAtMs", now);
+                call.resolve(ret);
+                return;
             }
         } catch (Exception e) {
-            Log.w(TAG, "Failed to query UsageStatsManager:", e);
+            Log.w(TAG, "Failed to query AppUsageSessionTracker:", e);
         }
 
         ret.put("totalScreenTimeMinutes", 0);
+        ret.put("screenTimeAvailable", false);
+        ret.put("dataStatus", "unavailable");
         ret.put("appUsageTimeMinutes", 0);
         ret.put("continuousUsageMinutes", 0);
         ret.put("minutes", 0);
@@ -1749,76 +1705,22 @@ public class AndroidPermissionBridge extends Plugin {
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                UsageStatsManager usm = (UsageStatsManager) context.getSystemService(Context.USAGE_STATS_SERVICE);
                 PackageManager pm = context.getPackageManager();
-
-                if (usm != null && pm != null) {
+                if (pm != null) {
                     long now = System.currentTimeMillis();
-                    java.util.Calendar cal = java.util.Calendar.getInstance();
-                    cal.set(java.util.Calendar.HOUR_OF_DAY, 0);
-                    cal.set(java.util.Calendar.MINUTE, 0);
-                    cal.set(java.util.Calendar.SECOND, 0);
-                    cal.set(java.util.Calendar.MILLISECOND, 0);
-                    long todayMidnight = cal.getTimeInMillis();
+                    AppUsageSessionTracker.Snapshot snap = AppUsageSessionTracker.computeSnapshot(context, now);
+                    String selfPkg = context.getPackageName();
 
-                    List<UsageStats> statsList = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, todayMidnight, now);
-                    java.util.Map<String, Long> totalTimeMap = new java.util.HashMap<>();
-                    java.util.Map<String, Long> lastTimeUsedMap = new java.util.HashMap<>();
-
-                    if (statsList != null) {
-                        for (UsageStats stats : statsList) {
-                            if (stats.getTotalTimeInForeground() > 0) {
-                                String pkg = stats.getPackageName();
-                                Long existingTotal = totalTimeMap.get(pkg);
-                                totalTimeMap.put(pkg, (existingTotal != null ? existingTotal : 0L) + stats.getTotalTimeInForeground());
-                                Long existingLast = lastTimeUsedMap.get(pkg);
-                                long lastUsedVal = stats.getLastTimeUsed();
-                                if (existingLast == null || lastUsedVal > existingLast) {
-                                    lastTimeUsedMap.put(pkg, lastUsedVal);
-                                }
-                            }
-                        }
-                    }
-
-                    UsageEvents events = usm.queryEvents(todayMidnight, now);
-                    java.util.Map<String, Long> resumedAtMap = new java.util.HashMap<>();
-                    java.util.Map<String, Long> continuousTimeMap = new java.util.HashMap<>();
-
-                    if (events != null) {
-                        UsageEvents.Event event = new UsageEvents.Event();
-                        while (events.hasNextEvent()) {
-                            events.getNextEvent(event);
-                            String pkg = event.getPackageName();
-                            int eventType = event.getEventType();
-                            long eventTime = event.getTimeStamp();
-
-                            if (eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
-                                resumedAtMap.put(pkg, eventTime);
-                            } else if (eventType == UsageEvents.Event.ACTIVITY_PAUSED ||
-                                       eventType == 18 /* KEYGUARD_SHOWN */ ||
-                                       eventType == 26 /* DEVICE_SHUTDOWN */) {
-                                Long resTime = resumedAtMap.remove(pkg);
-                                if (resTime != null && eventTime > resTime) {
-                                    long dur = eventTime - resTime;
-                                    continuousTimeMap.put(pkg, dur);
-                                }
-                            }
-                        }
-
-                        for (java.util.Map.Entry<String, Long> entry : resumedAtMap.entrySet()) {
-                            String pkg = entry.getKey();
-                            long resTime = entry.getValue();
-                            if (now > resTime) {
-                                continuousTimeMap.put(pkg, now - resTime);
-                            }
-                        }
-                    }
-
+                    java.util.Set<String> seen = new java.util.HashSet<>();
                     com.getcapacitor.JSArray appArray = new com.getcapacitor.JSArray();
-                    for (String pkg : totalTimeMap.keySet()) {
-                        long totalMs = totalTimeMap.get(pkg);
-                        long lastUsed = lastTimeUsedMap.containsKey(pkg) ? lastTimeUsedMap.get(pkg) : 0;
-                        long contMs = continuousTimeMap.containsKey(pkg) ? continuousTimeMap.get(pkg) : 0;
+
+                    // 1) All apps captured in UsageEvents (including event-only apps missed by queryUsageStats)
+                    for (AppUsageSessionTracker.AppSummary sum : snap.apps.values()) {
+                        String pkg = sum.packageName;
+                        if (pkg == null || pkg.isEmpty() || AppUsageSessionTracker.isIgnoredSystemUiPackage(pkg)) {
+                            continue;
+                        }
+                        seen.add(pkg);
 
                         String label = resolveAppLabel(pm, pkg);
                         String iconDataUrl = getOrCacheAppIconBase64(pm, pkg);
@@ -1829,13 +1731,55 @@ public class AndroidPermissionBridge extends Plugin {
                         if (iconDataUrl != null && !iconDataUrl.isEmpty()) {
                             appObj.put("iconDataUrl", iconDataUrl);
                         }
-                        appObj.put("totalUsageMinutesToday", (int) (totalMs / (1000 * 60)));
-                        appObj.put("continuousUsageMinutes", (int) (contMs / (1000 * 60)));
-                        appObj.put("lastTimeUsed", lastUsed);
+                        appObj.put("totalUsageMinutesToday", (int) (sum.todayTotalMs / 60_000L));
+                        appObj.put("todayTotalMs", sum.todayTotalMs);
+                        appObj.put("continuousUsageMinutes", (int) (sum.continuousMs / 60_000L));
+                        appObj.put("continuousUsageSeconds", (int) (sum.continuousMs / 1000L));
+                        appObj.put("continuousMs", sum.continuousMs);
+                        appObj.put("sessionState", sum.state);
+                        appObj.put("pauseRemainingSeconds", sum.pauseRemainingSeconds);
+                        appObj.put("lastTimeUsed", sum.lastTimeUsedMs);
                         appArray.put(appObj);
                     }
 
+                    // 2) Also include launchable installed apps not yet seen in today's events so user can whitelist them
+                    try {
+                        Intent mainIntent = new Intent(Intent.ACTION_MAIN, null);
+                        mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+                        List<ResolveInfo> resolveList = pm.queryIntentActivities(mainIntent, 0);
+                        if (resolveList != null) {
+                            for (ResolveInfo ri : resolveList) {
+                                if (ri == null || ri.activityInfo == null) continue;
+                                String pkg = ri.activityInfo.packageName;
+                                if (pkg == null || pkg.isEmpty() || pkg.equals(selfPkg) || seen.contains(pkg)) continue;
+                                seen.add(pkg);
+                                CharSequence labelSeq = ri.loadLabel(pm);
+                                String label = (labelSeq != null && labelSeq.length() > 0) ? labelSeq.toString().trim() : resolveAppLabel(pm, pkg);
+
+                                JSObject appObj = new JSObject();
+                                appObj.put("packageName", pkg);
+                                appObj.put("appName", label);
+                                appObj.put("totalUsageMinutesToday", 0);
+                                appObj.put("todayTotalMs", 0L);
+                                appObj.put("continuousUsageMinutes", 0);
+                                appObj.put("continuousUsageSeconds", 0);
+                                appObj.put("continuousMs", 0L);
+                                appObj.put("sessionState", "idle");
+                                appObj.put("pauseRemainingSeconds", 0);
+                                appObj.put("lastTimeUsed", 0L);
+                                appArray.put(appObj);
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+
                     ret.put("apps", appArray);
+                    ret.put("totalScreenTimeMinutes", snap.screenTimeAvailable ? (int) (snap.totalScreenOnTodayMs / 60_000L) : 0);
+                    ret.put("screenTimeAvailable", snap.screenTimeAvailable);
+                    ret.put("dataStatus", snap.dataStatus);
+                    ret.put("activePackageName", snap.activePackageName);
+                    ret.put("activeContinuousMs", snap.activeContinuousMs);
+                    ret.put("computedAtMs", now);
+                    ret.put("isSimulation", false);
                     call.resolve(ret);
                     return;
                 }
@@ -1845,6 +1789,8 @@ public class AndroidPermissionBridge extends Plugin {
         }
 
         ret.put("apps", new com.getcapacitor.JSArray());
+        ret.put("screenTimeAvailable", false);
+        ret.put("dataStatus", "unavailable");
         call.resolve(ret);
     }
 

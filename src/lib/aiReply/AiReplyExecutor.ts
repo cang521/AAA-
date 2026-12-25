@@ -39,6 +39,7 @@ import {
   markCrossChannelAiRepliedInPrivate,
   markCrossChannelUserReplied,
 } from '../crossChannel/crossChannelStore';
+import { loadTheaterCoPlayPromptBlock } from '../theater/theaterMemory';
 import {
   buildRecentInnerThoughts,
   sanitizeUnifiedTextField,
@@ -296,9 +297,15 @@ export async function executeAiReplyTask(
   if (effectiveUserMessage && !task.isReroll) {
     markCrossChannelUserReplied(activeCharacter.id, effectiveUserMessage);
   }
+  const theaterCoPlayContext = isAiPaused
+    ? ''
+    : await loadTheaterCoPlayPromptBlock(activeCharacter.id).catch(() => '');
+  const groupTransitionContext = isAiPaused
+    ? ''
+    : buildGroupToPrivateTransitionPromptBlock(activeCharacter.id) || '';
   const crossChannelTransitionContext = isAiPaused
     ? undefined
-    : buildGroupToPrivateTransitionPromptBlock(activeCharacter.id);
+    : [groupTransitionContext, theaterCoPlayContext].filter(Boolean).join('\n\n') || undefined;
 
   const sentSnapshotMemories = Array.isArray(activeCharacter.memories)
     ? [...activeCharacter.memories]

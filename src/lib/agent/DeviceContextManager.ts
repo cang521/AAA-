@@ -27,7 +27,11 @@ export interface DeviceContextState {
   appCategory: string;
   foregroundDurationMinutes: number; // 连续使用时间
   continuousUsageSeconds?: number;
-  totalScreenTimeMinutes?: number; // 累计屏幕使用时间 (今日总亮屏)
+  totalScreenTimeMinutes?: number; // 累计屏幕使用时间 (今日总亮屏，仅来自屏幕交互事件)
+  screenTimeAvailable?: boolean;
+  dataStatus?: 'ok' | 'incomplete' | 'unavailable' | 'permission_denied';
+  sessionState?: 'active' | 'paused' | 'idle' | 'unknown';
+  pauseRemainingSeconds?: number;
   appUsageTimeMinutes?: number; // 应用自身或当前前台应用今日使用时间
   currentScene: SceneId;
   batteryLevel: number;
@@ -71,6 +75,9 @@ export interface AiGatedDeviceContext {
     continuousUsageMinutes: number;
     todayTotalMinutes: number;
     todayScreenTimeMinutes: number;
+    screenTimeAvailable?: boolean;
+    sessionState?: 'active' | 'paused' | 'idle' | 'unknown';
+    pauseRemainingSeconds?: number;
     source: string;
     lastSwitchAt?: number;
     timestamp: number;
@@ -253,8 +260,11 @@ class DeviceContextManager {
           continuousUsageSeconds: fg.continuousUsageSeconds || 0,
           continuousUsageMinutes: fg.continuousUsageMinutes || 0,
           todayTotalMinutes: fg.todayTotalMinutes || 0,
-          todayScreenTimeMinutes: fg.todayScreenTimeMinutes || 0,
-          source: fg.source || 'usage_stats',
+          todayScreenTimeMinutes: fg.screenTimeAvailable === false ? 0 : fg.todayScreenTimeMinutes || 0,
+          screenTimeAvailable: fg.screenTimeAvailable,
+          sessionState: fg.sessionState,
+          pauseRemainingSeconds: fg.pauseRemainingSeconds,
+          source: fg.source || 'usage_events',
           lastSwitchAt: fg.lastSwitchAt,
           timestamp: fg.timestamp || Date.now(),
         };
@@ -338,7 +348,11 @@ class DeviceContextManager {
         appCategory: currentScene,
         foregroundDurationMinutes: visible ? continuousMins : 0,
         continuousUsageSeconds: visible && fg.available ? fg.continuousUsageSeconds || 0 : 0,
-        totalScreenTimeMinutes: !visible ? 0 : fg.todayScreenTimeMinutes ?? this.nativeTotalScreenTimeCache,
+        totalScreenTimeMinutes: !visible || fg.screenTimeAvailable === false ? 0 : fg.todayScreenTimeMinutes ?? this.nativeTotalScreenTimeCache,
+        screenTimeAvailable: visible ? fg.screenTimeAvailable : false,
+        dataStatus: fg.dataStatus,
+        sessionState: visible ? fg.sessionState : 'idle',
+        pauseRemainingSeconds: visible ? fg.pauseRemainingSeconds : 0,
         appUsageTimeMinutes: !visible ? 0 : fg.todayTotalMinutes ?? this.nativeAppUsageTimeCache,
         currentScene,
         batteryLevel: battery.isSupported ? battery.level : 0,

@@ -19,6 +19,9 @@
 | `time` | 8. 时间感知测试 | `TimeTest.tsx` | `timeTestRunner.ts` | `DiagnosticClock.java` |
 | `identity` | 9. AI身份模式测试 | `IdentityTest.tsx` | `identityTestRunner.ts` | — |
 | `message_mode` | 10. 消息发送方式测试 | `MessageModeTest.tsx` | `messageModeTestRunner.ts` | — |
+| `app_usage` | 11. 应用使用监测测试 | `AppUsageTest.tsx` | `appUsageTestRunner.ts` | — |
+| `theater_memory` | 12. 小剧场记忆与检索测试 | `TheaterMemoryTest.tsx` | `theaterMemoryTestRunner.ts` | — |
+| `theater_transition` | 13. 剧场与微信衔接测试 | `TheaterTransitionTest.tsx` | `theaterTransitionTestRunner.ts` | — |
 | `core` | 公共架构（首页/角色/报告/历史/自检） | `TestHome.tsx`、`TestCharacterSelector.tsx`、`TestReport.tsx`、`TestHistory.tsx` | `testTypes.ts`、`testRegistry.ts`、`testRunner.ts`、`testContext.ts`、`testClock.ts`、`testDataIsolation.ts`、`testReportStore.ts` | `DiagnosticTestContext.java`、`DiagnosticResult.java` |
 
 ---
@@ -54,6 +57,9 @@
 - `src/lib/agent/AiCapabilityGuard.ts`：`aiCapabilityGuard.canExecute`
 - `src/lib/apiConfigStore.ts`：`loadApiSettings`
 - `src/lib/storage.ts`：`loadCharacters`、`loadApiLogs`
+- `src/lib/agent/appUsageCalculator.ts`：`computeUsageFromEvents`、`formatRecentUsedLabel`、`formatUsageDuration`、`getLocalMidnightMs`、`APP_CONTINUOUS_PAUSE_GRACE_MS`
+- `src/lib/theater/theaterMemory.ts`：`buildLayeredTheaterContext`、`buildFullTheaterSummaryDigest`、`searchTheaterSessionsList`、`formatTheaterCoPlayPromptBlockFromSessions`、`triggerPostTheaterWeChatReply`、`buildTheaterEndingEventId`、`formatRealDateShort`
+- `src/lib/theater/theaterHistory.ts`：`truncateAndRollbackSession`
 - `android/.../proactive/ProactiveBackgroundStore.java`：`hasStateSnapshot`、`getDeviceLifeState`、`searchMemoryIndexForCharacter`
 
 ---

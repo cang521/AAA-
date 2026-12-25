@@ -40,6 +40,9 @@ import { MemoryTest } from './MemoryTest';
 import { TimeTest } from './TimeTest';
 import { IdentityTest } from './IdentityTest';
 import { MessageModeTest } from './MessageModeTest';
+import { AppUsageTest } from './AppUsageTest';
+import { TheaterMemoryTest } from './TheaterMemoryTest';
+import { TheaterTransitionTest } from './TheaterTransitionTest';
 
 interface TestingAppProps {
   onBack: () => void;
@@ -320,6 +323,12 @@ export const TestingApp: React.FC<TestingAppProps> = ({ onBack }) => {
         return <IdentityTest character={activeCharacter} isDark={isDark} />;
       case 'message_mode':
         return <MessageModeTest character={activeCharacter} isDark={isDark} />;
+      case 'app_usage':
+        return <AppUsageTest character={activeCharacter} isDark={isDark} />;
+      case 'theater_memory':
+        return <TheaterMemoryTest character={activeCharacter} isDark={isDark} />;
+      case 'theater_transition':
+        return <TheaterTransitionTest character={activeCharacter} isDark={isDark} />;
       default:
         return null;
     }
