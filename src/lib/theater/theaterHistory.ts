@@ -143,7 +143,8 @@ function adjustSnapshotByRemovedDelta(
  */
 export function truncateAndRollbackSession(
   session: TheaterSession,
-  keepCount: number
+  keepCount: number,
+  preview = false
 ): TheaterSession {
   const safeKeepCount = Math.max(0, Math.min(keepCount, session.messages.length));
   const keptMessages = session.messages.slice(0, safeKeepCount);
@@ -153,18 +154,15 @@ export function truncateAndRollbackSession(
     return session;
   }
 
-  removeSyncedTheaterMemoirIfNeeded(session);
+  if (!preview) removeSyncedTheaterMemoirIfNeeded(session);
   const removedIds = new Set(removedMessages.map((m) => m.id));
 
-  // Preferred exact rollback: use `stateBefore` from the earliest removed message that carries it
-  const firstSnapshotBeforeRemoved = removedMessages.find((m) => m.stateBefore)?.stateBefore;
-  // Secondary exact rollback: use `stateAfter` of the last surviving message
-  const lastKeptAfter = [...keptMessages].reverse().find((m) => m.stateAfter)?.stateAfter;
-  // Tertiary fallback: initialBaselineSnapshot when truncating down to 0
-  const fallbackSnap =
-    firstSnapshotBeforeRemoved ||
-    lastKeptAfter ||
-    (keptMessages.length <= 1 ? session.initialBaselineSnapshot : undefined);
+  // Only snapshots adjacent to the cut describe the correct turn. Older builds
+  // saved stateBefore on user messages but stateAfter only on the opening.
+  const previous = keptMessages[keptMessages.length - 1];
+  const fallbackSnap = removedMessages[0].stateBefore ?? previous?.stateAfter ??
+    (previous && previous.sender !== 'ai' ? previous.stateBefore : undefined) ??
+    (safeKeepCount <= 1 ? session.initialBaselineSnapshot : undefined);
 
   let nextSession: TheaterSession = invalidateTheaterDerivedMemory({
     ...session,
@@ -402,7 +400,7 @@ export function getAvailablePlotNodes(session: TheaterSession): TheaterPlotCheck
     if (msg.sender !== 'ai' && i !== 0) continue;
 
     const snap =
-      msg.stateAfter ||
+      msg.stateAfter || messages[i+1]?.stateBefore ||
       (i === 0 ? session.initialBaselineSnapshot : undefined);
 
     const strategyProgress =

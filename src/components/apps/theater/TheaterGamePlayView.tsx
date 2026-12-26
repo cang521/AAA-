@@ -1,3 +1,4 @@
+import { runTheaterTurn, type TurnRequest } from '../../../lib/theater/theaterTurn';
 import React, { useState, useEffect, useRef } from 'react';
 import {
   TheaterSession,
@@ -82,7 +83,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   const [draftPreviewText, setDraftPreviewText] = useState<string>('');
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [regeneratingMessageId, setRegeneratingMessageId] = useState<string | null>(null);
-  const [lastError, setLastError] = useState<{ message: string; userMessageId?: string } | null>(
+  const [lastError, setLastError] = useState<TheaterSession['lastError'] | null>(
     session.lastError || null
   );
 
@@ -119,6 +120,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   );
   const [toastText, setToastText] = useState<string | null>(null);
 
+  const turnBusy = useRef(false);
   const latestSessionRef = useRef<TheaterSession>(session);
   useEffect(() => {
     latestSessionRef.current = session;
@@ -154,11 +156,15 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
     }, 2200);
   };
 
-  const commitSessionUpdate = async (nextSession: TheaterSession) => {
+  const publishSession = (nextSession: TheaterSession) => {
     latestSessionRef.current = nextSession;
     setMessages(nextSession.messages || []);
     onUpdateSession(nextSession);
+  };
+
+  const commitSessionUpdate = async (nextSession: TheaterSession) => {
     await saveTheaterSessionToDb(nextSession);
+    publishSession(nextSession);
   };
 
   const clearLongPressTimer = () => {
@@ -213,6 +219,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
 
   // Manual conquest stat adjustments: authoritative, saved immediately, 0 API calls
   const handleManualConquestChange = async (patch: Partial<TheaterConquestStats>) => {
+    if (turnBusy.current) return showToast("正在处理本轮回复，请稍候");
     const curr = latestSessionRef.current;
     if (!curr.conquestState?.enabled) return;
     const { nextState, newlyCompletedMission, newlyFailedMission } = applyManualStatAdjustments(
@@ -233,6 +240,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   };
 
   const handleRevertRoundConquest = async () => {
+    if (turnBusy.current) return showToast("正在处理本轮回复，请稍候");
     const curr = latestSessionRef.current;
     if (!curr.conquestState?.enabled) return;
     const nextState = revertCurrentTurnManualEdits(curr.conquestState);
@@ -245,6 +253,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   };
 
   const handleResetConquest = async (reasonText?: string) => {
+    if (turnBusy.current) return showToast("正在处理本轮回复，请稍候");
     const curr = latestSessionRef.current;
     if (!curr.conquestState?.enabled) return;
     const nextState = resetConquestState(curr.conquestState, Date.now(), reasonText);
@@ -258,6 +267,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   };
 
   const handleEnableConquestFromMenu = async () => {
+    if (turnBusy.current) return showToast("正在处理本轮回复，请稍候");
     setShowMoreMenu(false);
     const curr = latestSessionRef.current;
     if (curr.conquestState?.enabled) return;
@@ -280,71 +290,29 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
     showToast('已读取并恢复至所选剧情节点');
   };
 
-  /**
-   * Execute single AI reply call on top of an already prepared session whose latest message
-   * is the triggering user message (never duplicates the user message).
-   */
   const executeSingleAiTurn = async (
-    preparedSession: TheaterSession,
-    triggerUserText: string,
-    triggerActionText: string | undefined,
-    userMessageIdForError?: string,
-    targetRegenId?: string
+    request: TurnRequest, fresh?: TheaterSession, localOnly = false
   ) => {
+    if (turnBusy.current || isGenerating || (localOnly && !request.receipt)) return;
+    const original = fresh ?? latestSessionRef.current;
+    if (original.status === 'ended') return;
+    turnBusy.current = true;
     setIsGenerating(true);
-    if (targetRegenId) setRegeneratingMessageId(targetRegenId);
+    setRegeneratingMessageId(request.targetRegenId || null);
     setLastError(null);
-    latestSessionRef.current = preparedSession;
-
     try {
-      const res = await sendTheaterChatMessage(
-        preparedSession,
-        triggerUserText,
-        triggerActionText,
-        aiChar
-      );
-      const newAiMsg = res.replyMessage;
-      const finalMsgs = [...preparedSession.messages, newAiMsg];
-      const newIntimacy = Math.max(
-        0,
-        Math.min(100, preparedSession.intimacy + (res.intimacyDelta || 0))
-      );
-
-      const updatedSession: TheaterSession = {
-        ...preparedSession,
-        messages: finalMsgs,
-        currentLocation: res.updatedLocation || preparedSession.currentLocation,
-        currentTime: res.updatedTime || preparedSession.currentTime,
-        chapter: res.updatedChapter || preparedSession.chapter,
-        intimacy: newIntimacy,
-        conquestState: res.updatedConquestState ?? preparedSession.conquestState,
-        tempMemories: res.updatedTempMemories ?? preparedSession.tempMemories,
-        lastError: undefined,
-        updatedAt: Date.now(),
-      };
-
-      setLastError(null);
-      await commitSessionUpdate(updatedSession);
-
-      if (res.newlyFailedMission) {
-        setShowMissionFailedModal(true);
-      } else if (res.newlyCompletedMission) {
-        setShowMissionCompleteModal(true);
-      }
+      if (fresh) await commitSessionUpdate(fresh);
+      const result = await runTheaterTurn(original, request, localOnly ? undefined :
+        (base, prompt, action) => sendTheaterChatMessage(base, prompt, action, aiChar));
+      publishSession(result.next);
+      if (result.newlyFailedMission) setShowMissionFailedModal(true);
+      else if (result.newlyCompletedMission) setShowMissionCompleteModal(true);
     } catch (err: any) {
-      console.error('Theater chat error:', err);
-      const errInfo = {
-        message: err?.message || '生成对话失败，请检查网络或API设置',
-        userMessageId: userMessageIdForError,
-      };
-      setLastError(errInfo);
-      const errSession: TheaterSession = {
-        ...preparedSession,
-        lastError: errInfo,
-        updatedAt: Date.now(),
-      };
-      await commitSessionUpdate(errSession);
+      setLastError(session.lastError || null);
+      showToast(err?.message || '剧场存档写入失败，请重试');
+      if (fresh) composerEditor.setNativeValue(fresh.messages.at(-1)?.text || '', 0);
     } finally {
+      turnBusy.current = false;
       setIsGenerating(false);
       setRegeneratingMessageId(null);
     }
@@ -380,6 +348,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
     const updatedSession: TheaterSession = {
       ...curr,
       messages: nextMsgs,
+      lastError: undefined,
       updatedAt: Date.now(),
     };
     await commitSessionUpdate(updatedSession);
@@ -391,32 +360,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
     overrideNewText?: string
   ) => {
     if (isGenerating) return;
-    const curr = latestSessionRef.current;
-    const targetIdx = curr.messages.findIndex((m) => m.id === messageId);
-    if (targetIdx < 0) return;
-
-    // 1. Roll back EVERYTHING after this user message (truncating to keep 0..targetIdx)
-    const rolledBack = truncateAndRollbackSession(curr, targetIdx + 1);
-    const updatedMsgs = rolledBack.messages.map((m, i) =>
-      i === targetIdx && overrideNewText !== undefined
-        ? { ...m, text: overrideNewText, action: undefined }
-        : m
-    );
-    const preparedSession: TheaterSession = {
-      ...rolledBack,
-      messages: updatedMsgs,
-      lastError: undefined,
-      updatedAt: Date.now(),
-    };
-    await commitSessionUpdate(preparedSession);
-
-    const targetUserMsg = updatedMsgs[targetIdx];
-    await executeSingleAiTurn(
-      preparedSession,
-      targetUserMsg.text,
-      targetUserMsg.action,
-      targetUserMsg.id
-    );
+    await executeSingleAiTurn({userMessageId: messageId, editText: overrideNewText});
   };
 
   const handleRequestRegenerateAiMessage = async (aiMsg: TheaterMessage) => {
@@ -437,29 +381,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   const executeRegenerateAiMessage = async (aiMsg: TheaterMessage) => {
     if (isGenerating) return;
     setPendingMiddleRegenConfirm(null);
-    const curr = latestSessionRef.current;
-    const aiIdx = curr.messages.findIndex((m) => m.id === aiMsg.id);
-    if (aiIdx < 0) return;
-
-    // Roll back target AI message AND anything after it before requesting new AI reply
-    const rolledBack = truncateAndRollbackSession(curr, aiIdx);
-    await commitSessionUpdate(rolledBack);
-
-    const precedingUser = [...rolledBack.messages]
-      .reverse()
-      .find((m) => m.sender === 'user');
-
-    const promptInputText = precedingUser
-      ? precedingUser.text
-      : `（请保持场景「${rolledBack.initialScene}」，重新演绎并开启对话）`;
-
-    await executeSingleAiTurn(
-      rolledBack,
-      promptInputText,
-      precedingUser?.action,
-      precedingUser?.id,
-      aiMsg.id
-    );
+    await executeSingleAiTurn({targetRegenId: aiMsg.id});
   };
 
   const handleRequestDeleteAiMessage = async (aiMsg: TheaterMessage) => {
@@ -505,7 +427,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
     if (e) e.preventDefault();
     const curr = latestSessionRef.current;
     const cleanText = composerEditor.getValue().trim();
-    if (!cleanText || isGenerating || curr.status === 'ended') return;
+    if (turnBusy.current || !cleanText || isGenerating || curr.status === 'ended') return;
 
     // Case 1: Saving an edited existing user message
     if (editingUserMsg) {
@@ -555,33 +477,14 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
       lastError: undefined,
       updatedAt: Date.now(),
     };
-    await commitSessionUpdate(tempSession);
-    await executeSingleAiTurn(tempSession, userMsg.text, undefined, userMsg.id);
+    await executeSingleAiTurn({userMessageId: userMsg.id}, tempSession);
   };
 
-  const handleRetryLastMessage = async () => {
-    const curr = latestSessionRef.current;
-    const currentMsgs = curr.messages || messages;
-    if (isGenerating || currentMsgs.length === 0) return;
-
-    let targetUserMsg = [...currentMsgs].reverse().find((m) => m.sender === 'user');
-    if (lastError?.userMessageId) {
-      const found = currentMsgs.find((m) => m.id === lastError.userMessageId);
-      if (found) targetUserMsg = found;
-    }
-    if (!targetUserMsg || targetUserMsg.sender !== 'user') return;
-
-    const tempSession: TheaterSession = {
-      ...curr,
-      messages: currentMsgs,
-      lastError: undefined,
-    };
-    await executeSingleAiTurn(
-      tempSession,
-      targetUserMsg.text,
-      targetUserMsg.action,
-      targetUserMsg.id
-    );
+  const handleRetryLastMessage = async (localOnly: boolean) => {
+    if (!lastError || turnBusy.current || isGenerating) return;
+    const userMessageId = lastError.userMessageId ?? [...latestSessionRef.current.messages]
+      .reverse().find(m => m.sender === 'user')?.id;
+    await executeSingleAiTurn({ ...lastError, userMessageId }, undefined, localOnly);
   };
 
   const handleComposerKeyDown: React.KeyboardEventHandler<HTMLTextAreaElement> = (e) => {
@@ -592,6 +495,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   };
 
   const handleTriggerDestinyCheck = async () => {
+    if (turnBusy.current) return showToast("正在处理本轮回复，请稍候");
     const curr = latestSessionRef.current;
     const roll = Math.floor(Math.random() * 100) + 1;
     let outcome = '';
@@ -623,6 +527,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   };
 
   const handleTemporaryExit = async () => {
+    if (turnBusy.current) return showToast("正在处理本轮回复，请稍候");
     const curr = latestSessionRef.current;
     // Temporary exit pauses co-play state ONLY — never generates summary or triggers WeChat ending reply
     if (curr.status === 'playing') {
@@ -640,6 +545,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   };
 
   const handleEndGame = async () => {
+    if (turnBusy.current) return showToast("正在处理本轮回复，请稍候");
     setIsGenerating(true);
     setMemoirFailed(false);
     setMemoirError('');
@@ -732,6 +638,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
   };
 
   const handleConfirmDeleteSession = async () => {
+    if (turnBusy.current) return showToast("正在处理本轮回复，请稍候");
     const curr = latestSessionRef.current;
     const targetId = curr.id;
     removeTheaterMemoryForSession(curr);
@@ -982,6 +889,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
                   <TheaterFormattedText text={msg.text} legacyAction={msg.action} />
                 </div>
 
+                {msg.recoveryNotice && <p className="text-xs text-amber-800 dark:text-amber-200">{msg.recoveryNotice}</p>}
                 {/* AI Secret / Thoughts (if generated) */}
                 {!isUser && msg.thoughts && (
                   <div className="text-[11px] text-[#6F8798] dark:text-zinc-500 italic px-2">
@@ -1022,13 +930,23 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
                 {lastError.message}
               </div>
             </div>
-            <div className="flex justify-end pt-1">
+            {lastError.receipt && <>
+              <p className="text-xs">已收到回复，可能已计费。重新解析只读取本地缓存。</p>
+              {lastError.receipt.raw && <details className="text-xs">
+                <summary className="cursor-pointer py-2">查看原文</summary>
+                <pre className="whitespace-pre-wrap break-all max-h-56 overflow-auto select-text">{lastError.receipt.raw}</pre>
+              </details>}
+            </>}
+            <div className="flex flex-wrap gap-2 justify-end pt-1">
+              {lastError.receipt?.raw && <button type="button"
+                className="rounded-xl bg-white text-sky-800 border border-sky-300 px-3 py-2 text-xs font-bold"
+                onClick={() => void handleRetryLastMessage(true)}>重新解析 · 免费</button>}
               <button
                 type="button"
-                onClick={handleRetryLastMessage}
+                onClick={() => void handleRetryLastMessage(false)}
                 className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-sm flex items-center gap-1.5 transition active:scale-95"
               >
-                <RefreshCw className="w-3.5 h-3.5" /> 重新生成
+                <RefreshCw className="w-3.5 h-3.5" /> 重新生成 · 可能扣费
               </button>
             </div>
           </div>
@@ -1158,7 +1076,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
                     }}
                     className="w-full py-2.5 px-4 rounded-xl bg-[#3182CE] hover:bg-[#2B6CB0] text-white text-xs font-bold flex items-center justify-center gap-2 transition disabled:opacity-45"
                   >
-                    <RotateCcw className="w-4 h-4" /> 从此处重新生成
+                    <RotateCcw className="w-4 h-4" /> 从此处重新生成 · 可能扣费
                   </button>
                 </>
               )}
@@ -1172,7 +1090,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
                       onClick={() => void handleRequestRegenerateAiMessage(actionMenuMsg)}
                       className="w-full py-2.5 px-4 rounded-xl bg-[#EAF6FF] dark:bg-sky-950/50 hover:bg-[#D9EDFC] text-[#2B6CB0] dark:text-sky-300 text-xs font-bold flex items-center justify-center gap-2 transition disabled:opacity-45"
                     >
-                      <RotateCcw className="w-4 h-4" /> 重新回复
+                      <RotateCcw className="w-4 h-4" /> 重新回复 · 可能扣费
                     </button>
                   )}
                   <button
@@ -1244,7 +1162,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
               >
                 <div>从此处重新生成</div>
                 <div className="text-[11px] font-normal text-sky-100">
-                  删除并回滚该消息之后的剧情、数值与临时记忆，按新内容重新生成回复
+                  重新请求可能扣费。成功后替换后续剧情和数值，失败保留原存档。
                 </div>
               </button>
             </div>
@@ -1269,7 +1187,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
               </button>
             </div>
             <p className="text-xs text-[#4A6478] dark:text-zinc-300 leading-relaxed">
-              原消息内容已替换保存，是否立即让 {resolvedAiRole.name} 根据修改后的内容重新回复？
+              原消息内容已替换保存，是否立即让 {resolvedAiRole.name} 根据修改后的内容重新回复？本次请求可能扣费。
             </p>
             <div className="flex justify-end gap-2">
               <button
@@ -1360,7 +1278,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
               </button>
             </div>
             <p className="text-xs text-[#4A6478] dark:text-zinc-300 leading-relaxed">
-              该条 AI 回复后面已有后续剧情。重新回复会先回滚并清除该条及之后的剧情、攻略值/厌恶值变化和临时记忆，再用此前有效上下文重新生成，是否继续？
+              重新请求可能扣费。新回复保存成功后，会替换本条及后续剧情，并重新计算数值和临时记忆。失败时保留原存档。是否继续？
             </p>
             <div className="flex justify-end gap-2">
               <button
@@ -1376,7 +1294,7 @@ export const TheaterGamePlayView: React.FC<TheaterGamePlayViewProps> = ({
                 onClick={() => void executeRegenerateAiMessage(pendingMiddleRegenConfirm)}
                 className="px-4 py-2 rounded-xl bg-[#3182CE] hover:bg-[#2B6CB0] text-white text-xs font-bold transition"
               >
-                回滚并重新回复
+                确认重新回复
               </button>
             </div>
           </div>

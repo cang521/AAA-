@@ -106,6 +106,7 @@ interface AiCallParams {
   responseMimeType?: string;
   temperature?: number;
   maxTokens?: number;
+  theaterTurn?: boolean;
   timeoutMs?: number;
   customHeaders?: Record<string, string>;
   thinkingConfig?: ThinkingOutputSettings;
@@ -123,6 +124,7 @@ interface AiCallParams {
  * 4. Full Timeout, Error Extraction, SSE Streaming, Reasoning Extraction, and HTTP status diagnostics
  */
 export interface AiCallDetailedResult {
+  finishReason?: string;
   text: string;
   thinkingProcess: string;
   reasoningAvailable: boolean;
@@ -1085,7 +1087,7 @@ async function callAiServiceDetailed(params: AiCallParams): Promise<AiCallDetail
         }
 
         const extracted = extractApiReasoning(resJson, 'openai_compatible');
-        if (!extracted.text.trim() && !extracted.thinkingProcess.trim()) {
+        if (!params.theaterTurn && !extracted.text.trim() && !extracted.thinkingProcess.trim()) {
           const emptyErr: any = new Error(`上游模型 (${targetModel}) 返回空内容`);
           emptyErr.statusCode = 502;
           emptyErr.errorType = 'EMPTY_RESPONSE';
@@ -1111,6 +1113,7 @@ async function callAiServiceDetailed(params: AiCallParams): Promise<AiCallDetail
         }
 
         return {
+          finishReason: resJson?.choices?.[0]?.message?.refusal ? 'refusal' : resJson?.choices?.[0]?.finish_reason,
           text: extracted.text,
           thinkingProcess: extracted.thinkingProcess,
           reasoningAvailable: extracted.reasoningAvailable,
@@ -1162,7 +1165,8 @@ async function callAiServiceDetailed(params: AiCallParams): Promise<AiCallDetail
     }
     assertValidAiEndpointUrl(endpoint);
 
-    const baseMaxTokens = params.maxTokens && params.maxTokens > 0 ? params.maxTokens : 2048;
+    // Anthropic requires max_tokens; custom protocol parameters below can override it.
+    const baseMaxTokens = params.maxTokens && params.maxTokens > 0 ? params.maxTokens : (params.theaterTurn ? 4096 : 2048);
     const payload: Record<string, any> = {
       model: targetModel,
       max_tokens: baseMaxTokens,
@@ -1395,7 +1399,7 @@ async function callAiServiceDetailed(params: AiCallParams): Promise<AiCallDetail
       }
 
       const extracted = extractApiReasoning(resJson, 'anthropic');
-      if (!extracted.text.trim() && !extracted.thinkingProcess.trim()) {
+      if (!params.theaterTurn && !extracted.text.trim() && !extracted.thinkingProcess.trim()) {
         const emptyErr: any = new Error(`上游模型 (${targetModel}) 返回空内容`);
         emptyErr.statusCode = 502;
         emptyErr.errorType = 'EMPTY_RESPONSE';
@@ -1417,6 +1421,7 @@ async function callAiServiceDetailed(params: AiCallParams): Promise<AiCallDetail
             }
           : undefined;
       return {
+        finishReason: resJson?.stop_reason,
         text: extracted.text,
         thinkingProcess: extracted.thinkingProcess,
         reasoningAvailable: extracted.reasoningAvailable,
@@ -1531,7 +1536,7 @@ async function callAiServiceDetailed(params: AiCallParams): Promise<AiCallDetail
 
         const result = await aiClient.models.generateContent(generateOptions);
         const extracted = extractApiReasoning(result, 'google_native');
-        if (!extracted.text.trim() && !extracted.thinkingProcess.trim()) {
+        if (!params.theaterTurn && !extracted.text.trim() && !extracted.thinkingProcess.trim()) {
           const emptyErr: any = new Error(`上游模型 (${modelToRun}) 返回空内容`);
           emptyErr.statusCode = 502;
           emptyErr.errorType = 'EMPTY_RESPONSE';
@@ -1552,6 +1557,7 @@ async function callAiServiceDetailed(params: AiCallParams): Promise<AiCallDetail
         }
 
         return {
+          finishReason: result?.candidates?.[0]?.finishReason || result?.promptFeedback?.blockReason,
           text: extracted.text,
           thinkingProcess: extracted.thinkingProcess,
           reasoningAvailable: extracted.reasoningAvailable,
@@ -1573,7 +1579,7 @@ async function callAiServiceDetailed(params: AiCallParams): Promise<AiCallDetail
         } catch (attemptErr: any) {
           const msg = String(attemptErr?.message || attemptErr || '');
           const isAutoMode = !params.thinkingConfig || params.thinkingConfig.mode === 'auto';
-          if (isAutoMode && isThinkingParamRejectionError(msg)) {
+          if (!params.theaterTurn && isAutoMode && isThinkingParamRejectionError(msg)) {
             return await runGeminiAttempt(modelToRun, true);
           }
           throw attemptErr;
@@ -1600,7 +1606,7 @@ async function callAiServiceDetailed(params: AiCallParams): Promise<AiCallDetail
 
       if (isOfficialGeminiEndpoint) {
         const now = Date.now();
-        const orderedCandidates = Array.from(new Set([primaryModel, ...GEMINI_TEXT_FALLBACK_ORDER]));
+        const orderedCandidates = params.theaterTurn ? [primaryModel] : Array.from(new Set([primaryModel, ...GEMINI_TEXT_FALLBACK_ORDER]));
         const activeCandidates = orderedCandidates.filter((m) => (geminiModelCooldownUntil.get(m) || 0) <= now);
 
         if (activeCandidates.length === 0) {
@@ -8426,7 +8432,9 @@ app.post('/api/gemini/theater-chat', async (req, res) => {
       apiProtocol: resolvedTheaterCfg.apiProtocol,
       responseMimeType: isMemoirRequest ? undefined : 'application/json',
       temperature: 0.8,
-      maxTokens: 1800,
+      // Ordinary turns need one non-stream response with a finish reason.
+      theaterTurn: !isMemoirRequest,
+      stream: isMemoirRequest ? undefined : false,
       customHeaders: resolvedTheaterCfg.customHeaders,
       thinkingConfig: resolvedTheaterCfg.thinkingConfig,
       timeoutMs: resolvedTheaterCfg.timeoutMs,
@@ -8442,7 +8450,8 @@ app.post('/api/gemini/theater-chat', async (req, res) => {
       : 'none';
     res.json({
       ok: true,
-      text: extracted.cleanText || detailedResult.text,
+      text: extracted.cleanText || (extracted.thinkingProcess ? "" : detailedResult.text),
+      finishReason: detailedResult.finishReason,
       thinkingProcess: theaterChatThinking,
       reasoningAvailable: theaterChatReasoningAvailable,
       reasoningSource: theaterChatReasoningSource,

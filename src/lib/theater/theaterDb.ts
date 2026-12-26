@@ -52,7 +52,8 @@ export async function saveTheaterSessionToDb(session: TheaterSession): Promise<v
       const tx = db.transaction(SESSIONS_STORE, 'readwrite');
       const store = tx.objectStore(SESSIONS_STORE);
       const req = store.put({ ...session, updatedAt: Date.now() });
-      req.onsuccess = () => resolve();
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error || new Error("剧场存档写入中断"));
       req.onerror = () => reject(req.error);
     });
   } catch (e) {
