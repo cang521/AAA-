@@ -1525,6 +1525,10 @@ public class AndroidPermissionBridge extends Plugin {
                     JSObject item = new JSObject();
                     item.put("packageName", pkg);
                     item.put("appName", label);
+                    if (call.getBoolean("lockTestOnly",false)) {
+                        if (SceneSession.testTarget(context,pkg)) items.add(item);
+                        continue;
+                    }
                     String iconUrl = getOrCacheAppIconBase64(pm, pkg);
                     if (iconUrl != null && !iconUrl.isEmpty()) {
                         item.put("iconDataUrl", iconUrl);
@@ -3045,7 +3049,17 @@ public class AndroidPermissionBridge extends Plugin {
 
     @PluginMethod
     public void simulateNativeAppLimitThreshold(PluginCall call) {
-        showScenePreview(call,"minute");
+        android.app.Activity host=getActivity();
+        if (host==null) { call.resolve(createResult(false,"请返回小手机")); return; }
+        host.runOnUiThread(()->{
+            try {
+                SceneSession.startTest(host,call.getString("preferredPackage",""),
+                    call.getString("aiId",""),call.getString("aiName","AI 管理员"));
+                call.resolve(createResult(true,"正在打开测试应用，锁定页显示后计时一分钟"));
+            } catch (Exception e) {
+                call.resolve(createResult(false,e.getMessage()==null?"测试启动失败":e.getMessage()));
+            }
+        });
     }
 
     private void showScenePreview(PluginCall call,String mode) {
@@ -3062,7 +3076,7 @@ public class AndroidPermissionBridge extends Plugin {
                     label=pm.getApplicationLabel(pm.getApplicationInfo(pkg,0)).toString();
                 } catch(Exception ignored) {}
                 SceneBreakActivity.preview(activity,mode,label,ai,admin);
-                call.resolve(createResult(true,"minute".equals(mode)?"已开始 1 分钟测试":"正在播放动画"));
+                call.resolve(createResult(true,"正在播放动画"));
             } catch(Exception e) { call.resolve(createResult(false,"无法打开测试页")); }
         });
     }
