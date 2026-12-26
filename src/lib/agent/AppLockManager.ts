@@ -13,7 +13,6 @@
 import {
   appTimeLimitStore,
   LockPreview,
-  getAppUsageMonitoringConfig,
 } from './AppTimeLimitStore';
 import { permissionManager } from './PermissionManager';
 import { aiCapabilityGuard } from './AiCapabilityGuard';
@@ -152,7 +151,6 @@ class AppLockManager {
     preferredAi?: AiCharacter
   ): LockPreview {
     const config = appTimeLimitStore.getConfig();
-    const usageCfg = getAppUsageMonitoringConfig();
     const characters = loadCharacters();
     const ai =
       preferredAi ||
@@ -168,12 +166,12 @@ class AppLockManager {
 
     const now = Date.now();
     const lockDurationMinutes = Math.max(1, config.globalRule.lockDurationMinutes || 15);
-    const firstMonitoredPkg = usageCfg.monitoredPackages[0] || 'com.aistudio.aiphone.preview';
-    const targetAppName = usageCfg.monitoredPackages[0] ? usageCfg.monitoredPackages[0] : '示例应用';
+    const previewPackage = 'com.aistudio.aiphone.preview';
+    const targetAppName = '示例应用';
 
     return {
       lockId: `lock_preview_${mode}_${now}`,
-      targetPackage: firstMonitoredPkg,
+      targetPackage: previewPackage,
       targetAppName,
       aiId: ai.id,
       aiName: ai.name,
@@ -251,13 +249,18 @@ class AppLockManager {
     };
   }
 
-  // Isolated local preview. Never change production sessions, quotas, ASK or alarms.
-  public async simulateThresholdFlow(): Promise<SimulateAppLimitResult> {
+  // Manual test uses one selected Android app. Web remains preview-only.
+  public async simulateThresholdFlow(target?: {packageName:string; appName:string}): Promise<SimulateAppLimitResult> {
     if (aiCapabilityGuard.isPaused()) return {success:false,message:'今天别管我已开启，限时测试已暂停'};
-    const preview = this.buildPreviewLockPayload('lock');
+    const allowed = appTimeLimitStore.getConfig().allowedAiIds;
+    const admin = loadCharacters().find(c => (!allowed.length || allowed.includes(c.id))
+      && permissionManager.checkAiPermission(c.id, 'app_time_limit') !== 'DENY');
+    const preview = this.buildPreviewLockPayload('lock', admin);
     if (androidPermissionBridgeClient.isNativeAndroid()) {
+      if (!target?.packageName) return {success:false,message:'请先选择测试应用'};
+      if (!admin) return {success:false,message:"请先选择允许执行锁定的 AI 管理员"};
       return androidPermissionBridgeClient.simulateNativeAppLimitThreshold({
-        aiId:preview.aiId, aiName:preview.aiName, preferredPackage: preview.targetPackage, preferredAppName: preview.targetAppName,
+        aiId:preview.aiId, aiName:preview.aiName, preferredPackage: target.packageName, preferredAppName: target.appName,
       });
     }
     this.showInAppLockPreview({...preview, timedTest:true,
