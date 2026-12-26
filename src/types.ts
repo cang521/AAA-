@@ -1994,6 +1994,7 @@ export interface TheaterMessage {
   chapter?: string;
   action?: string;
   thoughts?: string;
+  recoveryNotice?: string;
   stateBefore?: TheaterStateSnapshot;
   stateAfter?: TheaterStateSnapshot;
   stateDelta?: TheaterTurnStateDelta;
@@ -2117,6 +2118,10 @@ export interface TheaterSession {
   lastError?: {
     message: string;
     userMessageId?: string;
+    targetRegenId?: string;
+    editText?: string;
+    anchorId?: string;
+    receipt?: import('./lib/theater/theaterReply').TheaterReceipt;
   };
   createdAt: number;
   updatedAt: number;
