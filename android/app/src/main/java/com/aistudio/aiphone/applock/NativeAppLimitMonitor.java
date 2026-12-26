@@ -589,6 +589,8 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
                 mainHandler.post(()->{
                     if (!valid(pkg,aiId,sig,epoch) || !SceneSession.ready(appContext,pkg)) return;
                     SceneSession session=new SceneSession(pkg,appName,aiId,aiName,copy.text,sig,lockDurationMinutes);
+                    SceneSession activeTest=SceneSession.current;
+                    if (activeTest!=null && activeTest.test && activeTest.end>SystemClock.elapsedRealtime()) return;
                     SceneSession.current=session;
                     session.launch(appContext);
                 });
