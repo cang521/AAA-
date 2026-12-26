@@ -173,7 +173,7 @@ export interface AndroidPermissionBridgePlugin {
   openSystemSettings(options: { target: string }): Promise<{ success: boolean; message?: string }>;
   getBatteryStatus(options?: { caller?: BridgeCallerRole }): Promise<BatteryStatusResult>;
   getForegroundAppStatus(options?: { caller?: BridgeCallerRole }): Promise<ForegroundAppStatusResult>;
-  getInstalledLaunchableApps(): Promise<InstalledAppsListResult>;
+  getInstalledLaunchableApps(options?: {lockTestOnly?: boolean}): Promise<InstalledAppsListResult>;
   getScreenUsageMinutes(options?: { caller?: BridgeCallerRole }): Promise<ScreenUsageStatsResult>;
   getAppUsageList(options?: { caller?: BridgeCallerRole }): Promise<AppUsageListResult>;
   showAiMessageNotification(options: ShowAiMessageNotificationOptions): Promise<NativeNotificationResult>;
@@ -1386,7 +1386,7 @@ export class AndroidPermissionBridgeClient {
     }
   }
 
-  public async getInstalledLaunchableApps(): Promise<InstalledAppsListResult> {
+  public async getInstalledLaunchableApps(lockTestOnly = false): Promise<InstalledAppsListResult> {
     if (!this.isNativeAndroid()) {
       return {
         success: false,
@@ -1396,7 +1396,7 @@ export class AndroidPermissionBridgeClient {
     }
 
     try {
-      return await AndroidPermissionBridge.getInstalledLaunchableApps();
+      return await AndroidPermissionBridge.getInstalledLaunchableApps({lockTestOnly});
     } catch (e: any) {
       console.warn('[AndroidPermissionBridgeClient] getInstalledLaunchableApps error:', e);
       return {

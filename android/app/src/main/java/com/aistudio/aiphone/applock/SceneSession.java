@@ -16,7 +16,11 @@ import java.util.UUID;
 public final class SceneSession {
     static volatile SceneSession current;
     final String pkg, name, aiId, admin, reason, signature;
-    final long end;
+    volatile long end;
+    boolean test;
+    private long waitingUntil;
+    private volatile boolean waiting;
+    private final Handler main = new Handler(Looper.getMainLooper());
     volatile boolean shown;
     private volatile String ticket;
     private volatile boolean armed;
@@ -138,7 +142,66 @@ public final class SceneSession {
             +"|"+cfg.optBoolean("earlyUnlockAllowed");
     }
 
+    public static boolean testTarget(Context c,String pkg) {
+        if (pkg==null || !AppLockStore.isPackageMonitored(c,pkg) || !safeTarget(c,pkg)) return false;
+        try {
+            Intent home=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+            for (android.content.pm.ResolveInfo r:c.getPackageManager().queryIntentActivities(home,0))
+                if (r.activityInfo!=null && pkg.equals(r.activityInfo.packageName)) return false;
+            android.telecom.TelecomManager calls=c.getSystemService(android.telecom.TelecomManager.class);
+            if (calls!=null && pkg.equals(calls.getDefaultDialerPackage())) return false;
+            String scene=rule(c,pkg).optString("sceneId");
+            return !scene.isEmpty() && !"gaming".equals(scene) && rule(c,pkg).optBoolean("allowSense",false);
+        } catch (RuntimeException ex) { return false; }
+    }
+
+    // Manual, single-package exercise. No AI requests, production quotas or grace timers.
+    public static synchronized void startTest(android.app.Activity host,String pkg,String ai,String admin) throws Exception {
+        if (AiCapabilityGuard.isPaused(host) || AppLockStore.isDndToday(host))
+            throw new IllegalStateException("今天别打扰我已开启");
+        JSONObject adminConfig=manager(AppLockStore.getConfigObject(host),ai);
+        if (!adminConfig.optBoolean("inAllowedList",false) || "DENY".equals(adminConfig.optString("appTimeLimitPermission"))) throw new IllegalStateException("请先选择允许执行锁定的 AI 管理员");
+        if (!AiAccessibilityService.isRunning()) throw new IllegalStateException("请先开启小手机无障碍服务");
+        if (!AppLockStore.isMonitoringEnabled(host) || !testTarget(host,pkg))
+            throw new IllegalStateException("请确认应用仍在监测名单中，且不属于受保护场景");
+        if (current!=null && current.end>SystemClock.elapsedRealtime() && current.allowed(host))
+            throw new IllegalStateException("已有锁定生效，请先结束当前锁定");
+        android.content.pm.PackageManager pm=host.getPackageManager();
+        Intent launch=pm.getLaunchIntentForPackage(pkg);
+        if (launch==null) throw new IllegalStateException("找不到该应用的启动入口");
+        String name=pm.getApplicationLabel(pm.getApplicationInfo(pkg,0)).toString();
+        SceneSession s=new SceneSession(pkg,name,ai,admin,"一分钟测试","",1);
+        s.test=true;
+        s.waiting=true;
+        s.waitingUntil=SystemClock.elapsedRealtime()+8000;
+        Context c=host.getApplicationContext();
+        current=s;
+        try {
+            host.startActivity(launch);
+            s.main.postDelayed(()->s.awaitTarget(c),150);
+        } catch (RuntimeException ex) {
+            clear(s);
+            throw new IllegalStateException("无法打开测试应用，已取消");
+        }
+    }
+
+    private void awaitTarget(Context c) {
+        if (current!=this || !waiting) return;
+        if (SystemClock.elapsedRealtime()>=waitingUntil || !allowed(c)) {
+            clear(this);
+            android.widget.Toast.makeText(c,"未确认目标应用在安全前台，已取消测试",android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!ready(c,pkg)) {
+            main.postDelayed(()->awaitTarget(c),200);
+            return;
+        }
+        waiting=false;
+        launch(c);
+    }
+
     boolean allowed(Context c) {
+        if (test) return AiAccessibilityService.isRunning() && testTarget(c,pkg);
         return AppLockStore.isAppLimitEnabled(c) && rule(c,pkg).optBoolean("lock")
             && signature.equals(signature(c,pkg,aiId));
     }
@@ -158,11 +221,23 @@ public final class SceneSession {
         SceneSession s=current;
         if (s==null) return false;
         if (SystemClock.elapsedRealtime()>=s.end || !s.allowed(c)) { clear(s); return false; }
+        if (s.waiting) {
+            if (s.shown && !s.pkg.equals(fg)) {
+                s.waiting=false;
+                s.armed=true;
+            }
+            return s.pkg.equals(fg);
+        }
         if (!s.pkg.equals(fg)) {
             if (!fg.isEmpty() && !fg.equals(c.getPackageName()) && !"com.android.systemui".equals(fg) && s.ticket==null) s.armed=true;
             return false;
         }
-        if (s.armed) s.launch(c);
+        if (s.armed && s.test) {
+            s.armed=false;
+            s.waiting=true;
+            s.waitingUntil=Math.min(s.end,SystemClock.elapsedRealtime()+2000);
+            s.awaitTarget(c);
+        } else if (s.armed) s.launch(c);
         return true;
     }
 
@@ -181,6 +256,10 @@ public final class SceneSession {
             if (current==this && id.equals(ticket)) {
                 clear(this);
                 AppLockStore.appendMonitorLog(c,"IDLE",pkg,name,"LAUNCH_TIMEOUT","系统未展示休息页，仅保留提醒","");
+                if (test) {
+                    android.widget.Toast.makeText(c,"系统未显示锁定页，测试已取消",android.widget.Toast.LENGTH_SHORT).show();
+                    return;
+                }
                 if (allowed(c) && pkg.equals(NativeAppLimitMonitor.getInstance(c).resolveCurrentForegroundPackage()))
                     AndroidPermissionBridge.postBackgroundAiNotification(c,aiId,admin+" 提醒你休息一下",
                         "已到休息时间，可以先放下手机一会儿。",System.currentTimeMillis(),"scene_fallback_"+requested);
@@ -190,7 +269,7 @@ public final class SceneSession {
 
     public static String chatRequest(Context c,String id,String text) {
         SceneSession s=current;
-        if (s==null || !s.aiId.equals(id) || !s.allowed(c) || s.end<=SystemClock.elapsedRealtime()) return "";
+        if (s==null || s.test || !s.aiId.equals(id) || !s.allowed(c) || s.end<=SystemClock.elapsedRealtime()) return "";
         JSONObject cfg=AppLockStore.getConfigObject(c);
         if (!cfg.optBoolean("earlyUnlockAllowed") || !rule(c,s.pkg).optBoolean("chatUnlock"))
             return "当前规则未开启聊天解锁";
@@ -212,6 +291,13 @@ public final class SceneSession {
         if (ticket==null || !ticket.equals(intent.getStringExtra("ticket")) || !allowed(c)
             || SystemClock.elapsedRealtime()-requested>=2000 || SystemClock.elapsedRealtime()>=end) return false;
         ticket=null;
+        if (test) {
+            if (!shown) {
+                end=SystemClock.elapsedRealtime()+60_000L;
+                main.postDelayed(()->clear(this),60_000L);
+            }
+            return true;
+        }
         NativeAppLimitMonitor.getInstance(c).recordVisibleBreak();
         AppLockStore.appendMonitorLog(c,"LOCKED",pkg,name,"BREAK_VISIBLE","已展示独立休息页","");
         return true;

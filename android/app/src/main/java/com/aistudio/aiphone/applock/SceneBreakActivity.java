@@ -82,7 +82,9 @@ public final class SceneBreakActivity extends Activity {
         b.setText(text);
         b.setTextSize(17);
         b.setTextColor(color);
-        b.setPadding(dp(22),dp(5),dp(22),dp(5));
+        int buttonWidth=Math.min(dp(260),Math.max(dp(205),width*61/100));
+        int inset=Math.max(dp(8),(buttonWidth-dp(32)-(int)b.getPaint().measureText(text))/2);
+        b.setPadding(inset,dp(5),inset,dp(5));
         b.setMinHeight(dp(48));
         b.setMinimumHeight(dp(48));
         b.setStateListAnimator(null);
@@ -101,7 +103,7 @@ public final class SceneBreakActivity extends Activity {
         drawable.setBounds(0,0,dp(22),dp(22));
         b.setCompoundDrawables(drawable,null,null,null);
         b.setCompoundDrawablePadding(dp(4));
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(Math.min(dp(260),Math.max(dp(205),width*61/100)),-2);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(buttonWidth,-2);
         lp.topMargin=dp(9);
         controls.addView(b,lp);
         b.setOnClickListener(v->{ if (!leaving && !isFinishing()) click.run(); });
@@ -130,9 +132,13 @@ public final class SceneBreakActivity extends Activity {
         LinearLayout root=new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.WHITE);
-        root.setFitsSystemWindows(true);
+        // Keep the extra bottom gap inside the safe area even with Android edge-to-edge.
+        LinearLayout safe=new LinearLayout(this);
+        safe.setFitsSystemWindows(true);
+        safe.setBackgroundColor(Color.WHITE);
+        safe.addView(root,-1,-1);
         if (Build.VERSION.SDK_INT>=29) root.setForceDarkAllowed(false);
-        root.setPadding(dp(8),dp(8),dp(8),dp(12));
+        root.setPadding(dp(8),0,dp(8),height>dp(480)?dp(48):dp(12));
         ScrollView scroll=new ScrollView(this);
         scroll.setFillViewport(true);
         page=new LinearLayout(this);
@@ -145,7 +151,7 @@ public final class SceneBreakActivity extends Activity {
         controls.setOrientation(LinearLayout.VERTICAL);
         controls.setGravity(Gravity.CENTER_HORIZONTAL);
         root.addView(controls,-1,-2);
-        setContentView(root);
+        setContentView(safe);
         if (!demo) heading(name,admin);
         vector=new LockAnimationView(this);
         int size=Math.min(width-dp(32),Math.min(dp(390),height*(demo?65:41)/100));
@@ -156,7 +162,7 @@ public final class SceneBreakActivity extends Activity {
             animateLock("unlock".equals(mode),true);
             return;
         }
-        caption=line(real?"剩余时间":"一分钟测试 · 剩余时间",15,INK);
+        caption=line(real && !session.test?"剩余时间":"一分钟测试 · 剩余时间",15,INK);
         caption.setPadding(0,dp(12),0,0);
         timer=line("",39,0xff148ac6);
         timer.setTypeface(Typeface.create("sans-serif-medium",Typeface.ITALIC));
@@ -183,6 +189,8 @@ public final class SceneBreakActivity extends Activity {
 
     private void leave(Intent intent) {
         leaving = true;
+        SceneSession active=SceneSession.current;
+        if ("real".equals(mode) && active!=null && active.test && active.end==end) SceneSession.chatOpened();
         try { startActivity(intent); } catch (RuntimeException failure) { Toast.makeText(this,"无法打开目标页面",Toast.LENGTH_SHORT).show(); }
         finish();
     }
@@ -192,8 +200,8 @@ public final class SceneBreakActivity extends Activity {
         long remaining = Math.max(0, end-SystemClock.elapsedRealtime());
         if ("real".equals(mode)) {
             SceneSession active = SceneSession.current;
-            if (active == null || !active.pkg.equals(pkg) || active.end != end ||
-                    AiCapabilityGuard.isPaused(this) || !active.allowed(this)) {
+            if ((active == null && remaining>0) || (active!=null && (!active.pkg.equals(pkg) || active.end != end ||
+                    AiCapabilityGuard.isPaused(this) || !active.allowed(this)))) {
                 finish();
                 return;
             }
@@ -230,6 +238,9 @@ public final class SceneBreakActivity extends Activity {
     }
     @Override protected void onPause() {
         super.onPause();
+        SceneSession active=SceneSession.current;
+        if (!unlocking && !isFinishing() && "real".equals(mode) && active!=null && active.test
+                && active.end==end) SceneSession.chatOpened();
         if (!leaving && !unlocking && "real".equals(mode) && isFinishing()) {
             SceneSession.releaseForPackage(pkg);
         }

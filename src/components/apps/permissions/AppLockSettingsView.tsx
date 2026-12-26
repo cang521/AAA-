@@ -25,6 +25,7 @@ import { appLockManager } from '../../../lib/agent/AppLockManager';
 import {
   androidPermissionBridgeClient,
   NativeAppLockDiagnostics,
+  InstalledAppInfo,
 } from '../../../lib/agent/AndroidPermissionBridgeClient';
 import { permissionManager } from '../../../lib/agent/PermissionManager';
 import { loadCharacters } from '../../../lib/storage';
@@ -64,6 +65,30 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
   const [isTestingLockAnim, setIsTestingLockAnim] = useState(false);
   const [isTestingUnlockAnim, setIsTestingUnlockAnim] = useState(false);
   const [isSimulatingThreshold, setIsSimulatingThreshold] = useState(false);
+
+  const native = androidPermissionBridgeClient.isNativeAndroid();
+  const [testApps, setTestApps] = useState<InstalledAppInfo[]>([]);
+  const [testPkg, setTestPkg] = useState('');
+  const [appHint, setAppHint] = useState('正在读取可测试应用…');
+  const selectedTestApp = testApps.find(app => app.packageName === testPkg);
+  const listKey = usageConfig.monitoredPackages.join('|');
+  useEffect(() => {
+    if (!native) return;
+    let disposed = false;
+    const refresh = async () => {
+      const result = await androidPermissionBridgeClient.getInstalledLaunchableApps(true);
+      if (disposed) return;
+      const apps = result.success ? result.apps.filter(app => app.packageName && app.appName) : [];
+      setTestApps(apps);
+      setTestPkg(previous => apps.some(app => app.packageName === previous) ? previous :
+        apps.find(app => app.packageName === 'com.ss.android.ugc.aweme')?.packageName ?? '');
+      setAppHint(!result.success ? result.message || '读取失败' : apps.length ? '请选择测试应用' :
+        '请将抖音等普通应用加入监测名单，并开启场景状态感知');
+    };
+    void refresh();
+    window.addEventListener('focus', refresh);
+    return () => { disposed = true; window.removeEventListener('focus', refresh); };
+  }, [native, listKey, usageConfig.enabled]);
 
   // Global rule form state
   const [thresholdMinutes, setThresholdMinutes] = useState(() =>
@@ -165,7 +190,7 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
   const handleSimulateThreshold = async () => {
     setIsSimulatingThreshold(true);
     try {
-      const res = await appLockManager.simulateThresholdFlow();
+      const res = await appLockManager.simulateThresholdFlow(selectedTestApp);
       showToast(res.message || (res.success ? '已触发模拟达到使用阈值流程' : '模拟触发未通过前置检查'));
       void refreshDiagnostics();
     } finally {
@@ -439,7 +464,7 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
             <span>分项手动测试工具</span>
           </h3>
           <p className="text-[10px] text-[#5B6B7C] dark:text-zinc-400 leading-relaxed">
-            「测试上锁动画」与「测试解锁动画」使用与正式锁定页相同的 1.28 秒动画，结束后自动退出；「模拟达到使用阈值」立即进入 1 分钟测试，跳过提醒与宽限期，不影响正式计时。
+            「测试上锁动画」与「测试解锁动画」使用与正式锁定页相同的 1.28 秒动画，结束后自动退出；{native ? "实机测试将打开选中应用，确认前台后立即锁定 1 分钟，跳过宽限期。需要无障碍服务，可随时紧急解锁。" : "网页仅预览一分钟，不会限制手机应用。"}
           </p>
           <div className="grid grid-cols-2 gap-2">
             <PressableButton
@@ -461,15 +486,23 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
             </PressableButton>
           </div>
 
+          {native && <label className="block space-y-1">
+            <span>实机测试应用（已监测且可启动）</span>
+            <select className="block w-full rounded-xl p-2 border bg-white text-sky-900"
+              value={testPkg} onChange={e=>setTestPkg(e.target.value)}>
+              <option value="">{appHint}</option>
+              {testApps.map(app=><option key={app.packageName} value={app.packageName}>{app.appName} · {app.packageName}</option>)}
+            </select>
+          </label>}
           <PressableButton
             onClick={() => void handleSimulateThreshold()}
-            disabled={isSimulatingThreshold}
+            disabled={isSimulatingThreshold || (native && !selectedTestApp)}
             withRipple
             rippleTone="light"
             className="w-full py-2.5 px-2.5 rounded-xl bg-[#0EA5E9] hover:bg-[#0284C7] dark:bg-sky-600 dark:hover:bg-sky-500 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <Play className="w-3.5 h-3.5 shrink-0" />
-            <span>{isSimulatingThreshold ? '触发中...' : '模拟达到使用阈值 · 立即锁定 1 分钟'}</span>
+            <span>{isSimulatingThreshold ? '触发中...' : native ? (selectedTestApp ? '打开并锁定'+selectedTestApp.appName+' · 1 分钟' : '请选择测试应用') : '预览锁定页 · 1 分钟'}</span>
           </PressableButton>
         </div>
 

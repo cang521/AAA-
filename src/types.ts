@@ -216,6 +216,7 @@ export type ProactiveStructuredAction =
 export type ProactiveInterventionMode = 'SEND' | 'WAIT' | 'SKIP' | 'CLOSE' | 'REVIEW_LATER';
 
 export type OngoingTopicStatus =
+  | 'paused'
   | 'active'
   | 'completed'
   | 'cancelled'

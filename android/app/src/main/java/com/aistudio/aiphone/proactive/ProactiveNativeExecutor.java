@@ -614,6 +614,7 @@ public final class ProactiveNativeExecutor {
                     perAiConfigs != null ? perAiConfigs.optJSONObject(aiId) : null,
                     aiId,
                     charRuntime,
+                    ch.optJSONArray("quietTopics"),
                     lifeEvents,
                     weatherSnapshot,
                     deviceLifeState,
@@ -797,7 +798,7 @@ public final class ProactiveNativeExecutor {
 
             // Module 08: Real on-demand local memory index retrieval (beyond 35 recent messages, strictly per-character & permission-gated)
             JSONObject aiCtxPermsForRecall = snapshot.optJSONObject("aiContextCarePermissions");
-            boolean recallAllowed = aiCtxPermsForRecall != null
+            boolean recallAllowed = !ordinaryChat(triggerType) && aiCtxPermsForRecall != null
                 && aiCtxPermsForRecall.has(aiId)
                 && !"DENY".equalsIgnoreCase(aiCtxPermsForRecall.optString(aiId, "DENY"));
             StringBuilder queryBuf = new StringBuilder();
@@ -943,6 +944,16 @@ public final class ProactiveNativeExecutor {
             }
 
             String action = parsed.optString("action", "defer");
+            boolean held = quietMatch(selectedChar.optJSONArray("quietTopics"),
+                parsed.optString("topic")+" "+String.valueOf(parsed.opt("messages"))+" "+parsed.optString("followUpReason"));
+            if (held) {
+                ProactiveBackgroundStore.markEventIdHandled(context,eventId);
+                String why="用户已搁置或结束该话题，跳过本轮，不排队";
+                recordBgEvaluation(context,aiId,charName,selectedContextTypes,"SKIP",false,why,
+                    "SKIPPED",evalSource,triggerType,eventId,requestId,System.currentTimeMillis());
+                ProactiveBackgroundStore.recordInspectionMeta(context,why);
+                return;
+            }
             String intent = parsed.optString("intent", triggerType);
             String eventStatus = parsed.optString("eventStatus", "waiting_for_user");
             int pauseMins = clampAiPauseMinutes(parsed.optInt("pauseProactiveMinutes", 0));
@@ -1283,6 +1294,7 @@ public final class ProactiveNativeExecutor {
         JSONObject perAiConfig,
         String aiId,
         JSONObject charRuntime,
+        JSONArray quietTopics,
         JSONArray lifeEvents,
         JSONObject weatherSnapshot,
         JSONObject deviceLifeState,
@@ -1391,7 +1403,7 @@ public final class ProactiveNativeExecutor {
                 && lifeEvents != null) {
                 for (int i = 0; i < lifeEvents.length(); i++) {
                     JSONObject le = lifeEvents.optJSONObject(i);
-                    if (le == null) continue;
+                    if (le == null || quietMatch(quietTopics,le.optString("title")+" "+le.optString("summary"))) continue;
                     String st = le.optString("status", "");
                     if (!"pending".equals(st) && !"ongoing".equals(st) && !"waiting".equals(st)) continue;
                     if (le.optInt("followUpCount", 0) >= 5) continue;
@@ -1536,6 +1548,22 @@ public final class ProactiveNativeExecutor {
         return null;
     }
 
+    private static boolean ordinaryChat(String trigger) {
+        return "inactivity_timeout".equals(trigger) || "greeting".equals(trigger)
+            || "autonomous_chat".equals(trigger) || "life_signal".equals(trigger)
+            || "device_life_event".equals(trigger);
+    }
+
+    private static boolean quietMatch(JSONArray terms,String text) {
+        if (terms==null) return false;
+        String lower=text.toLowerCase(Locale.ROOT);
+        for(int i=0;i<terms.length();i++) {
+            String term=terms.optString(i,"").trim();
+            if(term.length()>=2 && lower.contains(term.toLowerCase(Locale.ROOT))) return true;
+        }
+        return false;
+    }
+
     private static String buildStructuredPrompt(
         JSONObject snapshot,
         JSONObject character,
@@ -1575,7 +1603,7 @@ public final class ProactiveNativeExecutor {
             sb.append("性格口吻：").append(personalityText).append("\n");
             if (!rel.isEmpty()) sb.append("与用户关系：").append(rel).append("\n");
         }
-        if (contextCareAllowed) {
+        if (contextCareAllowed && !ordinaryChat(triggerEvent.optString("triggerType"))) {
             JSONArray memories = character.optJSONArray("memories");
             if (memories != null && memories.length() > 0) {
                 StringBuilder memSb = new StringBuilder();
@@ -1625,7 +1653,7 @@ public final class ProactiveNativeExecutor {
                 }
             }
         } else {
-            sb.append("长期记忆：已按用户权限屏蔽（context_care=DENY）\n");
+            sb.append("本轮不使用长期记忆，以最近对话为准。\n");
         }
         sb.append("用户昵称：").append(userName).append("\n");
         JSONObject timeCfg = character.optJSONObject("timeConfig");
@@ -1706,7 +1734,7 @@ public final class ProactiveNativeExecutor {
         sb.append("  \"topic\": \"当前话题\"\n");
         sb.append("}\n");
         sb.append("规则：\n");
-        sb.append("1. 【话题选择 6 级优先级】：(1)紧迫真实事件(天气/日程/承诺) -> (2)最近未完话题/情绪 -> (3)长期记忆与生活事件 -> (4)经授权的真实设备/状态变化 -> (5)符合人设的轻量分享或自由关心 -> (6)极简问候；\n");
+        sb.append("1. 首句先承接最近一轮双方对话的语气、时间和结尾。若上轮互道晚安，次日可自然问候，不能断言用户刚醒。允许轻松分享或不发送。仅明确到期的约定或紧急事件可优先。历史记忆仅辅助理解，不能据此假定需求仍有效。用户说暂不需要、以后再问、已解决或拒绝后，不再提起该事，不得安排追问，直到用户主动明确重启。不得以追问旧事开场。\n");
         sb.append("2. 若适合发送，action 为 send，messages 填 1~2 条自然微信口语短句；保持自然陪伴感，不要机械汇报；\n");
         sb.append("3. 严禁预生成未来追问消息正文！如需后续跟进，仅填 followUpAt (ISO时间) 与 followUpReason，系统到期后会重新读取最新上下文再评估；\n");
         sb.append("4. defer(WAIT)=暂缓等待；skip(SKIP)=跳过本次机会但保留有效话题；review_later(REVIEW_LATER)=保留话题待下次时机复核；cancel/close(CLOSE)=结束话题。非 send 时 messages 必须为 []；\n");

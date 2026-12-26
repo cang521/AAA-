@@ -103,7 +103,8 @@ function BreakPage({previewState:{lock,mode},onGoHome,onGoToChat}: SceneBreakPre
   return <div role="dialog" aria-label="限时锁定" className="scene-break">
     <style>{`
       .scene-break {position:fixed;inset:0;z-index:95;display:flex;flex-direction:column;text-align:center;
-        color:#075e97;background:white;padding: max(12px,env(safe-area-inset-top)) 12px max(18px,env(safe-area-inset-bottom));overflow:auto}
+        color:#075e97;background:white;padding: max(12px,env(safe-area-inset-top)) 12px calc(48px + env(safe-area-inset-bottom,0px));overflow:auto}
+      @media(max-height:480px){.scene-break{padding-bottom:calc(12px + env(safe-area-inset-bottom,0px))}}
       .scene-break main {flex:1;overflow:auto}
       .scene-break section {display:flex;min-height:100%;flex-direction:column;align-items:center;justify-content:center;gap:8px}
       .scene-break header {font-size:clamp(17px,5vw,22px);padding:7px 16px;background:#a4deff22;border-radius:28px;overflow-wrap:anywhere;max-width:100%;text-underline-offset:5px}
