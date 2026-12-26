@@ -1,3 +1,5 @@
+import { parseTheaterReply, type TheaterReceipt } from './theaterReply';
+import { captureSessionSnapshot } from './theaterHistory';
 import {
   AiCharacter,
   TheaterPreset,
@@ -6,7 +8,6 @@ import {
   TheaterMessage,
   TheaterDrawResult,
   TheaterConquestState,
-  TheaterTempMemoryItem,
 } from '../../types';
 import { BUILTIN_THEATER_PRESETS } from './theaterPresets';
 import { getRecentDrawIdsFromDb, addRecentDrawIdToDb } from './theaterDb';
@@ -402,17 +403,7 @@ export async function sendTheaterChatMessage(
   userMessageText: string,
   actionText?: string,
   character?: AiCharacter
-): Promise<{
-  replyMessage: TheaterMessage;
-  updatedLocation?: string;
-  updatedTime?: string;
-  updatedChapter?: string;
-  intimacyDelta?: number;
-  updatedConquestState?: TheaterConquestState;
-  updatedTempMemories?: TheaterTempMemoryItem[];
-  newlyCompletedMission?: boolean;
-  newlyFailedMission?: boolean;
-}> {
+): Promise<TheaterReceipt> {
   const apiConfig = getApiConfigForEngine();
   const { textApiConfig } = apiConfig;
 
@@ -523,6 +514,7 @@ ${responseSchemaSection}`;
         apiConfig,
         textApiConfig,
         theaterType: 'chat',
+        conquestEnabled,
       }),
     });
   } catch (netErr: any) {
@@ -560,10 +552,22 @@ ${responseSchemaSection}`;
     throw buildTheaterErr(rawMsg);
   }
 
-  const parsed = cleanAndParseJson(data.text, '剧场回应解析');
+  return {
+    raw: typeof data.text === 'string' ? data.text : '',
+    finishReason: typeof data.finishReason === 'string' ? data.finishReason : undefined,
+    receivedAt: Date.now(),
+  };
+}
+
+// Local-only: both fresh responses and persisted recovery attempts use this path.
+export function resolveTheaterTurn(session: TheaterSession, receipt: TheaterReceipt, formattedUserInput: string) {
+  const parsed = parseTheaterReply(receipt);
+  const id = 'msg_' + receipt.receivedAt + '_' + Math.random().toString(36).slice(2,8);
+  const before = captureSessionSnapshot(session);
+  let conquestDelta: Partial<import('../../types').TheaterConquestStats> | undefined;
 
   const unifiedContent = buildUnifiedTheaterReplyText(
-    parsed.content ?? parsed.reply,
+    parsed.content,
     parsed.text,
     parsed.action
   );
@@ -577,41 +581,50 @@ ${responseSchemaSection}`;
   let newlyCompletedMission = false;
   let newlyFailedMission = false;
 
-  if (session.conquestState?.enabled) {
+  if (session.conquestState?.enabled && !parsed.notice && parsed.statDelta) {
     const outcome = applyAiConquestOutcome(session.conquestState, {
+      messageId: id,
       rawStatDelta: parsed.statDelta,
       strategy: parsed.strategy,
-      reason: parsed.statChangeReason || parsed.reason,
+      reason: parsed.statChangeReason,
       isMajorPlotNode: Boolean(parsed.isMajorPlotNode),
       modelMissionCompleted: Boolean(parsed.missionCompleted),
       userMessageText: formattedUserInput,
     });
+    conquestDelta = outcome.actualDelta;
     updatedConquestState = outcome.nextState;
     newlyCompletedMission = outcome.newlyCompletedMission;
     newlyFailedMission = outcome.newlyFailedMission;
   }
 
+  const next: TheaterSession = {
+    ...session,
+    currentTime: parsed.updatedTime || session.currentTime,
+    currentLocation: parsed.updatedLocation || session.currentLocation,
+    chapter: parsed.updatedChapter || session.chapter,
+    intimacy: Math.min(100, Math.max(0, session.intimacy + intimacyDelta)),
+    conquestState: updatedConquestState,
+    lastError: undefined,
+    updatedAt: Date.now(),
+  };
+  const change = (before: string, after: string) => before === after ? undefined : {before, after};
   const replyMsg: TheaterMessage = {
-    id: 'msg_' + Date.now(),
-    sender: 'ai',
-    text: unifiedContent || '……',
-    timestamp: Date.now(),
-    storyTime: parsed.updatedTime?.trim() || session.currentTime,
-    storyLocation: parsed.updatedLocation?.trim() || session.currentLocation,
-    chapter: parsed.updatedChapter?.trim() || session.chapter,
-    thoughts: typeof parsed.thoughts === 'string' ? parsed.thoughts : '',
+    id, sender: 'ai', text: unifiedContent, timestamp: receipt.receivedAt,
+    storyTime: next.currentTime, storyLocation: next.currentLocation, chapter: next.chapter,
+    thoughts: parsed.thoughts, recoveryNotice: parsed.notice,
+    stateBefore: before, stateAfter: captureSessionSnapshot(next),
+    stateDelta: {
+      intimacyDelta: next.intimacy - session.intimacy, conquestDelta,
+      strategyBefore: session.conquestState?.currentStrategy,
+      strategyAfter: updatedConquestState?.currentStrategy,
+      locationDelta: change(session.currentLocation, next.currentLocation),
+      timeDelta: change(session.currentTime, next.currentTime),
+      chapterDelta: change(session.chapter, next.chapter),
+      missionCompletedTriggered: newlyCompletedMission, missionFailedTriggered: newlyFailedMission,
+    },
   };
-
-  return {
-    replyMessage: replyMsg,
-    updatedLocation: parsed.updatedLocation?.trim() || undefined,
-    updatedTime: parsed.updatedTime?.trim() || undefined,
-    updatedChapter: parsed.updatedChapter?.trim() || undefined,
-    intimacyDelta,
-    updatedConquestState,
-    newlyCompletedMission,
-    newlyFailedMission,
-  };
+  next.messages = [...session.messages, replyMsg];
+  return { next, newlyCompletedMission, newlyFailedMission };
 }
 
 /**
