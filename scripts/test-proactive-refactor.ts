@@ -401,6 +401,7 @@ const {
   describeInterventionOutcome,
 } = await import('../src/lib/proactive/proactiveSchema');
 const {
+  quietTopicTerms, mentionsQuietTopic,
   upsertOngoingTopic,
   getActiveOngoingTopics,
   isTopicClosedOrSuppressed,
@@ -609,6 +610,28 @@ test('S18-S19 buildProactiveMemoryContext strictly respects context_care=DENY', 
   assert.equal(denied.hitCount, 0);
   assert.deepEqual(denied.sources, []);
   assert.ok(denied.formattedPromptBlock.includes('屏蔽'));
+});
+
+test('Deferred purchases stay quiet until the user explicitly reopens them', () => {
+  const history = [
+    { sender: 'ai', text: '还在看电竞椅吗？' },
+    { sender: 'user', text: '暂时不需要，后续再买的话再问你。' },
+    { sender: 'ai', text: '现在想买电竞椅吗？' },
+    { sender: 'user', text: '晚安' },
+  ];
+  const quiet = quietTopicTerms('hold', history);
+  assert.ok(mentionsQuietTopic(quiet, '山雨，还在看电竞椅吗？'));
+  assert.ok(!mentionsQuietTopic(quiet, '早呀，昨晚睡得怎么样？'));
+  assert.deepEqual(quietTopicTerms('hold', [...history, { sender: 'user', text: '现在想买电竞椅了' }]), []);
+  const item = { characterId: 'hold', title: '电竞椅', sourceType: 'life_event' as const };
+  upsertOngoingTopic(item);
+  updateOngoingTopicsFromUserMessage('hold', 'a', '电竞椅暂时不买');
+  assert.equal(upsertOngoingTopic({...item, status:'active'}).status, 'paused');
+  updateOngoingTopicsFromUserMessage('hold', 'b', '昨天提到过电竞椅');
+  assert.ok(isTopicClosedOrSuppressed('hold', '电竞椅'));
+  assert.deepEqual(quietTopicTerms('other', []), []);
+  updateOngoingTopicsFromUserMessage('hold', 'c', '现在想买电竞椅了');
+  assert.ok(!isTopicClosedOrSuppressed('hold', '电竞椅'));
 });
 
 test('S20-S24 OngoingTopic completion, TTL expiry, multi-event correlation, single-unreplied restraint, and reactivation', () => {
