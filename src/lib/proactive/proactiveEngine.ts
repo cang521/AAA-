@@ -26,6 +26,7 @@ import {
   describeInterventionOutcome,
 } from './proactiveSchema';
 import {
+  quietTopicTerms, mentionsQuietTopic,
   expireStaleTopics,
   getActiveOngoingTopics,
   isTopicClosedOrSuppressed,
@@ -1736,7 +1737,10 @@ class ProactiveEngine {
 
       // Enforce per-AI context_care permission and strict per-AI memory isolation
       const contextCarePerm = permissionManager.checkAiPermission(character.id, 'context_care');
-      const contextCareAllowed = contextCarePerm !== 'DENY';
+      const care = contextCarePerm !== 'DENY';
+      const quiet = care ? quietTopicTerms(character.id, await getRecentChatMessages(character.id,
+        Math.min(600, Math.max(30, Number(character.maxSearchableMessages)||100))).catch(()=>[])) : [];
+      const contextCareAllowed = care && !['inactivity_timeout','greeting','autonomous_chat','life_signal','device_life_event','app_usage'].includes(candidate.triggerType);
       const sanitizedCharacter = contextCareAllowed
         ? character
         : {
@@ -1926,6 +1930,15 @@ class ProactiveEngine {
 
       proactiveGate.resetServiceBusyBackoff();
       const normalized = validated.data;
+      if (['send','defer','review_later'].includes(normalized.action) && mentionsQuietTopic(quiet,
+        [normalized.topic, ...normalized.messages, normalized.followUpPlan?.flatMap(step => step.messages)].join(' '))) {
+        normalized.action='skip';
+        normalized.messages=[];
+        normalized.followUpAt=undefined;
+        normalized.followUpPlan=undefined;
+        normalized.pauseProactiveMinutes=0;
+        normalized.decisionSummary='用户已搁置或结束该话题，本轮不发送';
+      }
       const legacyAction: ProactiveAction = mapStructuredToLegacyAction(
         normalized.action,
         episode?.sentCount || 0

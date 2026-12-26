@@ -24,6 +24,46 @@ const COMPLETION_REGEX =
 const REFUSAL_REGEX =
   /(别提了|不想聊这个|别问了|不要再问|别提醒|算了不去|取消了|不去了|不想做了|不用管了)/;
 
+// Only explicit user statements can put an item on hold or reopen it.
+const HOLD = /(?:暂时|目前|先|现在|近期)(?:就)?不(?:需要|用|买|考虑|看|聊|打算|着急)|(?:以后|后续|回头|到时候|需要时|要买).{0,16}再(?:来)?(?:问|找)你|先搁置/;
+const REOPEN = /(?:现在|准备|决定|打算|重新|开始|还是)(?:要|想|来)?(?:买|看|挑|聊|考虑|选)|帮我(?:再)?(?:选|挑|看看|推荐)/;
+
+function outcome(text:string) {
+  if (REFUSAL_REGEX.test(text)) return 'cancelled';
+  if (COMPLETION_REGEX.test(text)) return 'completed';
+  if (HOLD.test(text)) return 'paused';
+  if (REOPEN.test(text)) return 'active';
+}
+
+// Recover previous decisions from the permitted chat window, including short replies
+// such as "先不买了" when the item was named in the preceding message.
+export function quietTopicTerms(id:string, messages:ReadonlyArray<{sender:string; text?:string}>) {
+  const topics=loadOngoingTopics(id);
+  const quiet=new Set(topics.filter(t=>['completed','cancelled','paused'].includes(t.status) || t.suppressedByIgnore)
+    .map(t=>t.title.trim()).filter(t=>t.length>=2));
+  let lastItem='';
+  for (const m of messages) {
+    const text=(m.text||'').trim();
+    const item=text.match(/(?:买(?!的话|的时候|了再|再问|好了)|挑选|选购|想换|还在看|帮我选|帮我挑)(?:一把|一张|一个|一台)?([一-龥a-zA-Z0-9]{2,14}?)(?:这个事|的事|的话|吗|呢|吧|了|[，。！？、,!? ]|$)/)?.[1]
+      || text.match(/^([一-龥a-zA-Z0-9]{2,12}?)(?:我)?(?:先不买|暂时不|目前不|以后再|已经买)/)?.[1];
+    const state=m.sender==='user' ? outcome(text) : undefined;
+    if (state) {
+      const terms=topics.filter(t=>topicMatchesMessage(t,text.toLowerCase())).map(t=>t.title);
+      const subject=item || (state!=='active' && text.length<=45 && /^(?:我|嗯|那|这个|算了|先|目前|暂时|现在|后续|以后|别|不要|不用)/.test(text) ? lastItem : '');
+      if(subject && !/^(暂时|现在|不需要|东西|什么|一个|一下|这个|那个|以后|的话|的时候|好了|到时候)$/.test(subject)) terms.push(subject);
+      if (state==='active') {
+        for(const term of quiet) if(text.includes(term)) quiet.delete(term);
+      } else for(const term of terms) if(term.length>=2) quiet.add(term);
+    }
+    lastItem=item || '';
+  }
+  return [...quiet].slice(0,40);
+}
+
+export function mentionsQuietTopic(terms:string[], text:string) {
+  return terms.some(term=>text.toLowerCase().includes(term.toLowerCase()));
+}
+
 function safeReadJson<T>(key: string, fallback: T): T {
   if (typeof localStorage === 'undefined') return fallback;
   try {
@@ -109,7 +149,7 @@ export function isTopicClosedOrSuppressed(
       (target.length >= 2 && t.title.toLowerCase().includes(target))
   );
   if (!found) return false;
-  if (found.status === 'completed' || found.status === 'cancelled' || found.status === 'expired') {
+  if (found.status === 'paused' || found.status === 'completed' || found.status === 'cancelled' || found.status === 'expired') {
     return true;
   }
   if (found.expiresAt && found.expiresAt <= nowMs) {
@@ -153,7 +193,8 @@ export function upsertOngoingTopic(params: {
       ...prev,
       title: cleanTitle || prev.title,
       summary: params.summary ? params.summary.trim().slice(0, 240) : prev.summary,
-      status: params.status ?? prev.status,
+      status: params.status === 'active' && ['user_paused','user_refused','user_completed'].includes(prev.lastOutcome || '')
+        ? prev.status : params.status ?? prev.status,
       priority: params.priority ?? prev.priority,
       sourceMessageIds: mergedMsgIds,
       keywords: Array.from(
@@ -365,13 +406,19 @@ export function updateOngoingTopicsFromUserMessage(
         lastOutcome: 'user_completed',
       };
     }
-    if (t.suppressedByIgnore || t.status === 'uncertain') {
+    if (HOLD.test(userText)) {
+      return {...t,status:'paused' as const,updatedAt:nowMs,lastMentionedAt:nowMs,
+        lastOutcome:'user_paused',sourceMessageIds:msgIds};
+    }
+    if (['paused','cancelled','completed'].includes(t.status) && !REOPEN.test(userText)) return t;
+    if (t.suppressedByIgnore || ['uncertain','paused','completed','cancelled'].includes(t.status)) {
       result.reactivated.push(t.topicId);
     }
     recordTopicFeedback(characterId, t.topicId, { replied: true, nowMs });
     return {
       ...t,
-      status: t.status === 'completed' || t.status === 'cancelled' ? t.status : ('active' as OngoingTopicStatus),
+      status: 'active' as OngoingTopicStatus,
+      expiresAt: nowMs + DEFAULT_ACTIVE_TTL_MS,
       sourceMessageIds: msgIds,
       updatedAt: nowMs,
       lastMentionedAt: nowMs,

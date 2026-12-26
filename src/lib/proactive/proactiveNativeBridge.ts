@@ -47,7 +47,7 @@ import { resolveTextGenerationConfig } from '../apiCapabilities';
 import { resolveCharacterIdentityMode } from '../characterIdentity';
 import { resolveCharacterTimeConfig } from '../characterTimePerception';
 import { resolveCharacterReplyMode } from '../wechatMultiBubble';
-import { getActiveOngoingTopics } from './ongoingTopicsStore';
+import { getActiveOngoingTopics, quietTopicTerms } from './ongoingTopicsStore';
 
 interface ProactiveBackgroundPluginInterface {
   ensureHourlyWorkerRegistered(options: { enabled: boolean }): Promise<{
@@ -388,6 +388,7 @@ export async function syncProactiveStateToNative(opts?: {
           : [],
         memoryIndexRevoked: contextCarePerm === 'DENY',
         memoryIndex: contextCarePerm !== 'DENY' ? memoryIndexEntries.slice(-600) : [],
+        quietTopics: contextCarePerm !== 'DENY' ? quietTopicTerms(ch.id, allWindowMsgs) : [],
         recentMessages: leanMsgs,
       });
     }
