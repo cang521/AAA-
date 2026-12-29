@@ -12,17 +12,135 @@
  */
 
 import {
+  OngoingTopicCategoryLabel,
   ProactiveAction,
   ProactiveEventStatus,
   ProactiveFollowUpStep,
   ProactiveStructuredAction,
   ProactiveStructuredApiResponse,
+  ProactiveTopicUpdateItem,
 } from '../../types';
 import { sanitizeReplyText } from '../thinkCleaner';
 
 export const AI_PAUSE_MIN_MINUTES = 15;
 export const AI_PAUSE_MAX_MINUTES = 24 * 60; // 1440 min (24h)
 export const MAX_FOLLOWUP_STEPS = 2;
+
+export const PROACTIVE_CONTACT_PROMPT_TEMPLATE =
+  '距离你们上一次交流已经过去了{{实际间隔时间}}，现在是{{当前日期时间}}。你们已经有一段时间没有联系了，现在你可以主动找对方聊聊天。首先阅读近期聊天记录，理解最后的话题、情绪及当前生活状态。根据自身身份、性格和双方关系，自然表达想念、关心、好奇、陪伴欲和分享欲。即使没有待办事项，也可以单纯因为想念对方而主动联系。避免客服式回访、任务汇报、机械提醒、重复开场白及无关旧话题。不得虚构现实经历，不强迫用户回复。';
+
+export function formatInactivityGapText(gapMs: number): string {
+  if (!Number.isFinite(gapMs) || gapMs <= 0) return '一段时间';
+  const totalMinutes = Math.max(1, Math.floor(gapMs / 60000));
+  if (totalMinutes < 60) return `${totalMinutes}分钟`;
+  const totalHours = Math.floor(totalMinutes / 60);
+  const remMins = totalMinutes % 60;
+  if (totalHours < 24) {
+    return remMins > 0 ? `${totalHours}小时${remMins}分钟` : `${totalHours}小时`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `${days}天${remHours}小时` : `${days}天`;
+}
+
+export function buildProactiveContactPrompt(gapMs: number, dateTimeStr: string): string {
+  return PROACTIVE_CONTACT_PROMPT_TEMPLATE
+    .replace('{{实际间隔时间}}', formatInactivityGapText(gapMs))
+    .replace('{{当前日期时间}}', dateTimeStr || '当前时刻');
+}
+
+export const APP_USAGE_OPPORTUNITY_MILESTONES_MINUTES = [15, 30, 45, 60, 90] as const;
+
+export interface AppUsageMilestoneEval {
+  milestone: number;
+  bucketKey: string;
+  intent: 'sense_state' | 'casual_chat' | 'proactive_care' | 'high_care' | 'reeval_feedback';
+  priority: 'low' | 'medium' | 'high';
+  description: string;
+}
+
+export function evaluateAppUsageMilestone(durationMinutes: number): AppUsageMilestoneEval | null {
+  if (!Number.isFinite(durationMinutes) || durationMinutes < 15) return null;
+  if (durationMinutes >= 90) {
+    const step = 90 + Math.floor((durationMinutes - 90) / 30) * 30;
+    return {
+      milestone: 90,
+      bucketKey: `90p_${step}`,
+      intent: 'reeval_feedback',
+      priority: 'high',
+      description: `持续使用约 ${Math.floor(durationMinutes)} 分钟（90m+ 反馈复评机会，非强制发送）`,
+    };
+  }
+  if (durationMinutes >= 60) {
+    return {
+      milestone: 60,
+      bucketKey: '60',
+      intent: 'high_care',
+      priority: 'high',
+      description: `持续使用约 ${Math.floor(durationMinutes)} 分钟（60m 提高关心优先级机会）`,
+    };
+  }
+  if (durationMinutes >= 45) {
+    return {
+      milestone: 45,
+      bucketKey: '45',
+      intent: 'proactive_care',
+      priority: 'medium',
+      description: `持续使用约 ${Math.floor(durationMinutes)} 分钟（45m 考虑主动关心机会）`,
+    };
+  }
+  if (durationMinutes >= 30) {
+    return {
+      milestone: 30,
+      bucketKey: '30',
+      intent: 'casual_chat',
+      priority: 'medium',
+      description: `持续使用约 ${Math.floor(durationMinutes)} 分钟（30m 考虑闲聊机会）`,
+    };
+  }
+  return {
+    milestone: 15,
+    bucketKey: '15',
+    intent: 'sense_state',
+    priority: 'low',
+    description: `持续使用约 ${Math.floor(durationMinutes)} 分钟（15m 状态感知评估机会）`,
+  };
+}
+
+const VALID_DYNAMIC_LABELS = new Set<OngoingTopicCategoryLabel>([
+  '紧急',
+  '重要',
+  '普通',
+  '暂缓',
+  '无需提醒',
+  '已结束',
+]);
+
+function normalizeTopicUpdates(raw: unknown): ProactiveTopicUpdateItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ProactiveTopicUpdateItem[] = [];
+  for (const item of raw.slice(0, 8)) {
+    if (!item || typeof item !== 'object') continue;
+    const title = typeof (item as any).title === 'string' ? (item as any).title.trim().slice(0, 80) : '';
+    if (!title) continue;
+    const rawLabel = typeof (item as any).label === 'string' ? (item as any).label.trim() : '';
+    const label = VALID_DYNAMIC_LABELS.has(rawLabel as OngoingTopicCategoryLabel)
+      ? (rawLabel as OngoingTopicCategoryLabel)
+      : undefined;
+    const rawAct = typeof (item as any).action === 'string' ? (item as any).action.trim().toLowerCase() : '';
+    const action = ['update', 'end', 'complete', 'cancel', 'pause', 'no_remind'].includes(rawAct)
+      ? (rawAct as ProactiveTopicUpdateItem['action'])
+      : undefined;
+    out.push({
+      topicId: typeof (item as any).topicId === 'string' ? (item as any).topicId.trim() : undefined,
+      title,
+      label,
+      action,
+      reason: typeof (item as any).reason === 'string' ? (item as any).reason.trim().slice(0, 120) : undefined,
+    });
+  }
+  return out;
+}
 
 export interface SchemaValidationResult {
   valid: boolean;
@@ -343,6 +461,10 @@ export function validateAndNormalizeProactiveResponse(
       ? '主动关怀'
       : action;
 
+  const topicUpdates = normalizeTopicUpdates(obj.topicUpdates);
+  const followUpReason =
+    typeof obj.followUpReason === 'string' ? obj.followUpReason.trim().slice(0, 160) : undefined;
+
   return {
     valid: true,
     data: {
@@ -351,9 +473,11 @@ export function validateAndNormalizeProactiveResponse(
       pauseProactiveMinutes,
       followUpPlan,
       followUpAt,
+      followUpReason,
       eventStatus,
       intent,
       topic: typeof obj.topic === 'string' ? obj.topic.trim() : undefined,
+      topicUpdates: topicUpdates.length > 0 ? topicUpdates : undefined,
       inferredUserState:
         typeof obj.inferredUserState === 'string' ? obj.inferredUserState.trim() : undefined,
       decisionSummary:

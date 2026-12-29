@@ -32,6 +32,7 @@ import { loadCharacters } from '../../../lib/storage';
 import { AiCharacter, AppUsageMonitoringConfig } from '../../../types';
 import { PressableButton, ElasticToggle } from '../../ui/interaction';
 import { StableTextInput } from '../../common/StableTextInput';
+import { EmergencyPasscodeSection } from './EmergencyPasscodeSection';
 
 interface AppLockSettingsViewProps {
   onBack: () => void;
@@ -423,6 +424,8 @@ export const AppLockSettingsView: React.FC<AppLockSettingsViewProps> = ({
           >
             保存并同步全局限时规则
           </PressableButton>
+
+          <EmergencyPasscodeSection onToast={showToast} />
         </div>
 
         {/* Allowed AI Managers */}

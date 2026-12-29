@@ -11,7 +11,13 @@
  * - Explicit completion closes the topic; explicit refusal cancels it; user re-mention reactivates it.
  */
 
-import type { OngoingTopic, OngoingTopicStatus, ProactiveTopicFeedback } from '../../types';
+import type {
+  OngoingTopic,
+  OngoingTopicCategoryLabel,
+  OngoingTopicStatus,
+  ProactiveTopicFeedback,
+  ProactiveTopicUpdateItem,
+} from '../../types';
 
 export const ONGOING_TOPICS_KEY = 'phone_proactive_ongoing_topics_v1';
 export const TOPIC_FEEDBACK_KEY = 'phone_proactive_topic_feedback_v1';
@@ -19,10 +25,28 @@ export const TOPIC_FEEDBACK_KEY = 'phone_proactive_topic_feedback_v1';
 const MAX_TOPICS_PER_CHARACTER = 40;
 const DEFAULT_ACTIVE_TTL_MS = 7 * 24 * 3600 * 1000; // 7 days
 
+export const VALID_TOPIC_LABELS = new Set<OngoingTopicCategoryLabel>([
+  '紧急',
+  '重要',
+  '普通',
+  '暂缓',
+  '无需提醒',
+  '已结束',
+]);
+
+export const TOPIC_LABEL_PRIORITY: Record<OngoingTopicCategoryLabel, number> = {
+  紧急: 6,
+  重要: 5,
+  普通: 3,
+  暂缓: 1,
+  无需提醒: 0,
+  已结束: 0,
+};
+
 const COMPLETION_REGEX =
-  /(做完了|已完成|完成了|弄好了|搞定了|考完了|看完了|交完了|提交了|买好了|办好了|结束了|已经解决|已经处理|已经出发|已经到了|已经吃了|已经睡醒)/;
+  /(做完了|已完成|完成了|弄好了|搞定了|考完了|看完了|交完了|提交了|买好了|办好了|结束了|已经解决|已经处理|已解决|已处理|已经出发|已经到了|已经吃了|已经睡醒|我自己来|我自己处理|我自己解决)/;
 const REFUSAL_REGEX =
-  /(别提了|不想聊这个|别问了|不要再问|别提醒|算了不去|取消了|不去了|不想做了|不用管了)/;
+  /(别提了|不想聊这个|别问了|不要再问|别提醒|不用提醒|不需要提醒|算了不去|取消了|不去了|不想做了|不用管了|不用帮我|不需要帮助|不需要帮忙|拒绝|我自己处理就行)/;
 
 // Only explicit user statements can put an item on hold or reopen it.
 const HOLD = /(?:暂时|目前|先|现在|近期)(?:就)?不(?:需要|用|买|考虑|看|聊|打算|着急)|(?:以后|后续|回头|到时候|需要时|要买).{0,16}再(?:来)?(?:问|找)你|先搁置/;
@@ -88,6 +112,7 @@ function safeWriteJson(key: string, value: unknown): void {
 export function extractTopicKeywords(text: string): string[] {
   const stopWords = new Set([
     '今天', '明天', '昨天', '现在', '已经', '一个', '这个', '那个', '什么', '怎么', '可以', '没有', '一下', '还是', '因为', '所以', '觉得', '知道',
+    '事项', '提醒', '一下', '关于', '事情', '问题', '最近', '准备', '一下吧',
   ]);
   const tokens = (text || '')
     .replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, ' ')
@@ -95,6 +120,98 @@ export function extractTopicKeywords(text: string): string[] {
     .map((s) => s.trim())
     .filter((s) => s.length >= 2 && !stopWords.has(s));
   return Array.from(new Set(tokens)).slice(0, 8);
+}
+
+/**
+ * Normalize a topic title into a compact semantic key for deduplication
+ * so differently phrased reminders about the same item collapse together.
+ */
+export function computeTopicSemanticKey(text: string): string {
+  const cleaned = (text || '')
+    .toLowerCase()
+    .replace(/(记得|别忘了|提醒我|要不要|还在看|问问|关于|这个|那个|事情|的事|一下|吗|呢|吧|呀|啊|的|了|去|要|再|还|没)/g, '')
+    .replace(/[^\u4e00-\u9fa5a-z0-9]/g, '')
+    .trim();
+  return cleaned.slice(0, 32);
+}
+
+function buildCharBigrams(str: string): Set<string> {
+  const set = new Set<string>();
+  const s = computeTopicSemanticKey(str);
+  if (s.length <= 2) {
+    if (s.length > 0) set.add(s);
+    return set;
+  }
+  for (let i = 0; i < s.length - 1; i++) {
+    set.add(s.slice(i, i + 2));
+  }
+  return set;
+}
+
+export function computeTopicSemanticSimilarity(a: string, b: string): number {
+  const ka = computeTopicSemanticKey(a);
+  const kb = computeTopicSemanticKey(b);
+  if (!ka || !kb) return 0;
+  if (ka === kb) return 1;
+  if (Math.min(ka.length, kb.length) >= 3 && (ka.includes(kb) || kb.includes(ka))) {
+    return 0.86;
+  }
+  const ba = buildCharBigrams(ka);
+  const bb = buildCharBigrams(kb);
+  if (ba.size === 0 || bb.size === 0) return 0;
+  let inter = 0;
+  for (const g of ba) {
+    if (bb.has(g)) inter++;
+  }
+  return inter / Math.max(1, ba.size + bb.size - inter);
+}
+
+export function resolveTopicCategoryLabel(
+  topic: Pick<OngoingTopic, 'status' | 'priority' | 'categoryLabel' | 'suppressedByIgnore' | 'lastOutcome' | 'terminalTombstone'>
+): OngoingTopicCategoryLabel {
+  if (
+    topic.terminalTombstone ||
+    topic.status === 'completed' ||
+    topic.status === 'cancelled' ||
+    topic.status === 'expired'
+  ) {
+    return topic.lastOutcome === 'user_refused' || topic.lastOutcome === 'ai_no_remind'
+      ? '无需提醒'
+      : '已结束';
+  }
+  if (topic.status === 'paused' || topic.lastOutcome === 'user_paused') {
+    return '暂缓';
+  }
+  if (topic.suppressedByIgnore) {
+    return '无需提醒';
+  }
+  if (topic.categoryLabel && VALID_TOPIC_LABELS.has(topic.categoryLabel)) {
+    return topic.categoryLabel;
+  }
+  if (topic.priority === 'high') return '紧急';
+  if (topic.priority === 'medium') return '重要';
+  return '普通';
+}
+
+export function findSemanticallyMatchingTopic(
+  characterId: string,
+  titleOrText: string,
+  topics?: OngoingTopic[],
+  threshold: number = 0.55
+): OngoingTopic | null {
+  if (!characterId || !titleOrText || !titleOrText.trim()) return null;
+  const list = topics ?? loadOngoingTopics(characterId);
+  let best: OngoingTopic | null = null;
+  let bestScore = threshold;
+  for (const t of list) {
+    if (t.characterId !== characterId) continue;
+    const sim = computeTopicSemanticSimilarity(t.title, titleOrText);
+    if (sim >= bestScore) {
+      bestScore = sim;
+      best = t;
+    }
+  }
+  return best;
 }
 
 export function loadAllOngoingTopics(): OngoingTopic[] {
@@ -128,7 +245,11 @@ export function getActiveOngoingTopics(
   nowMs: number = Date.now()
 ): OngoingTopic[] {
   return loadOngoingTopics(characterId).filter((t) => {
+    if (t.terminalTombstone) return false;
     if (t.status !== 'active' && t.status !== 'uncertain') return false;
+    if (t.categoryLabel === '暂缓' || t.categoryLabel === '无需提醒' || t.categoryLabel === '已结束') {
+      return false;
+    }
     if (t.expiresAt && t.expiresAt <= nowMs) return false;
     return true;
   });
@@ -142,14 +263,24 @@ export function isTopicClosedOrSuppressed(
   if (!characterId || !topicTitleOrId) return false;
   const target = topicTitleOrId.trim().toLowerCase();
   const topics = loadOngoingTopics(characterId);
-  const found = topics.find(
-    (t) =>
-      t.topicId === topicTitleOrId ||
-      t.title.trim().toLowerCase() === target ||
-      (target.length >= 2 && t.title.toLowerCase().includes(target))
-  );
+  const found =
+    topics.find(
+      (t) =>
+        t.topicId === topicTitleOrId ||
+        t.title.trim().toLowerCase() === target ||
+        (target.length >= 2 && t.title.toLowerCase().includes(target))
+    ) || findSemanticallyMatchingTopic(characterId, topicTitleOrId, topics, 0.62);
   if (!found) return false;
-  if (found.status === 'paused' || found.status === 'completed' || found.status === 'cancelled' || found.status === 'expired') {
+  if (found.terminalTombstone) return true;
+  if (
+    found.status === 'paused' ||
+    found.status === 'completed' ||
+    found.status === 'cancelled' ||
+    found.status === 'expired'
+  ) {
+    return true;
+  }
+  if (found.categoryLabel === '暂缓' || found.categoryLabel === '无需提醒' || found.categoryLabel === '已结束') {
     return true;
   }
   if (found.expiresAt && found.expiresAt <= nowMs) {
@@ -169,33 +300,75 @@ export function upsertOngoingTopic(params: {
   sourceType: OngoingTopic['sourceType'];
   sourceMessageIds?: string[];
   priority?: OngoingTopic['priority'];
+  categoryLabel?: OngoingTopicCategoryLabel;
   expiresAt?: number;
   nextReviewAt?: number;
   status?: OngoingTopicStatus;
+  explicitUserReopen?: boolean;
   nowMs?: number;
 }): OngoingTopic {
   const now = params.nowMs ?? Date.now();
   const all = loadAllOngoingTopics();
   const cleanTitle = params.title.trim().slice(0, 80);
-  const existingIdx = all.findIndex(
+  const semanticKey = computeTopicSemanticKey(cleanTitle);
+
+  let existingIdx = all.findIndex(
     (t) =>
       t.characterId === params.characterId &&
       ((params.topicId && t.topicId === params.topicId) ||
         t.title.trim().toLowerCase() === cleanTitle.toLowerCase())
   );
 
+  // Semantic dedup: collapse differently-phrased versions of the same item
+  if (existingIdx < 0 && semanticKey.length >= 2) {
+    existingIdx = all.findIndex(
+      (t) =>
+        t.characterId === params.characterId &&
+        computeTopicSemanticSimilarity(t.title, cleanTitle) >= 0.62
+    );
+  }
+
   if (existingIdx >= 0) {
     const prev = all[existingIdx];
     const mergedMsgIds = Array.from(
       new Set([...(prev.sourceMessageIds || []), ...(params.sourceMessageIds || [])])
     ).slice(-12);
+    const isTombstoned =
+      Boolean(prev.terminalTombstone) ||
+      ['user_paused', 'user_refused', 'user_completed', 'ai_ended', 'ai_no_remind'].includes(
+        prev.lastOutcome || ''
+      ) ||
+      ['completed', 'cancelled', 'paused'].includes(prev.status);
+    const keepClosed = isTombstoned && !params.explicitUserReopen;
+    const nextStatus = keepClosed
+      ? prev.status
+      : params.status ?? (params.explicitUserReopen ? 'active' : prev.status);
+    const nextPriority = params.priority ?? prev.priority;
+    const nextLabel = keepClosed
+      ? resolveTopicCategoryLabel(prev)
+      : params.categoryLabel && VALID_TOPIC_LABELS.has(params.categoryLabel)
+      ? params.categoryLabel
+      : resolveTopicCategoryLabel({
+          ...prev,
+          status: nextStatus,
+          priority: nextPriority,
+          categoryLabel: params.explicitUserReopen ? undefined : prev.categoryLabel,
+          lastOutcome: params.explicitUserReopen ? 'user_reopened' : prev.lastOutcome,
+          terminalTombstone: params.explicitUserReopen ? false : prev.terminalTombstone,
+        });
     const updated: OngoingTopic = {
       ...prev,
       title: cleanTitle || prev.title,
       summary: params.summary ? params.summary.trim().slice(0, 240) : prev.summary,
-      status: params.status === 'active' && ['user_paused','user_refused','user_completed'].includes(prev.lastOutcome || '')
-        ? prev.status : params.status ?? prev.status,
-      priority: params.priority ?? prev.priority,
+      status: nextStatus,
+      priority: nextPriority,
+      categoryLabel: nextLabel,
+      semanticKey: prev.semanticKey || semanticKey,
+      terminalTombstone: params.explicitUserReopen
+        ? false
+        : prev.terminalTombstone || ['completed', 'cancelled'].includes(nextStatus),
+      endedAt: params.explicitUserReopen ? undefined : prev.endedAt,
+      lastOutcome: params.explicitUserReopen ? 'user_reopened' : prev.lastOutcome,
       sourceMessageIds: mergedMsgIds,
       keywords: Array.from(
         new Set([...(prev.keywords || []), ...extractTopicKeywords(`${cleanTitle} ${params.summary || ''}`)])
@@ -203,13 +376,16 @@ export function upsertOngoingTopic(params: {
       updatedAt: now,
       lastMentionedAt: now,
       expiresAt: params.expiresAt ?? prev.expiresAt,
-      nextReviewAt: params.nextReviewAt ?? prev.nextReviewAt,
+      nextReviewAt: keepClosed ? undefined : params.nextReviewAt ?? prev.nextReviewAt,
+      suppressedByIgnore: params.explicitUserReopen ? false : prev.suppressedByIgnore,
     };
     all[existingIdx] = updated;
     saveAllOngoingTopics(all);
     return updated;
   }
 
+  const initStatus = params.status || 'active';
+  const initPriority = params.priority || 'medium';
   const created: OngoingTopic = {
     topicId:
       params.topicId ||
@@ -217,11 +393,17 @@ export function upsertOngoingTopic(params: {
     characterId: params.characterId,
     title: cleanTitle,
     summary: (params.summary || cleanTitle).trim().slice(0, 240),
-    status: params.status || 'active',
+    status: initStatus,
+    categoryLabel:
+      params.categoryLabel && VALID_TOPIC_LABELS.has(params.categoryLabel)
+        ? params.categoryLabel
+        : resolveTopicCategoryLabel({ status: initStatus, priority: initPriority }),
+    semanticKey,
+    terminalTombstone: initStatus === 'completed' || initStatus === 'cancelled',
     sourceType: params.sourceType,
     sourceMessageIds: (params.sourceMessageIds || []).slice(-12),
     keywords: extractTopicKeywords(`${cleanTitle} ${params.summary || ''}`),
-    priority: params.priority || 'medium',
+    priority: initPriority,
     createdAt: now,
     updatedAt: now,
     lastMentionedAt: now,
@@ -388,6 +570,10 @@ export function updateOngoingTopicsFromUserMessage(
       return {
         ...t,
         status: 'cancelled' as OngoingTopicStatus,
+        categoryLabel: '无需提醒' as OngoingTopicCategoryLabel,
+        terminalTombstone: true,
+        endedAt: nowMs,
+        nextReviewAt: undefined,
         sourceMessageIds: msgIds,
         updatedAt: nowMs,
         lastMentionedAt: nowMs,
@@ -400,6 +586,10 @@ export function updateOngoingTopicsFromUserMessage(
       return {
         ...t,
         status: 'completed' as OngoingTopicStatus,
+        categoryLabel: '已结束' as OngoingTopicCategoryLabel,
+        terminalTombstone: true,
+        endedAt: nowMs,
+        nextReviewAt: undefined,
         sourceMessageIds: msgIds,
         updatedAt: nowMs,
         lastMentionedAt: nowMs,
@@ -407,17 +597,38 @@ export function updateOngoingTopicsFromUserMessage(
       };
     }
     if (HOLD.test(userText)) {
-      return {...t,status:'paused' as const,updatedAt:nowMs,lastMentionedAt:nowMs,
-        lastOutcome:'user_paused',sourceMessageIds:msgIds};
+      return {
+        ...t,
+        status: 'paused' as const,
+        categoryLabel: '暂缓' as OngoingTopicCategoryLabel,
+        terminalTombstone: true,
+        nextReviewAt: undefined,
+        updatedAt: nowMs,
+        lastMentionedAt: nowMs,
+        lastOutcome: 'user_paused',
+        sourceMessageIds: msgIds,
+      };
     }
-    if (['paused','cancelled','completed'].includes(t.status) && !REOPEN.test(userText)) return t;
-    if (t.suppressedByIgnore || ['uncertain','paused','completed','cancelled'].includes(t.status)) {
+    if (
+      (t.terminalTombstone || ['paused', 'cancelled', 'completed'].includes(t.status)) &&
+      !REOPEN.test(userText)
+    ) {
+      return t;
+    }
+    if (
+      t.suppressedByIgnore ||
+      t.terminalTombstone ||
+      ['uncertain', 'paused', 'completed', 'cancelled'].includes(t.status)
+    ) {
       result.reactivated.push(t.topicId);
     }
     recordTopicFeedback(characterId, t.topicId, { replied: true, nowMs });
     return {
       ...t,
       status: 'active' as OngoingTopicStatus,
+      categoryLabel: t.priority === 'high' ? ('紧急' as const) : t.priority === 'medium' ? ('重要' as const) : ('普通' as const),
+      terminalTombstone: false,
+      endedAt: undefined,
       expiresAt: nowMs + DEFAULT_ACTIVE_TTL_MS,
       sourceMessageIds: msgIds,
       updatedAt: nowMs,
@@ -432,6 +643,120 @@ export function updateOngoingTopicsFromUserMessage(
     saveAllOngoingTopics(next);
   }
   return result;
+}
+
+/**
+ * Autonomous AI-driven topic cleanup & dynamic 6-label classification.
+ * Keeps minimal terminal tombstones (preserving raw chat & unrelated memories).
+ */
+export function applyAiTopicUpdates(
+  characterId: string,
+  updates: ProactiveTopicUpdateItem[] | undefined,
+  nowMs: number = Date.now()
+): { endedTitles: string[]; endedTopicIds: string[]; updatedTopicIds: string[] } {
+  const res = { endedTitles: [] as string[], endedTopicIds: [] as string[], updatedTopicIds: [] as string[] };
+  if (!characterId || !Array.isArray(updates) || updates.length === 0) return res;
+
+  const all = loadAllOngoingTopics();
+  let dirty = false;
+
+  for (const upd of updates) {
+    if (!upd || !upd.title || !upd.title.trim()) continue;
+    const targetTitle = upd.title.trim();
+    const act = upd.action || (upd.label === '已结束' ? 'end' : upd.label === '无需提醒' ? 'no_remind' : upd.label === '暂缓' ? 'pause' : 'update');
+
+    let idx = all.findIndex(
+      (t) =>
+        t.characterId === characterId &&
+        ((upd.topicId && t.topicId === upd.topicId) ||
+          t.title.trim().toLowerCase() === targetTitle.toLowerCase())
+    );
+    if (idx < 0) {
+      idx = all.findIndex(
+        (t) => t.characterId === characterId && computeTopicSemanticSimilarity(t.title, targetTitle) >= 0.62
+      );
+    }
+
+    if (act === 'end' || act === 'complete' || act === 'cancel' || act === 'no_remind' || act === 'pause') {
+      const nextStatus: OngoingTopicStatus =
+        act === 'pause' ? 'paused' : act === 'cancel' || act === 'no_remind' ? 'cancelled' : 'completed';
+      const nextLabel: OngoingTopicCategoryLabel =
+        act === 'pause' ? '暂缓' : act === 'no_remind' || act === 'cancel' ? '无需提醒' : '已结束';
+      const outcomeTag =
+        act === 'pause' ? 'user_paused' : act === 'no_remind' ? 'ai_no_remind' : act === 'cancel' ? 'ai_ended' : 'user_completed';
+
+      if (idx >= 0) {
+        const prev = all[idx];
+        all[idx] = {
+          ...prev,
+          status: nextStatus,
+          categoryLabel: nextLabel,
+          terminalTombstone: true,
+          endedAt: nowMs,
+          nextReviewAt: undefined,
+          suppressedByIgnore: true,
+          updatedAt: nowMs,
+          lastOutcome: outcomeTag,
+        };
+        res.endedTopicIds.push(prev.topicId);
+        res.endedTitles.push(prev.title);
+      } else {
+        // Minimal terminal tombstone so old memories/replies cannot resurrect this ended item
+        const tombstoneId = `tomb_${characterId}_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
+        all.push({
+          topicId: upd.topicId || tombstoneId,
+          characterId,
+          title: targetTitle.slice(0, 80),
+          summary: (upd.reason || '已结束').slice(0, 120),
+          status: nextStatus,
+          categoryLabel: nextLabel,
+          semanticKey: computeTopicSemanticKey(targetTitle),
+          terminalTombstone: true,
+          endedAt: nowMs,
+          sourceType: 'proactive',
+          sourceMessageIds: [],
+          keywords: extractTopicKeywords(targetTitle),
+          priority: 'low',
+          createdAt: nowMs,
+          updatedAt: nowMs,
+          lastMentionedAt: nowMs,
+          followUpCount: 0,
+          unrepliedCount: 0,
+          suppressedByIgnore: true,
+          lastOutcome: outcomeTag,
+        });
+        res.endedTopicIds.push(upd.topicId || tombstoneId);
+      }
+      res.endedTitles.push(targetTitle);
+      recordTopicFeedback(characterId, targetTitle, {
+        explicitlyRefused: act === 'no_remind' || act === 'cancel',
+        completed: act === 'end' || act === 'complete',
+        nowMs,
+      });
+      dirty = true;
+    } else if (idx >= 0) {
+      const prev = all[idx];
+      // Do not resurrect tombstoned topics via AI update!
+      if (prev.terminalTombstone) continue;
+      const label = upd.label && VALID_TOPIC_LABELS.has(upd.label) ? upd.label : resolveTopicCategoryLabel(prev);
+      const priority: OngoingTopic['priority'] =
+        label === '紧急' ? 'high' : label === '重要' ? 'medium' : 'low';
+      all[idx] = {
+        ...prev,
+        categoryLabel: label,
+        priority,
+        updatedAt: nowMs,
+      };
+      res.updatedTopicIds.push(prev.topicId);
+      dirty = true;
+    }
+  }
+
+  if (dirty) {
+    saveAllOngoingTopics(all);
+  }
+  res.endedTitles = Array.from(new Set(res.endedTitles));
+  return res;
 }
 
 /**
@@ -512,6 +837,9 @@ export function selectReviewCandidates(
       return true;
     })
     .sort((a, b) => {
+      const la = TOPIC_LABEL_PRIORITY[resolveTopicCategoryLabel(a)];
+      const lb = TOPIC_LABEL_PRIORITY[resolveTopicCategoryLabel(b)];
+      if (lb !== la) return lb - la;
       const weight = { high: 3, medium: 2, low: 1 };
       const diff = weight[b.priority] - weight[a.priority];
       if (diff !== 0) return diff;

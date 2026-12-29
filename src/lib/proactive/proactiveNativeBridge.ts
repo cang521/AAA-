@@ -376,13 +376,16 @@ export async function syncProactiveStateToNative(opts?: {
         vaultSummary,
         ongoingTopics: contextCarePerm !== 'DENY'
           ? getActiveOngoingTopics(ch.id)
-              .slice(0, 6)
+              .slice(0, 8)
               .map((t) => ({
                 topicId: t.topicId,
                 title: (t.title || '').slice(0, 60),
                 summary: (t.summary || '').slice(0, 120),
                 status: t.status,
                 priority: t.priority,
+                categoryLabel: t.categoryLabel || undefined,
+                semanticKey: t.semanticKey || undefined,
+                terminalTombstone: Boolean(t.terminalTombstone),
                 unrepliedCount: t.unrepliedCount || 0,
               }))
           : [],

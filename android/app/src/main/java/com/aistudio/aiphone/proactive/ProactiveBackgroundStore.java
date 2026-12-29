@@ -1586,14 +1586,65 @@ public final class ProactiveBackgroundStore {
             out.put("appDetailAllowed", globalAppDetailPermitted);
 
             long currentAppDurationMins = 0L;
+            String dataSource = "unknown";
+            String curAppName = "未知";
             if (globalAppDetailPermitted) {
-                String curPkg = st.optString("currentAppPackage", "");
+                String curPkg = "";
                 String prevPkg = st.optString("previousAppPackage", "");
+                long trackedContMs = 0L;
+                boolean confirmedByUsageEvents = false;
+                try {
+                    com.aistudio.aiphone.applock.AppUsageSessionTracker.Snapshot uSnap =
+                        com.aistudio.aiphone.applock.AppUsageSessionTracker.computeSnapshot(context, nowMs);
+                    if (uSnap != null) {
+                        if (uSnap.activePackageName != null && !uSnap.activePackageName.isEmpty()
+                            && canSensePackageDetail(context, uSnap.activePackageName)
+                            && (!hasLiveScreenState || unlocked)) {
+                            curPkg = uSnap.activePackageName;
+                            trackedContMs = Math.max(0L, uSnap.activeContinuousMs);
+                            confirmedByUsageEvents = true;
+                            dataSource = "ok".equals(uSnap.dataStatus) ? "usage_events" : "usage_events_incomplete";
+                        } else if ("ok".equals(uSnap.dataStatus)) {
+                            dataSource = "usage_events_idle";
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    // Fall back to accessibility transition state below with explicit source label
+                }
+
+                String accPkg = st.optString("currentAppPackage", "");
+                if (!confirmedByUsageEvents && !accPkg.isEmpty() && canSensePackageDetail(context, accPkg)) {
+                    // Cross-check: avoid stale accessibility values when UsageEvents clearly says idle on an unlocked screen
+                    long accUpdatedAt = st.optLong("updatedAt", 0L);
+                    boolean accFresh = accUpdatedAt > 0L && (nowMs - accUpdatedAt) <= 15L * 60_000L;
+                    if (!"usage_events_idle".equals(dataSource) && accFresh) {
+                        curPkg = accPkg;
+                        if ((!hasLiveScreenState || unlocked) && st.optLong("currentAppEnteredAt", 0L) > 0L && nowMs > st.optLong("currentAppEnteredAt", 0L)) {
+                            trackedContMs = nowMs - st.optLong("currentAppEnteredAt", 0L);
+                        }
+                        dataSource = "accessibility";
+                    } else if ("usage_events_idle".equals(dataSource)) {
+                        dataSource = "unknown";
+                    }
+                } else if (confirmedByUsageEvents && !accPkg.isEmpty() && accPkg.equals(curPkg)) {
+                    dataSource = "usage_events+accessibility";
+                }
+
                 if (!curPkg.isEmpty() && canSensePackageDetail(context, curPkg)) {
                     out.put("currentAppPackage", curPkg);
-                    out.put("currentAppCategory", st.optString("currentAppCategory", classifyAppCategory(curPkg)));
-                    if ((!hasLiveScreenState || unlocked) && st.optLong("currentAppEnteredAt", 0L) > 0L && nowMs > st.optLong("currentAppEnteredAt", 0L)) {
-                        currentAppDurationMins = (nowMs - st.optLong("currentAppEnteredAt", 0L)) / 60_000L;
+                    out.put("currentAppCategory", classifyAppCategory(curPkg));
+                    currentAppDurationMins = Math.max(0L, trackedContMs / 60_000L);
+                    try {
+                        android.content.pm.PackageManager pm = context.getPackageManager();
+                        if (pm != null) {
+                            android.content.pm.ApplicationInfo ai = pm.getApplicationInfo(curPkg, 0);
+                            CharSequence lbl = ai != null ? pm.getApplicationLabel(ai) : null;
+                            if (lbl != null && lbl.length() > 0) {
+                                curAppName = lbl.toString().trim();
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                        curAppName = "未知";
                     }
                 }
                 if (!prevPkg.isEmpty() && canSensePackageDetail(context, prevPkg)) {
@@ -1602,6 +1653,8 @@ public final class ProactiveBackgroundStore {
                     out.put("previousSessionMinutes", st.optInt("previousSessionMinutes", 0));
                 }
             }
+            out.put("currentAppName", curAppName);
+            out.put("dataSource", dataSource);
 
             long continuousMins = 0L;
             if ((!hasLiveScreenState || unlocked) && activeStart > 0L && nowMs > activeStart) {
@@ -1802,6 +1855,21 @@ public final class ProactiveBackgroundStore {
         String outcome,
         long nowMs
     ) {
+        updateNativeOngoingTopic(context, aiId, topicTitleOrId, outcome, null, nowMs);
+    }
+
+    /**
+     * Extended Android native update for ongoingTopics supporting 6 dynamic category labels
+     * and minimal terminal tombstones so ended/no_remind items never reactivate silently.
+     */
+    public static void updateNativeOngoingTopic(
+        Context context,
+        String aiId,
+        String topicTitleOrId,
+        String outcome,
+        String categoryLabel,
+        long nowMs
+    ) {
         if (context == null || aiId == null || aiId.isEmpty() || topicTitleOrId == null || topicTitleOrId.trim().isEmpty()) {
             return;
         }
@@ -1825,23 +1893,52 @@ public final class ProactiveBackgroundStore {
                         if (tp == null) continue;
                         String tid = tp.optString("topicId", "").trim().toLowerCase(java.util.Locale.US);
                         String title = tp.optString("title", "").trim().toLowerCase(java.util.Locale.US);
-                        if (tid.equals(target) || title.equals(target) || (target.length() >= 2 && title.contains(target))) {
-                            if ("closed".equals(outcome) || "cancelled".equals(outcome)) {
-                                tp.put("status", "cancelled".equals(outcome) ? "cancelled" : "completed");
-                                tp.put("suppressedByIgnore", true);
-                            } else if ("prompted".equals(outcome)) {
-                                int unreplied = tp.optInt("unrepliedCount", 0) + 1;
-                                tp.put("unrepliedCount", unreplied);
-                                // Single unreplied greeting (==1) does NOT suppress; repeated ignore (>=2) lowers ONLY this topic
-                                if (unreplied >= 2) {
-                                    tp.put("priority", "low");
-                                    tp.put("suppressedByIgnore", true);
-                                }
+                        String semKey = tp.optString("semanticKey", "").trim().toLowerCase(java.util.Locale.US);
+                        boolean matched = tid.equals(target)
+                            || title.equals(target)
+                            || (!semKey.isEmpty() && semKey.equals(target))
+                            || (target.length() >= 2 && (title.contains(target) || target.contains(title) && title.length() >= 2));
+                        if (!matched) continue;
+
+                        if ("closed".equals(outcome) || "cancelled".equals(outcome) || "no_remind".equals(outcome)) {
+                            boolean isCancel = "cancelled".equals(outcome) || "no_remind".equals(outcome);
+                            tp.put("status", isCancel ? "cancelled" : "completed");
+                            tp.put("categoryLabel", "no_remind".equals(outcome) ? "无需提醒" : "已结束");
+                            tp.put("suppressedByIgnore", true);
+                            tp.put("terminalTombstone", true);
+                            tp.put("endedAt", nowMs);
+                        } else if ("paused".equals(outcome)) {
+                            tp.put("status", "paused");
+                            tp.put("categoryLabel", (categoryLabel != null && !categoryLabel.trim().isEmpty()) ? categoryLabel.trim() : "暂缓");
+                        } else if ("prompted".equals(outcome)) {
+                            // Never reactivate a tombstoned/ended topic
+                            if (tp.optBoolean("terminalTombstone", false)) {
+                                continue;
                             }
-                            tp.put("updatedAt", nowMs);
-                            topics.put(j, tp);
-                            modified = true;
+                            int unreplied = tp.optInt("unrepliedCount", 0) + 1;
+                            tp.put("unrepliedCount", unreplied);
+                            // Single unreplied greeting (==1) does NOT suppress; repeated ignore (>=2) lowers ONLY this topic
+                            if (unreplied >= 2) {
+                                tp.put("priority", "low");
+                                tp.put("suppressedByIgnore", true);
+                            }
+                        } else if (categoryLabel != null && !categoryLabel.trim().isEmpty()
+                            && !tp.optBoolean("terminalTombstone", false)) {
+                            tp.put("categoryLabel", categoryLabel.trim());
+                            if ("紧急".equals(categoryLabel.trim()) || "重要".equals(categoryLabel.trim())) {
+                                tp.put("priority", "high");
+                            } else if ("暂缓".equals(categoryLabel.trim())) {
+                                tp.put("status", "paused");
+                            } else if ("无需提醒".equals(categoryLabel.trim()) || "已结束".equals(categoryLabel.trim())) {
+                                tp.put("status", "无需提醒".equals(categoryLabel.trim()) ? "cancelled" : "completed");
+                                tp.put("terminalTombstone", true);
+                                tp.put("endedAt", nowMs);
+                                tp.put("suppressedByIgnore", true);
+                            }
                         }
+                        tp.put("updatedAt", nowMs);
+                        topics.put(j, tp);
+                        modified = true;
                     }
                     ch.put("ongoingTopics", topics);
                     chars.put(i, ch);
@@ -1855,5 +1952,149 @@ public final class ProactiveBackgroundStore {
                 Log.w(TAG, "updateNativeOngoingTopic failed: " + t.getClass().getSimpleName());
             }
         }
+    }
+
+    /**
+     * Task 1: Autonomous native resource cleanup when an item ends or becomes no_remind.
+     * - Marks matching lifeEvents in KEY_STATE_SNAPSHOT as completed/cancelled.
+     * - Cancels matching scheduled WAIT episodes in KEY_NATIVE_EPISODES (returns "episodeId|eventId" tokens for WorkManager cancellation).
+     * - Strips matching derived ongoing_topic / life_event entries from proactive_memory_index_v1/<aiId>.json.
+     * Strictly preserves raw chat_history and unrelated memories.
+     */
+    public static java.util.List<String> cleanupEndedTopicResources(
+        Context context,
+        String aiId,
+        String topicTitle,
+        String targetStatus,
+        long nowMs
+    ) {
+        java.util.List<String> cancelledWorkTokens = new java.util.ArrayList<>();
+        if (context == null || aiId == null || aiId.trim().isEmpty() || topicTitle == null || topicTitle.trim().isEmpty()) {
+            return cancelledWorkTokens;
+        }
+        String normTarget = topicTitle.trim().toLowerCase(java.util.Locale.US);
+        String finalStatus = ("cancelled".equals(targetStatus) || "no_remind".equals(targetStatus)) ? "cancelled" : "completed";
+        synchronized (LOCK) {
+            try {
+                SharedPreferences sp = prefs(context);
+                // 1) Clean matching lifeEvents in KEY_STATE_SNAPSHOT
+                String rawSnap = sp.getString(KEY_STATE_SNAPSHOT, null);
+                if (rawSnap != null && !rawSnap.trim().isEmpty()) {
+                    JSONObject snap = new JSONObject(rawSnap);
+                    JSONArray lifeEvents = snap.optJSONArray("lifeEvents");
+                    boolean snapChanged = false;
+                    if (lifeEvents != null) {
+                        for (int i = 0; i < lifeEvents.length(); i++) {
+                            JSONObject ev = lifeEvents.optJSONObject(i);
+                            if (ev == null) continue;
+                            String evAi = ev.optString("characterId", ev.optString("aiId", ""));
+                            if (!evAi.isEmpty() && !aiId.equals(evAi)) continue;
+                            String st = ev.optString("status", "");
+                            if ("completed".equals(st) || "cancelled".equals(st)) continue;
+                            String hay = (ev.optString("title", "") + " " + ev.optString("summary", "") + " " + ev.optString("description", "")).toLowerCase(java.util.Locale.US);
+                            if (normTarget.length() >= 2 && hay.contains(normTarget)) {
+                                ev.put("status", finalStatus);
+                                ev.put("endedAt", nowMs);
+                                ev.put("updatedAt", nowMs);
+                                ev.put("endReason", "topic_autonomous_cleanup");
+                                lifeEvents.put(i, ev);
+                                snapChanged = true;
+                            }
+                        }
+                        if (snapChanged) {
+                            snap.put("lifeEvents", lifeEvents);
+                            sp.edit().putString(KEY_STATE_SNAPSHOT, snap.toString()).commit();
+                        }
+                    }
+                }
+
+                // 2) Cancel matching scheduled WAIT episodes (and pending steps)
+                JSONArray episodes = loadNativeEpisodes(context);
+                boolean epsChanged = false;
+                for (int i = 0; i < episodes.length(); i++) {
+                    JSONObject ep = episodes.optJSONObject(i);
+                    if (ep == null || !aiId.equals(ep.optString("characterId", ""))) continue;
+                    String st = ep.optString("status", "");
+                    if (!"scheduled".equals(st) && !"waiting_for_user".equals(st) && !"active".equals(st)) continue;
+                    String hay = (ep.optString("triggerReason", "") + " " + ep.optString("followUpReason", "") + " " + ep.optString("eventId", "") + " " + ep.optString("topic", "")).toLowerCase(java.util.Locale.US);
+                    if (normTarget.length() >= 2 && hay.contains(normTarget)) {
+                        ep.put("status", finalStatus);
+                        ep.put("closedAt", nowMs);
+                        ep.put("endReason", "topic_autonomous_cleanup");
+                        ep.put("followUpAt", 0L);
+                        JSONArray plan = ep.optJSONArray("followUpPlan");
+                        if (plan != null) {
+                            for (int j = 0; j < plan.length(); j++) {
+                                JSONObject step = plan.optJSONObject(j);
+                                if (step != null && "pending".equals(step.optString("status", ""))) {
+                                    step.put("status", "cancelled");
+                                    step.put("cancelReason", "topic_autonomous_cleanup");
+                                    plan.put(j, step);
+                                }
+                            }
+                            ep.put("followUpPlan", plan);
+                        }
+                        episodes.put(i, ep);
+                        epsChanged = true;
+                        String epId = ep.optString("episodeId", "");
+                        String evId = ep.optString("eventId", "");
+                        if (!epId.isEmpty()) {
+                            cancelledWorkTokens.add(epId + "|" + (evId.isEmpty() ? aiId : evId));
+                        }
+                    }
+                }
+                if (epsChanged) {
+                    saveNativeEpisodes(context, episodes);
+                }
+
+                // 3) Strip matching derived entries (ongoing_topic / life_event) from memory index; preserve raw chat_history & unrelated memories
+                java.io.File idxFile = new java.io.File(getMemoryIndexDir(context), safeFileToken(aiId.trim()) + ".json");
+                if (idxFile.exists() && idxFile.isFile()) {
+                    StringBuilder sb = new StringBuilder();
+                    java.io.BufferedReader br = null;
+                    try {
+                        br = new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(idxFile), java.nio.charset.StandardCharsets.UTF_8));
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            sb.append(line);
+                        }
+                    } finally {
+                        if (br != null) {
+                            try { br.close(); } catch (Exception ignored) {}
+                        }
+                    }
+                    JSONArray entries = new JSONArray(sb.toString());
+                    JSONArray kept = new JSONArray();
+                    boolean idxChanged = false;
+                    for (int i = 0; i < entries.length(); i++) {
+                        JSONObject e = entries.optJSONObject(i);
+                        if (e == null) continue;
+                        String src = e.optString("source", "chat_history");
+                        boolean isDerived = "ongoing_topic".equals(src) || "life_event".equals(src) || "derived_topic".equals(src);
+                        String txt = e.optString("text", "").toLowerCase(java.util.Locale.US);
+                        if (isDerived && normTarget.length() >= 2 && txt.contains(normTarget)) {
+                            idxChanged = true;
+                            continue;
+                        }
+                        kept.put(e);
+                    }
+                    if (idxChanged) {
+                        java.io.FileOutputStream fos = null;
+                        try {
+                            fos = new java.io.FileOutputStream(idxFile);
+                            fos.write(kept.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                            fos.flush();
+                        } finally {
+                            if (fos != null) {
+                                try { fos.close(); } catch (Exception ignored) {}
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "cleanupEndedTopicResources failed: " + t.getClass().getSimpleName());
+            }
+        }
+        return cancelledWorkTokens;
     }
 }

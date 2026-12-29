@@ -9013,6 +9013,28 @@ ${
             .join('\n')}\n`
         : '';
 
+    const lastAnyMsgTs =
+      Array.isArray(recentMessages) && recentMessages.length > 0
+        ? recentMessages.reduce((max: number, m: any) => {
+            const ts = Number(m?.sentAt || m?.timestamp || 0);
+            return Number.isFinite(ts) && ts > max ? ts : max;
+          }, 0)
+        : 0;
+    const gapMs = lastAnyMsgTs > 0 ? Math.max(0, Date.now() - lastAnyMsgTs) : 0;
+    const gapTotalMins = Math.max(1, Math.floor(gapMs / 60000));
+    const gapText =
+      lastAnyMsgTs <= 0
+        ? '一段时间'
+        : gapTotalMins < 60
+        ? `${gapTotalMins}分钟`
+        : gapTotalMins < 24 * 60
+        ? `${Math.floor(gapTotalMins / 60)}小时${gapTotalMins % 60 > 0 ? `${gapTotalMins % 60}分钟` : ''}`
+        : `${Math.floor(gapTotalMins / (24 * 60))}天${Math.floor((gapTotalMins % (24 * 60)) / 60) > 0 ? `${Math.floor((gapTotalMins % (24 * 60)) / 60)}小时` : ''}`;
+    const injectedProactiveContactPrompt =
+      proactiveTimeConfig.timeMode === 'disabled'
+        ? '距离你们上一次交流已经过去了一段时间。你们已经有一段时间没有联系了，现在你可以主动找对方聊聊天。首先阅读近期聊天记录，理解最后的话题、情绪及当前生活状态。根据自身身份、性格和双方关系，自然表达想念、关心、好奇、陪伴欲和分享欲。即使没有待办事项，也可以单纯因为想念对方而主动联系。避免客服式回访、任务汇报、机械提醒、重复开场白及无关旧话题。不得虚构现实经历，不强迫用户回复。'
+        : `距离你们上一次交流已经过去了${gapText}，现在是${realTimeStr}。你们已经有一段时间没有联系了，现在你可以主动找对方聊聊天。首先阅读近期聊天记录，理解最后的话题、情绪及当前生活状态。根据自身身份、性格和双方关系，自然表达想念、关心、好奇、陪伴欲和分享欲。即使没有待办事项，也可以单纯因为想念对方而主动联系。避免客服式回访、任务汇报、机械提醒、重复开场白及无关旧话题。不得虚构现实经历，不强迫用户回复。`;
+
     const systemPrompt = `${proactiveIdentityHeader}
 ${memoriesBlock}
 ${proactiveMemoryBlock}${ongoingTopicsBlock}${correlationsBlock}
@@ -9021,6 +9043,9 @@ ${proactiveMemoryBlock}${ongoingTopicsBlock}${correlationsBlock}
 
 ${proactiveTimeLine}
 ${deviceContextBlock}
+【主动联系核心指令】：
+${injectedProactiveContactPrompt}
+
 【本次触发事件与背景】：
 ${triggerDescription}
 
@@ -9029,18 +9054,20 @@ ${episodeSummaryBlock}
 【结构化完整聊天上下文（含冻结的起点对话 + 本轮所有主动消息，按时间正序）】：
 ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录)'}
 
+【话题选择优先级】：
+紧急有效事项 > 近期聊天自然延续 > 当前情绪与生活状态 > 日常关心及自由闲聊 > 有新进展的历史事项
+
 【“Plan — Review — Execute — Reflect” 核心行为决策准则】：
 1. 若本轮已发出主动消息且用户仍未回复，禁止反复车轱辘重复同样的叮嘱（如连发三次“早点睡/多喝热水/记得带伞”）。
 2. 若用户未在本轮回复过你，严禁凭空假设用户说过话或产生“刚才那句/怎么又/别生气/别不理我/为什么不回我”等无根据回溯或指责情绪！
-3. 先判断用户此刻真实状态（例如深夜可能已经睡着、上班忙、或普通离线）：
-   - SEND_NEW：适合开启全新的主动关心/话题（本轮尚未发过消息时）。
-   - CONTINUE：用户尚未回复但仍有必要轻量补充一句新角度/轻量关心（必须与前几条不重复、不压迫，有递增意义）。
-   - CHANGE_DIRECTION：换一个更轻松自然的话题或分享，避免在老话题上死磕。
-   - WAIT：判断此刻发消息不合适、太频繁、或上一条未消化需要再等等 -> 返回 WAIT 且 candidateText 为空字符串。
-   - END_EPISODE：该话题或本轮主动关心已足够完整，或明显无需继续打扰 -> 返回 END_EPISODE 且 candidateText 为空字符串。
-4. 首句先承接最近一轮双方对话的语气、时间和结尾。若上轮互道晚安，次日可自然问候，不能断言用户刚醒。允许轻松分享或不发送。仅明确到期的约定或紧急事件可优先。历史记忆仅辅助理解，不能据此假定需求仍有效。用户说暂不需要、以后再问、已解决或拒绝后，不再提起该事，不得安排追问，直到用户主动明确重启。不得以追问旧事开场。
+3. 先判断用户此刻真实状态与事项是否已结束：
+   - SEND_NEW / CONTINUE / CHANGE_DIRECTION：自然开启、延续或切换话题；即使没有待办事项，也可以单纯因为想念对方而主动聊聊天。
+   - WAIT：仅在确实不适合现在发时暂缓，并只记录下次复核时间与原因。
+   - END_EPISODE / CLOSE：当事项已结束、用户明确拒绝帮助、决定自己处理或表示以后需要再问时，结束并清理对应事项（在 topicUpdates 中标为“已结束”或“无需提醒”）。
+4. 首句先承接最近一轮双方对话的语气、时间和结尾。禁止仅因钟点为深夜就强制视为已睡觉；用户说暂不需要、以后再问、已解决或拒绝后，不再提起该事，不得安排追问，直到用户主动明确重启。
 5. 关系型主动聊天可自然写出 1~2 句短句（若需多气泡可用换行分隔，但禁止3条同义重复）；天气/电量/日程/用眼等纯事件提醒只写简短1句。
 6. 【反幻觉与真实性护栏】：严格基于提供的真实事件、聊天记录、记忆与时间；严禁编造用户没说过的话、没看过的屏幕/视频内容、不存在的天气或断联小时数。
+7. 【六种动态事项标签】：你可在 topicUpdates 中将相关持续事项标记为 "紧急" | "重要" | "普通" | "暂缓" | "无需提醒" | "已结束"，避免语义重复反复追问同一事项。
 
 【输出格式要求 — 严格结构化 JSON】：
 请只输出一个严格合法的 JSON 对象（不要加多余解释或前后缀文本），字段如下：
@@ -9053,6 +9080,7 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
   "eventStatus": "waiting_for_user" | "scheduled" | "answered" | "completed" | "cancelled",
   "intent": "本次主动联系意图简述",
   "topic": "当前核心话题",
+  "topicUpdates": [{ "title": "相关事项标题", "label": "紧急|重要|普通|暂缓|无需提醒|已结束", "action": "update|end|complete|cancel|pause|no_remind", "reason": "判断依据" }],
   "inferredUserState": "对用户当前状态的推测",
   "decisionSummary": "一句话总结为何做此决策",
   "suggestedNextAction": "给下一次触发的策略建议"
@@ -9153,11 +9181,15 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
 
     const rawAction = String(parsedJson.action || '').trim();
     const lowerAction = rawAction.toLowerCase();
-    let structuredAction: 'send' | 'defer' | 'cancel' | 'close' = 'defer';
+    let structuredAction: 'send' | 'defer' | 'skip' | 'review_later' | 'cancel' | 'close' = 'defer';
     if (['send', 'send_new', 'continue', 'change_direction'].includes(lowerAction)) {
       structuredAction = 'send';
     } else if (['defer', 'wait'].includes(lowerAction)) {
       structuredAction = 'defer';
+    } else if (lowerAction === 'skip') {
+      structuredAction = 'skip';
+    } else if (lowerAction === 'review_later') {
+      structuredAction = 'review_later';
     } else if (lowerAction === 'cancel') {
       structuredAction = 'cancel';
     } else if (['close', 'end_episode'].includes(lowerAction)) {
@@ -9169,7 +9201,7 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
         ? (episode?.sentCount || 0) > 0
           ? 'CONTINUE'
           : 'SEND_NEW'
-        : structuredAction === 'defer'
+        : structuredAction === 'defer' || structuredAction === 'skip' || structuredAction === 'review_later'
         ? 'WAIT'
         : 'END_EPISODE';
 
@@ -9286,6 +9318,7 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '(近期暂无聊天记录
       eventStatus,
       intent,
       topic,
+      topicUpdates: Array.isArray(parsedJson.topicUpdates) ? parsedJson.topicUpdates.slice(0, 8) : undefined,
       inferredUserState,
       text: candidateText,
       candidateText,

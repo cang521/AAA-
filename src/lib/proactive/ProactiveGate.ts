@@ -193,7 +193,8 @@ class ProactiveGateService {
 
     // 0b. Persisted 503/Busy Backoff
     if (!params.isFollowUpStep && this.isInBackoff(nowMs)) {
-      const reason = '【Gate 拦截】当前模型繁忙，处于有限退避冷却期内，暂不发起新请求';
+      const remMins = Math.max(1, Math.ceil(((runtimeState.backoffUntil || nowMs) - nowMs) / 60000));
+      const reason = `【Gate 拦截】当前模型繁忙，处于有限退避冷却期内，暂不发起新请求 (预计约 ${remMins} 分钟后恢复)`;
       this.lastGateRejectReason = reason;
       return { allowed: false, reason, blockCategory: 'quota' };
     }
@@ -255,12 +256,12 @@ class ProactiveGateService {
       return { allowed: false, reason, blockCategory: category };
     }
 
-    // Step 4: Fixed Quiet Hours
+    // Step 4: User-Configured Fixed Quiet Hours (default OFF)
     const currentTimeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
     const inQuiet = this.isInQuietHours(currentTimeStr, settings.quietHours);
     if (inQuiet) {
       if (priority !== 'high' || !settings.allowHighPriorityBypassQuiet) {
-        const reason = `【Gate 拦截】处于夜间/安静免打扰时段 (${settings.quietHours.startStr} - ${settings.quietHours.endStr})`;
+        const reason = `【Gate 拦截】处于用户自定义安静免打扰时段 (${settings.quietHours.startStr} - ${settings.quietHours.endStr}，预计 ${settings.quietHours.endStr} 恢复)`;
         this.lastGateRejectReason = reason;
         return { allowed: false, reason, blockCategory: 'quiet_hours' };
       }
@@ -320,7 +321,7 @@ class ProactiveGateService {
     // Step 8: Daily proactive EPISODE cap (default 8, preserves user override)
     const effectiveDailyCap = settings.dailyCap || 8;
     if (!params.isFollowUpStep && charRuntime.dailyProactiveCount >= effectiveDailyCap) {
-      const reason = `【Gate 拦截】角色 [${params.aiId}] 今日主动消息轮次已达上限 (${effectiveDailyCap}轮)`;
+      const reason = `【Gate 拦截】角色 [${params.aiId}] 今日主动消息轮次已达上限 (${effectiveDailyCap}轮，预计次日 00:00 恢复)`;
       this.lastGateRejectReason = reason;
       return { allowed: false, reason, blockCategory: 'daily_cap' };
     }
@@ -358,7 +359,8 @@ class ProactiveGateService {
     if (charRuntime.lastUserMsgAt > 0) {
       const minutesSinceLastUserMsg = (nowMs - charRuntime.lastUserMsgAt) / 60000;
       if (['greeting', 'inactivity_timeout'].includes(params.triggerType) && minutesSinceLastUserMsg < 15) {
-        const reason = '【Gate 拦截】用户最近 15 分钟内刚进行过对话，抑制闲聊问候以防打扰';
+        const remMins = Math.max(1, Math.ceil(15 - minutesSinceLastUserMsg));
+        const reason = `【Gate 拦截】用户最近 15 分钟内刚进行过对话，抑制闲聊问候以防打扰 (预计约 ${remMins} 分钟后恢复)`;
         this.lastGateRejectReason = reason;
         return { allowed: false, reason, blockCategory: 'cooldown' };
       }
@@ -400,7 +402,11 @@ class ProactiveGateService {
       this.isInQuietHours(currentTimeStr, settings.quietHours) &&
       (priority !== 'high' || !settings.allowHighPriorityBypassQuiet)
     ) {
-      return { allowed: false, reason: '已进入夜间安静时段，停止发送', blockCategory: 'quiet_hours' };
+      return {
+        allowed: false,
+        reason: `已进入自定义安静免打扰时段，停止发送（预计 ${settings.quietHours.endStr} 恢复）`,
+        blockCategory: 'quiet_hours',
+      };
     }
     if (isAiInOfflineMode(aiId)) {
       return { allowed: false, reason: '角色在请求期间进入线下模式，停止发送', blockCategory: 'offline' };
@@ -482,7 +488,10 @@ class ProactiveGateService {
     const now = new Date(nowMs);
     const currentTimeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
     if (this.isInQuietHours(currentTimeStr, settings.quietHours)) {
-      return { allowed: false, reason: '当前处于安静免打扰时段，拦截追问' };
+      return {
+        allowed: false,
+        reason: `当前处于安静免打扰时段，拦截追问（预计 ${settings.quietHours.endStr} 恢复）`,
+      };
     }
 
     // 7. Has stepId already been executed?
@@ -664,10 +673,17 @@ class ProactiveGateService {
     return { allowed: true };
   }
 
-  public isInQuietHours(currentTimeStr: string, quietConfig: { enabled: boolean; startStr: string; endStr: string }): boolean {
+  public isInQuietHours(
+    currentTimeStr: string,
+    quietConfig: { enabled: boolean; startStr: string; endStr: string; userCustomized?: boolean }
+  ): boolean {
     if (!quietConfig.enabled) return false;
     const start = quietConfig.startStr || '23:30';
     const end = quietConfig.endStr || '08:00';
+    // Ignore untouched legacy default 23:30–08:00 schedule
+    if (!quietConfig.userCustomized && start === '23:30' && end === '08:00') {
+      return false;
+    }
     if (start > end) {
       return currentTimeStr >= start || currentTimeStr < end;
     }

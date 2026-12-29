@@ -163,6 +163,18 @@ export const TEST_MODULES: TestModuleDefinition[] = [
     uiFile: 'src/components/apps/testing/TheaterTransitionTest.tsx',
     runnerFile: 'src/lib/testing/theaterTransitionTestRunner.ts',
   },
+  {
+    id: 'proactive_overhaul',
+    order: 14,
+    title: '主动系统专项11项测试',
+    shortTitle: '专项11项',
+    description: '11项零API隔离模拟：应用档位、5分钟接续、取消默认夜间免打扰、事项清理防复活、WAIT与诊断。',
+    accentColor: 'sky',
+    supportsRealMode: false,
+    includedInSelfCheck: true,
+    uiFile: 'src/components/apps/testing/ProactiveOverhaulTest.tsx',
+    runnerFile: 'src/lib/testing/proactiveOverhaulTestRunner.ts',
+  },
 ];
 
 export function getRegisteredTestModule(moduleId: string): TestModuleDefinition | undefined {
@@ -238,6 +250,11 @@ export async function collectSelfCheckTasks(character: AiCharacter): Promise<Sel
         case 'theater_transition': {
           const { getTheaterTransitionSelfCheckTasks } = await import('./theaterTransitionTestRunner');
           tasks.push(...getTheaterTransitionSelfCheckTasks(character));
+          break;
+        }
+        case 'proactive_overhaul': {
+          const { getProactiveOverhaulSelfCheckTasks } = await import('./proactiveOverhaulTestRunner');
+          tasks.push(...getProactiveOverhaulSelfCheckTasks(character));
           break;
         }
         default:

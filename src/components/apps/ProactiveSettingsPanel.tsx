@@ -1094,7 +1094,7 @@ export const ProactiveSettingsPanel: React.FC<ProactiveSettingsPanelProps> = ({ 
                   onClick={() =>
                     setSettings((p) => ({
                       ...p,
-                      quietHours: { ...p.quietHours, enabled: !p.quietHours.enabled },
+                      quietHours: { ...p.quietHours, enabled: !p.quietHours.enabled, userCustomized: true },
                     }))
                   }
                   className={`w-8 h-4.5 rounded-full relative transition-colors ${
@@ -1119,7 +1119,7 @@ export const ProactiveSettingsPanel: React.FC<ProactiveSettingsPanelProps> = ({ 
                       onChange={(e) =>
                         setSettings((p) => ({
                           ...p,
-                          quietHours: { ...p.quietHours, startStr: e.target.value },
+                          quietHours: { ...p.quietHours, startStr: e.target.value, userCustomized: true },
                         }))
                       }
                       className="px-2 py-1 rounded-lg bg-zinc-800 border border-zinc-700 text-white text-xs"
@@ -1131,7 +1131,7 @@ export const ProactiveSettingsPanel: React.FC<ProactiveSettingsPanelProps> = ({ 
                       onChange={(e) =>
                         setSettings((p) => ({
                           ...p,
-                          quietHours: { ...p.quietHours, endStr: e.target.value },
+                          quietHours: { ...p.quietHours, endStr: e.target.value, userCustomized: true },
                         }))
                       }
                       className="px-2 py-1 rounded-lg bg-zinc-800 border border-zinc-700 text-white text-xs"

@@ -24,7 +24,7 @@ export const PROACTIVE_PAUSE_STATE_KEY = 'phone_proactive_pause_state_v1';
 export const PROACTIVE_CHAR_PAUSES_KEY = 'phone_proactive_char_pauses_v1';
 export const PROACTIVE_PAUSE_TOMBSTONE_KEY = 'phone_proactive_pause_cleared_at_v1';
 
-const PROACTIVE_SCHEMA_VERSION = 3;
+const PROACTIVE_SCHEMA_VERSION = 4;
 const MAX_EXECUTED_IDS = 300;
 
 export interface CharacterProactiveRuntime {
@@ -105,9 +105,10 @@ export const DEFAULT_PROACTIVE_SETTINGS: ProactiveSettings = {
   },
 
   quietHours: {
-    enabled: true,
+    enabled: false,
     startStr: '23:30',
     endStr: '08:00',
+    userCustomized: false,
   },
   dailyCap: 8,
   minCooldownMinutes: 45,
@@ -182,9 +183,25 @@ export function loadProactiveSettings(): ProactiveSettings {
     };
     // One-time upgrade of legacy overly-strict factory defaults ONLY (preserve user customizations!)
     if (prevVersion < PROACTIVE_SCHEMA_VERSION) {
-      if (parsed.inactivity?.hours === 12) merged.inactivity.hours = 3;
-      if (parsed.dailyCap === 3) merged.dailyCap = 8;
-      if (parsed.minCooldownMinutes === 120) merged.minCooldownMinutes = 45;
+      if (prevVersion < 3) {
+        if (parsed.inactivity?.hours === 12) merged.inactivity.hours = 3;
+        if (parsed.dailyCap === 3) merged.dailyCap = 8;
+        if (parsed.minCooldownMinutes === 120) merged.minCooldownMinutes = 45;
+      }
+      // v4: Remove forced default 23:30–08:00 night quiet hours unless user customized them
+      const rawQuiet = parsed.quietHours;
+      const isUntouchedLegacyQuiet =
+        !rawQuiet?.userCustomized &&
+        rawQuiet?.enabled === true &&
+        (rawQuiet?.startStr || '23:30') === '23:30' &&
+        (rawQuiet?.endStr || '08:00') === '08:00';
+      if (isUntouchedLegacyQuiet) {
+        merged.quietHours = {
+          ...merged.quietHours,
+          enabled: false,
+          userCustomized: false,
+        };
+      }
       try {
         localStorage.setItem(PROACTIVE_SETTINGS_KEY, JSON.stringify(merged));
       } catch {

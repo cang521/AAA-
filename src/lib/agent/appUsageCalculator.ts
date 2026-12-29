@@ -74,13 +74,34 @@ export function getLocalMidnightMs(tsMs: number): number {
 
 export function isIgnoredSystemUiPackage(pkg: string): boolean {
   if (!pkg) return true;
+  const lower = pkg.toLowerCase();
   return (
     pkg === 'com.android.systemui' ||
     pkg === 'android' ||
+    lower.includes('notification_shade') ||
+    lower.includes('notificationshade') ||
     pkg.startsWith('com.android.inputmethod') ||
     pkg.includes('.inputmethod.') ||
     pkg.includes('.honeyboard') ||
     pkg === 'com.google.android.inputmethod.latin'
+  );
+}
+
+export function isLauncherPackage(pkg: string): boolean {
+  if (!pkg) return false;
+  const lower = pkg.toLowerCase();
+  return (
+    lower.includes('.launcher') ||
+    lower.includes('nexuslauncher') ||
+    lower.includes('miui.home') ||
+    lower.includes('oppo.launcher') ||
+    lower.includes('oneplus.launcher') ||
+    lower.includes('bbk.launcher') ||
+    lower.includes('sec.android.app.launcher') ||
+    lower.includes('huawei.android.launcher') ||
+    lower.includes('hihonor.android.launcher') ||
+    lower.includes('launcher3') ||
+    lower.includes('trebuchet')
   );
 }
 
@@ -226,6 +247,14 @@ export function computeUsageFromEvents(
 
     const pkg = ev.packageName || '';
     if (!pkg || (ignoreSys && isIgnoredSystemUiPackage(pkg))) {
+      continue;
+    }
+
+    if (isLauncherPackage(pkg)) {
+      if (ev.eventType === 'activity_resumed' && activePkg) {
+        pausePackage(activePkg, ts);
+        activePkg = '';
+      }
       continue;
     }
 

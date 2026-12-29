@@ -3,12 +3,19 @@ package com.aistudio.aiphone.applock;
 import android.app.usage.UsageEvents;
 import android.app.usage.UsageStatsManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.os.Build;
 import android.os.SystemClock;
 import android.util.Log;
 
 import org.json.JSONObject;
+
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
 
 import java.util.Calendar;
 import java.util.HashMap;
@@ -84,12 +91,55 @@ public final class AppUsageSessionTracker {
 
     public static boolean isIgnoredSystemUiPackage(String pkg) {
         if (pkg == null || pkg.isEmpty()) return true;
+        String lower = pkg.toLowerCase(Locale.US);
         return "com.android.systemui".equals(pkg)
             || "android".equals(pkg)
+            || lower.contains("notification_shade")
+            || lower.contains("notificationshade")
             || pkg.startsWith("com.android.inputmethod")
             || pkg.contains(".inputmethod.")
             || pkg.contains(".honeyboard")
             || "com.google.android.inputmethod.latin".equals(pkg);
+    }
+
+    public static Set<String> getLauncherPackages(Context context) {
+        Set<String> launchers = new HashSet<>();
+        if (context == null) return launchers;
+        try {
+            PackageManager pm = context.getPackageManager();
+            if (pm != null) {
+                Intent homeIntent = new Intent(Intent.ACTION_MAIN);
+                homeIntent.addCategory(Intent.CATEGORY_HOME);
+                java.util.List<ResolveInfo> resolved = pm.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY);
+                if (resolved != null) {
+                    for (ResolveInfo ri : resolved) {
+                        if (ri != null && ri.activityInfo != null && ri.activityInfo.packageName != null) {
+                            launchers.add(ri.activityInfo.packageName);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // fallback to common launcher package matching below
+        }
+        return launchers;
+    }
+
+    public static boolean isLauncherPackage(String pkg, Set<String> detectedLaunchers) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        if (detectedLaunchers != null && detectedLaunchers.contains(pkg)) return true;
+        String lower = pkg.toLowerCase(Locale.US);
+        return lower.contains(".launcher")
+            || lower.contains("nexuslauncher")
+            || lower.contains("miui.home")
+            || lower.contains("oppo.launcher")
+            || lower.contains("oneplus.launcher")
+            || lower.contains("bbk.launcher")
+            || lower.contains("sec.android.app.launcher")
+            || lower.contains("huawei.android.launcher")
+            || lower.contains("hihonor.android.launcher")
+            || lower.contains("launcher3")
+            || lower.contains("trebuchet");
     }
 
     /**
@@ -127,6 +177,7 @@ public final class AppUsageSessionTracker {
             boolean hasScreenEvent = false;
             long screenOnStartMs = 0L;
             long totalScreenOnTodayMs = 0L;
+            Set<String> launcherPackages = getLauncherPackages(context);
 
             UsageEvents.Event ev = new UsageEvents.Event();
             while (events.hasNextEvent()) {
@@ -171,6 +222,17 @@ public final class AppUsageSessionTracker {
                 }
 
                 if (pkg == null || isIgnoredSystemUiPackage(pkg)) {
+                    continue;
+                }
+
+                // Leaving foreground app to launcher/home MUST pause the active app immediately (without counting launcher time).
+                if (isLauncherPackage(pkg, launcherPackages)) {
+                    if (type == UsageEvents.Event.ACTIVITY_RESUMED || type == UsageEvents.Event.MOVE_TO_FOREGROUND) {
+                        if (!activePkg.isEmpty()) {
+                            pausePackage(snap, activePkg, ts);
+                            activePkg = "";
+                        }
+                    }
                     continue;
                 }
 

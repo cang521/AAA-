@@ -43,6 +43,7 @@ import { MessageModeTest } from './MessageModeTest';
 import { AppUsageTest } from './AppUsageTest';
 import { TheaterMemoryTest } from './TheaterMemoryTest';
 import { TheaterTransitionTest } from './TheaterTransitionTest';
+import { ProactiveOverhaulTest } from './ProactiveOverhaulTest';
 
 interface TestingAppProps {
   onBack: () => void;
@@ -329,6 +330,8 @@ export const TestingApp: React.FC<TestingAppProps> = ({ onBack }) => {
         return <TheaterMemoryTest character={activeCharacter} isDark={isDark} />;
       case 'theater_transition':
         return <TheaterTransitionTest character={activeCharacter} isDark={isDark} />;
+      case 'proactive_overhaul':
+        return <ProactiveOverhaulTest character={activeCharacter} isDark={isDark} />;
       default:
         return null;
     }

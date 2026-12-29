@@ -50,6 +50,7 @@ const MODULE_ICONS: Record<string, React.ReactNode> = {
   time: <Clock className="w-4 h-4" />,
   identity: <UserCircle2 className="w-4 h-4" />,
   message_mode: <MessageSquareText className="w-4 h-4" />,
+  proactive_overhaul: <Sparkles className="w-4 h-4" />,
 };
 
 export const TestHome: React.FC<TestHomeProps> = ({

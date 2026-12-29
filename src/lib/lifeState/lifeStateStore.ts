@@ -198,6 +198,54 @@ export async function resolveLifeEvent(
 }
 
 /**
+ * Clean up active life events that match ended/refused/paused topics for a character.
+ * Leaves raw chat history and unrelated life events untouched.
+ */
+export function cleanLifeEventsByTopicMatch(
+  characterId: string,
+  endedTitles: string[],
+  reason: string = 'AI判断事项已结束或用户无需提醒',
+  targetStatus: 'completed' | 'cancelled' = 'completed',
+  nowMs: number = Date.now()
+): string[] {
+  if (!characterId || !Array.isArray(endedTitles) || endedTitles.length === 0) return [];
+  const normalizedTargets = endedTitles
+    .map((t) => (t || '').trim().toLowerCase())
+    .filter((t) => t.length >= 2);
+  if (normalizedTargets.length === 0) return [];
+
+  const all = loadLifeEventsSync();
+  const cleanedIds: string[] = [];
+  const next = all.map((evt) => {
+    if (evt.status === 'completed' || evt.status === 'cancelled') return evt;
+    if (
+      evt.allowedCharacterIds &&
+      evt.allowedCharacterIds.length > 0 &&
+      !evt.allowedCharacterIds.includes(characterId)
+    ) {
+      return evt;
+    }
+    const hay = `${evt.title || ''} ${evt.summary || ''}`.toLowerCase();
+    const matched = normalizedTargets.some((t) => hay.includes(t) || t.includes((evt.title || '').toLowerCase()));
+    if (!matched) return evt;
+    cleanedIds.push(evt.id);
+    return {
+      ...evt,
+      status: targetStatus,
+      resolvedAt: nowMs,
+      nextFollowUpAt: undefined,
+      resolutionSummary: reason,
+      latestProgress: reason,
+      updatedAt: nowMs,
+    };
+  });
+  if (cleanedIds.length > 0) {
+    saveLifeEventsSync(next);
+  }
+  return cleanedIds;
+}
+
+/**
  * Returns a concise formatted text summary of active life events
  * for injection into AI system prompt (Context Injection for Life Continuity).
  */

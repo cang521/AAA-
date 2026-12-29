@@ -223,12 +223,24 @@ export type OngoingTopicStatus =
   | 'expired'
   | 'uncertain';
 
+export type OngoingTopicCategoryLabel =
+  | '紧急'
+  | '重要'
+  | '普通'
+  | '暂缓'
+  | '无需提醒'
+  | '已结束';
+
 export interface OngoingTopic {
   topicId: string;
   characterId: string;
   title: string;
   summary: string;
   status: OngoingTopicStatus;
+  categoryLabel?: OngoingTopicCategoryLabel;
+  semanticKey?: string;
+  terminalTombstone?: boolean;
+  endedAt?: number;
   sourceType: 'chat' | 'life_event' | 'agreement' | 'followup_item' | 'proactive';
   sourceMessageIds: string[];
   keywords: string[];
@@ -285,15 +297,25 @@ export interface ProactiveFollowUpStep {
   failureReason?: string;
 }
 
+export interface ProactiveTopicUpdateItem {
+  topicId?: string;
+  title: string;
+  label?: OngoingTopicCategoryLabel;
+  action?: 'update' | 'end' | 'complete' | 'cancel' | 'pause' | 'no_remind';
+  reason?: string;
+}
+
 export interface ProactiveStructuredApiResponse {
   action: ProactiveStructuredAction;
   messages: string[];
   pauseProactiveMinutes: number;
   followUpPlan: ProactiveFollowUpStep[];
   followUpAt: string | number | null;
+  followUpReason?: string;
   eventStatus: ProactiveEventStatus;
   intent: string;
   topic?: string;
+  topicUpdates?: ProactiveTopicUpdateItem[];
   inferredUserState?: string;
   decisionSummary?: string;
   suggestedNextAction?: string;
@@ -375,7 +397,9 @@ export interface ProactivePlanDecision {
   pauseProactiveMinutes?: number;
   followUpPlan?: ProactiveFollowUpStep[];
   followUpAt?: number | null;
+  followUpReason?: string;
   eventStatus?: ProactiveEventStatus;
+  topicUpdates?: ProactiveTopicUpdateItem[];
   decisionSummary: string;
   suggestedNextAction?: string;
   nextCheckAt?: number;
@@ -1204,6 +1228,7 @@ export interface ProactiveSettings {
     enabled: boolean;
     startStr: string; // e.g. "23:30"
     endStr: string;   // e.g. "08:00"
+    userCustomized?: boolean;
   };
   dailyCap: number; // default 3
   minCooldownMinutes: number; // default 120 (2h)

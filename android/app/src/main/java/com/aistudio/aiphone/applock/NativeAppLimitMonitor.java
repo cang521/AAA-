@@ -324,7 +324,7 @@ public final class NativeAppLimitMonitor implements AiAccessibilityService.Foreg
 
     private void evaluateTick() {
         if (!isScreenInteractiveAndUnlocked()) {
-            resetContinuousSession("检测到息屏或锁屏，清零连续计时");
+            pauseContinuousSessionForScreenOff("检测到息屏或锁屏，暂停连续使用计时（5分钟内返回可接续）");
             return;
         }
 

@@ -13,6 +13,8 @@ import {
   applyAiTemporaryPause,
   updateEpisodeFollowUpStep,
   markStepIdExecuted,
+  loadProactiveEpisodes,
+  saveProactiveEpisodes,
 } from './proactiveStore';
 import {
   evaluateCharacterDormancy,
@@ -24,6 +26,8 @@ import {
   validateAndNormalizeProactiveResponse,
   mapStructuredToLegacyAction,
   describeInterventionOutcome,
+  buildProactiveContactPrompt,
+  evaluateAppUsageMilestone,
 } from './proactiveSchema';
 import {
   quietTopicTerms, mentionsQuietTopic,
@@ -35,6 +39,7 @@ import {
   selectReviewCandidates,
   recordTopicFeedback,
   evaluateTopicRestraint,
+  applyAiTopicUpdates,
 } from './ongoingTopicsStore';
 import { buildProactiveMemoryContext } from '../UnifiedMemoryRetriever';
 import {
@@ -59,7 +64,11 @@ import {
   getMessagesByIds,
   getLatestInteractionTimestamps,
 } from '../chatDb';
-import { getLifeEventsSync, updateLifeEvent } from '../lifeState/lifeStateStore';
+import {
+  getLifeEventsSync,
+  updateLifeEvent,
+  cleanLifeEventsByTopicMatch,
+} from '../lifeState/lifeStateStore';
 import { deviceContextManager } from '../agent/DeviceContextManager';
 import { permissionManager } from '../agent/PermissionManager';
 import { aiCapabilityGuard, getLocalDateStr } from '../agent/AiCapabilityGuard';
@@ -327,19 +336,13 @@ class ProactiveEngine {
       };
     }
 
-    // Quiet / sleeping user state check (allow high-priority alerts only when allowed)
-    const userStateLower = (decision.inferredUserState || '').toLowerCase();
-    const hour = new Date().getHours();
-    const isNightLate = hour >= 23 || hour < 7;
-    if (
-      candidate.priority !== 'high' &&
-      (isQuietHours || (isNightLate && /(睡|休息|sleep|asleep|休息中)/i.test(userStateLower)))
-    ) {
+    // Only honor explicit user-configured quiet hours (NEVER force-block solely from clock hour or sleep keywords!)
+    if (candidate.priority !== 'high' && isQuietHours) {
       return {
         approved: false,
-        rejectReason: '当前处于夜间/免打扰或推测用户已休息状态，避免打扰',
-        suggestedNextAction: '推迟至白天活跃时段再发起关怀',
-        nextCheckDelayMinutes: 180,
+        rejectReason: '当前处于用户自定义安静免打扰时段，避免打扰',
+        suggestedNextAction: '等待安静时段结束后重新评估',
+        nextCheckDelayMinutes: 60,
       };
     }
 
@@ -787,27 +790,40 @@ class ProactiveEngine {
           }
         }
 
-        // Screen Usage Duration Candidate (gated by app_awareness)
+        // App Usage Duration Opportunity Candidate (15 / 30 / 45 / 60 / 90+ min non-forced evaluations, gated by app_awareness)
         if (
           appAwarenessPerm !== 'DENY' &&
           settings.appUsage?.enabled !== false &&
-          deviceContext &&
-          deviceContext.foregroundDurationMinutes >= 120
+          deviceContext
         ) {
-          const screenUsageEventId = `app_usage_screen_${todayStr}_${Math.floor(Date.now() / (4 * 3600000))}`;
-          if (!charRuntime.handledEventIds.includes(screenUsageEventId)) {
-            candidates.push({
-              characterId: char.id,
-              triggerType: 'app_usage',
-              priority: 'medium',
-              eventId: screenUsageEventId,
-              eventData: {
-                durationMinutes: deviceContext.foregroundDurationMinutes,
-                totalScreenTimeMinutes: deviceContext.totalScreenTimeMinutes,
-                appUsageTimeMinutes: deviceContext.appUsageTimeMinutes,
-                currentApp: deviceContext.currentApp,
-              },
-            });
+          const contMins = Math.max(
+            0,
+            Math.floor(deviceContext.foregroundDurationMinutes || deviceContext.foregroundApp?.continuousUsageMinutes || 0)
+          );
+          const milestoneEval = evaluateAppUsageMilestone(contMins);
+          if (milestoneEval) {
+            const appNameLabel = deviceContext.foregroundApp?.available
+              ? deviceContext.foregroundApp.appName || deviceContext.currentApp || '未知'
+              : deviceContext.currentApp || '未知';
+            const screenUsageEventId = `app_usage_${todayStr}_${milestoneEval.bucketKey}_${char.id}`;
+            if (!charRuntime.handledEventIds.includes(screenUsageEventId)) {
+              candidates.push({
+                characterId: char.id,
+                triggerType: 'app_usage',
+                priority: milestoneEval.priority,
+                eventId: screenUsageEventId,
+                eventData: {
+                  durationMinutes: contMins,
+                  milestone: milestoneEval.milestone,
+                  milestoneIntent: milestoneEval.intent,
+                  milestoneDescription: milestoneEval.description,
+                  totalScreenTimeMinutes: deviceContext.totalScreenTimeMinutes,
+                  appUsageTimeMinutes: deviceContext.appUsageTimeMinutes,
+                  currentApp: appNameLabel,
+                  dataSource: deviceContext.foregroundApp?.available ? 'native_usage_tracker' : 'unknown',
+                },
+              });
+            }
           }
         }
 
@@ -850,15 +866,13 @@ class ProactiveEngine {
                     latestProgress: lifeEvt.latestProgress,
                   },
                 });
-                break;
               }
             }
           }
         }
 
-        // 9. Autonomous Free Chat Candidate (Module 04: no external event required)
+        // 9. Autonomous Free Chat Candidate (ALWAYS added as fallback candidate for active roles even when topic candidates exist!)
         if (
-          candidates.length === 0 &&
           settings.autonomousChat?.enabled !== false &&
           effectiveLastUserAt > 0 &&
           dormancy.tier === 'active'
@@ -899,87 +913,144 @@ class ProactiveEngine {
           continue;
         }
 
-        candidates.sort((a, b) => {
-          const weight = { high: 3, medium: 2, low: 1 };
-          return weight[b.priority] - weight[a.priority];
-        });
+        // Holistic candidate ranking: 紧急有效事项 > 近期聊天自然延续 > 当前情绪与生活状态 > 日常关心及自由闲聊 > 有新进展的历史事项
+        const getCandidateRank = (c: ProactiveTriggerCandidate): number => {
+          const pWeight = c.priority === 'high' ? 100 : c.priority === 'medium' ? 60 : 30;
+          const tBonus: Record<ProactiveTriggerCandidate['triggerType'], number> = {
+            weather_alert: 24,
+            important_event: 22,
+            life_signal: 20,
+            menstrual_care: 18,
+            inactivity_timeout: 15,
+            app_usage: 14,
+            autonomous_chat: 12,
+            greeting: 10,
+            device_life_event: 9,
+            followup_topic: 8,
+            life_event_followup: 8,
+          };
+          return pWeight + (tBonus[c.triggerType] || 0);
+        };
+        candidates.sort((a, b) => getCandidateRank(b) - getCandidateRank(a));
 
-        const selected = candidates[0];
+        // Walk ALL valid candidates instead of stopping at candidates[0]!
+        // Global/char-wide blocks (dnd/daily_cap/cooldown/quiet_hours) break immediately;
+        // per-topic blocks (dedup/toggle/WAIT for same event) fall through to next valid candidate.
+        let selected: ProactiveTriggerCandidate | null = null;
+        let lastSkipReason = '';
+        let lastBlockGate: ReturnType<typeof proactiveGate.canSendProactiveMessage> | null = null;
+        const activeWaitEventId = existingActiveEpisode?.waitEventId || '';
 
-        // If episode requested WAIT until nextCheckAt, allow high priority or life_signal re-eval override
-        if (isWaitingEpisode && selected.priority !== 'high' && selected.triggerType !== 'life_signal') {
-          backgroundEvaluationStore.recordEvaluation({
+        for (const cand of candidates) {
+          // A single unreplied follow-up or WAIT for a DIFFERENT eventId must NOT block unrelated evaluation!
+          if (
+            isWaitingEpisode &&
+            cand.priority !== 'high' &&
+            cand.triggerType !== 'life_signal' &&
+            activeWaitEventId &&
+            cand.eventId === activeWaitEventId
+          ) {
+            const remMins = Math.max(1, Math.ceil((activeWaitUntil - Date.now()) / 60000));
+            lastSkipReason = `该事项处于 WAIT 复核窗口内，预计约 ${remMins} 分钟后重评，已尝试其他候选`;
+            continue;
+          }
+
+          const gateCheck = proactiveGate.canSendProactiveMessage({
             aiId: char.id,
-            aiName: char.name,
-            contextTypesUsed,
-            decision: 'WAIT',
-            triggered: false,
-            skipOrRejectReason: '主动会话处于 WAIT 延迟窗口内，暂不打扰',
-            executionResult: 'SKIPPED',
-            source: 'foreground_tick',
-            triggerType: selected.triggerType,
-            eventId: selected.eventId,
+            triggerType: cand.triggerType,
+            priority: cand.priority,
+            eventId: cand.eventId,
+            sourceSystem: 'proactiveEngine',
+            eventData: cand.eventData,
           });
-          continue;
+
+          if (gateCheck.allowed) {
+            selected = cand;
+            break;
+          }
+
+          lastBlockGate = gateCheck;
+          lastSkipReason = gateCheck.reason || '被 ProactiveGate 拦截';
+          const isCharWideBlock = [
+            'quota',
+            'dnd',
+            'dormant',
+            'permission',
+            'offline',
+            'busy_reply',
+            'daily_cap',
+          ].includes(gateCheck.blockCategory || '');
+          if (isCharWideBlock) {
+            break;
+          }
+          // Otherwise (e.g. dedup, trigger-specific toggle, quiet_hours for low while high might still exist, cooldown for non-high), check next candidate!
         }
 
-        const triggerReason = this.describeCandidate(selected);
+        const appMeta = {
+          appName: deviceContext?.foregroundApp?.available
+            ? deviceContext.foregroundApp.appName || deviceContext.currentApp || '未知'
+            : '未知',
+          continuousDurationMinutes: deviceContext?.foregroundDurationMinutes || 0,
+          dataSource: deviceContext?.foregroundApp?.available ? 'native_usage_tracker' : 'unknown',
+          quietHoursEnabled: Boolean(settings.quietHours?.enabled),
+          permissions: {
+            backgroundDecision: backgroundDecisionPerm,
+            contextCare: contextCarePerm,
+            appAwareness: appAwarenessPerm,
+            battery: batteryPerm,
+          },
+        };
 
-        // 1. Unified Preflight Gate Check (BEFORE any network/API call)
-        const gateCheck = proactiveGate.canSendProactiveMessage({
-          aiId: char.id,
-          triggerType: selected.triggerType,
-          priority: selected.priority,
-          eventId: selected.eventId,
-          sourceSystem: 'proactiveEngine',
-          eventData: selected.eventData,
-        });
-
-        if (!gateCheck.allowed) {
-          // Record pre-API BLOCKED attempt with apiCallMade=false, tokenUsed=0 (never pollutes when no candidate exists)
-          activityLogger.upsertByEventId({
-            eventId: selected.eventId,
-            aiId: char.id,
-            aiName: char.name,
-            triggerType: selected.triggerType,
-            triggerSource: 'WEB_FOREGROUND',
-            triggerReason,
-            requestedAction: `主动发起聊天 (${selected.triggerType})`,
-            status: 'BLOCKED',
-            blockReason: gateCheck.reason || '被 ProactiveGate 拦截',
-            failureReason: gateCheck.reason || '被 ProactiveGate 拦截',
-            apiCallMade: false,
-            tokenUsed: 0,
-            episodeId: existingActiveEpisode?.episodeId,
-            metadata: {
-              blockCategory: gateCheck.blockCategory,
-              priority: selected.priority,
-            },
-          });
-
+        if (!selected) {
+          const fallbackCand = candidates[0];
+          const diagReason = lastSkipReason || '所有候选均被拦截或处于暂缓窗口';
+          if (lastBlockGate) {
+            activityLogger.upsertByEventId({
+              eventId: fallbackCand.eventId,
+              aiId: char.id,
+              aiName: char.name,
+              triggerType: fallbackCand.triggerType,
+              triggerSource: 'WEB_FOREGROUND',
+              triggerReason: this.describeCandidate(fallbackCand),
+              requestedAction: `主动发起聊天 (${fallbackCand.triggerType})`,
+              status: 'BLOCKED',
+              blockReason: diagReason,
+              failureReason: diagReason,
+              apiCallMade: false,
+              tokenUsed: 0,
+              episodeId: existingActiveEpisode?.episodeId,
+              metadata: {
+                blockCategory: lastBlockGate.blockCategory,
+                priority: fallbackCand.priority,
+                candidateCount: candidates.length,
+                ...appMeta,
+              },
+            });
+          }
           backgroundEvaluationStore.recordEvaluation({
             aiId: char.id,
             aiName: char.name,
             contextTypesUsed,
-            decision: 'BLOCKED',
+            decision: lastBlockGate ? 'BLOCKED' : 'WAIT',
             triggered: false,
-            skipOrRejectReason: gateCheck.reason || '被 ProactiveGate 拦截',
-            executionResult: 'BLOCKED',
+            skipOrRejectReason: diagReason,
+            executionResult: lastBlockGate ? 'BLOCKED' : 'SKIPPED',
             source: 'foreground_tick',
-            triggerType: selected.triggerType,
-            eventId: selected.eventId,
+            triggerType: fallbackCand.triggerType,
+            eventId: fallbackCand.eventId,
           });
-
-          if (existingActiveEpisode) {
+          if (existingActiveEpisode && lastBlockGate) {
             appendRejectedAttemptToEpisode(existingActiveEpisode.episodeId, {
-              triggerType: selected.triggerType,
+              triggerType: fallbackCand.triggerType,
               candidateText: '',
-              rejectReason: gateCheck.reason || '被 ProactiveGate 拦截',
+              rejectReason: diagReason,
               source: 'gate',
             });
           }
           continue;
         }
+
+        const triggerReason = this.describeCandidate(selected);
 
         // 2. Snapshot or reuse active ProactiveEpisode (frozen base 30 messages on new episode start)
         let episode = existingActiveEpisode;
@@ -1072,11 +1143,81 @@ class ProactiveEngine {
             }
           };
 
+          const cancelMatchingScheduledEpisodes = (titles: string[], reason: string, status: 'completed' | 'cancelled') => {
+            const norms = titles.map((t) => t.trim().toLowerCase()).filter((t) => t.length >= 2);
+            if (norms.length === 0) return;
+            const eps = loadProactiveEpisodes();
+            let changed = false;
+            const ts = Date.now();
+            const next = eps.map((ep) => {
+              if (ep.characterId !== char.id) return ep;
+              if (ep.status !== 'scheduled' && ep.status !== 'waiting_for_user' && ep.status !== 'active') return ep;
+              const hay = `${ep.currentTopic || ''} ${ep.currentIntent || ''} ${ep.waitReason || ''} ${ep.eventId || ''}`.toLowerCase();
+              if (!norms.some((n) => hay.includes(n))) return ep;
+              changed = true;
+              return {
+                ...ep,
+                status,
+                closedAt: ts,
+                updatedAt: ts,
+                cancelReason: reason,
+                followUpAt: null,
+                followUpPlan: (ep.followUpPlan || []).map((s) =>
+                  s.status === 'pending' ? { ...s, status: 'cancelled' as const, cancelReason: reason } : s
+                ),
+              };
+            });
+            if (changed) {
+              saveProactiveEpisodes(next);
+            }
+          };
+
+          // Apply autonomous AI topicUpdates & clean matching life events (preserving raw chat & unrelated memories!)
+          if (generated.decision.topicUpdates && generated.decision.topicUpdates.length > 0) {
+            const topicCleanRes = applyAiTopicUpdates(char.id, generated.decision.topicUpdates, Date.now());
+            if (topicCleanRes.endedTitles.length > 0) {
+              const cleanReason = generated.decision.decisionSummary || 'AI根据上下文判断该事项已结束或无需提醒';
+              cleanLifeEventsByTopicMatch(
+                char.id,
+                topicCleanRes.endedTitles,
+                cleanReason,
+                'completed',
+                Date.now()
+              );
+              cancelMatchingScheduledEpisodes(topicCleanRes.endedTitles, cleanReason, 'completed');
+            }
+          }
+
           // Handle structured cancel / close / defer immediately
           if (
             generated.decision.structuredAction === 'cancel' ||
             generated.decision.structuredAction === 'close'
           ) {
+            if (generated.decision.topic && generated.decision.topic.trim()) {
+              const tTitle = generated.decision.topic.trim();
+              const endStatus = generated.decision.structuredAction === 'cancel' ? 'cancelled' : 'completed';
+              const endReason = generated.decision.decisionSummary || 'AI判断该事项已结束';
+              applyAiTopicUpdates(
+                char.id,
+                [
+                  {
+                    title: tTitle,
+                    label: generated.decision.structuredAction === 'cancel' ? '无需提醒' : '已结束',
+                    action: generated.decision.structuredAction === 'cancel' ? 'cancel' : 'end',
+                    reason: generated.decision.decisionSummary,
+                  },
+                ],
+                Date.now()
+              );
+              cleanLifeEventsByTopicMatch(
+                char.id,
+                [tTitle],
+                endReason,
+                endStatus,
+                Date.now()
+              );
+              cancelMatchingScheduledEpisodes([tTitle], endReason, endStatus);
+            }
             commitAiPauseIfNeeded();
             if (dormancy.tier === 'minimal_daily') recordMinimalDailyEval(char.id, Date.now());
             lastDecisionOutcome = 'deferred';
@@ -1577,7 +1718,9 @@ class ProactiveEngine {
       case 'device_life_event':
         return `手机电量低 (${d.batteryLevel ?? 15}%) 提醒`;
       case 'app_usage':
-        return `连续使用手机约 ${d.durationMinutes ?? 120} 分钟关怀`;
+        return d.milestoneDescription
+          ? `${d.currentApp && d.currentApp !== '未知' ? `${d.currentApp} · ` : ''}${d.milestoneDescription}`
+          : `连续使用${d.currentApp && d.currentApp !== '未知' ? ` ${d.currentApp}` : '手机'}约 ${d.durationMinutes ?? 15} 分钟评估机会`;
       case 'life_event_followup':
         return `生活状态连续跟进：${d.title || '近况关心'}`;
       case 'life_signal':
@@ -1827,6 +1970,10 @@ class ProactiveEngine {
       }
       const deviceContextForAi = deviceContextForAiParts.join('；') || undefined;
 
+      const lastMsgTs = structuredMessages.reduce((max, m) => Math.max(max, m.timestamp || 0), 0);
+      const inactivityGapMs = lastMsgTs > 0 ? Math.max(0, Date.now() - lastMsgTs) : 0;
+      const proactiveContactPrompt = buildProactiveContactPrompt(inactivityGapMs, nowStr);
+
       await ensureBackendReady(`proactive:${character?.id || 'ai'}`);
       apiInvoked = true;
       const res = await apiFetch('/api/gemini/proactive-generate', {
@@ -1844,6 +1991,8 @@ class ProactiveEngine {
           episode,
           rejectedAttempts: episode?.rejectedAttempts || [],
           currentTime: nowStr,
+          inactivityGapMs,
+          proactiveContactPrompt,
           apiConfig,
           contextCareAllowed,
           vaultMemoriesSummary,
@@ -1853,6 +2002,7 @@ class ProactiveEngine {
             title: t.title,
             summary: t.summary,
             status: t.status,
+            categoryLabel: t.categoryLabel,
             priority: t.priority,
             unrepliedCount: t.unrepliedCount,
           })),
@@ -1962,7 +2112,9 @@ class ProactiveEngine {
         pauseProactiveMinutes: normalized.pauseProactiveMinutes,
         followUpPlan: normalized.followUpPlan,
         followUpAt: typeof normalized.followUpAt === 'number' ? normalized.followUpAt : null,
+        followUpReason: normalized.followUpReason,
         eventStatus: normalized.eventStatus,
+        topicUpdates: normalized.topicUpdates,
         decisionSummary: normalized.decisionSummary || '',
         suggestedNextAction: normalized.suggestedNextAction,
         nextCheckAt:

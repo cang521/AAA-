@@ -262,6 +262,18 @@ export interface AndroidPermissionBridgePlugin {
     decision: 'ALLOW' | 'DENY';
   }): Promise<{ success: boolean; message?: string }>;
   getNativeAppLockStatus(): Promise<NativeAppLockDiagnostics>;
+  getEmergencyPasscodeStatus(): Promise<{
+    enabled: boolean;
+    length: number;
+    updatedAt: number;
+    isNativeAndroid: boolean;
+    deviceCredentialAvailable: boolean;
+  }>;
+  setEmergencyPasscode(options: { pin: string }): Promise<{ success: boolean; matched?: boolean; message: string }>;
+  verifyEmergencyPasscode(options: { pin: string }): Promise<{ success: boolean; matched: boolean; message: string }>;
+  changeEmergencyPasscode(options: { oldPin: string; newPin: string }): Promise<{ success: boolean; matched?: boolean; message: string }>;
+  disableEmergencyPasscode(options: { oldPin: string }): Promise<{ success: boolean; matched?: boolean; message: string }>;
+  resetEmergencyPasscodeWithDeviceCredential(): Promise<{ success: boolean; cancelled?: boolean; message: string }>;
   vibrateDevice(options: { durationMs: number; caller?: BridgeCallerRole }): Promise<{ success: boolean; message?: string }>;
   addListener(
     eventName: 'appLimitAskRequest',
@@ -1034,6 +1046,36 @@ export class AndroidPermissionBridgeWeb extends WebPlugin implements AndroidPerm
       monitorState: 'IDLE',
       logs: [],
     };
+  }
+
+  async getEmergencyPasscodeStatus() {
+    return {
+      enabled: false,
+      length: 4,
+      updatedAt: 0,
+      isNativeAndroid: false,
+      deviceCredentialAvailable: false,
+    };
+  }
+
+  async setEmergencyPasscode() {
+    return { success: false, message: 'Web 预览模式使用本地安全存储' };
+  }
+
+  async verifyEmergencyPasscode() {
+    return { success: false, matched: false, message: 'Web 预览模式使用本地安全存储' };
+  }
+
+  async changeEmergencyPasscode() {
+    return { success: false, message: 'Web 预览模式使用本地安全存储' };
+  }
+
+  async disableEmergencyPasscode() {
+    return { success: false, message: 'Web 预览模式使用本地安全存储' };
+  }
+
+  async resetEmergencyPasscodeWithDeviceCredential() {
+    return { success: false, cancelled: false, message: 'Web 预览环境不支持系统设备身份验证' };
   }
 
   async vibrateDevice(options: { durationMs: number }): Promise<{ success: boolean; message?: string }> {
@@ -2166,6 +2208,94 @@ export class AndroidPermissionBridgeClient {
         monitorState: 'UNKNOWN',
         logs: [],
       };
+    }
+  }
+
+  public async getEmergencyPasscodeStatus(): Promise<{
+    enabled: boolean;
+    length: number;
+    updatedAt: number;
+    isNativeAndroid: boolean;
+    deviceCredentialAvailable: boolean;
+  }> {
+    if (!this.isNativeAndroid()) {
+      return {
+        enabled: false,
+        length: 4,
+        updatedAt: 0,
+        isNativeAndroid: false,
+        deviceCredentialAvailable: false,
+      };
+    }
+    try {
+      return await AndroidPermissionBridge.getEmergencyPasscodeStatus();
+    } catch {
+      return {
+        enabled: false,
+        length: 4,
+        updatedAt: 0,
+        isNativeAndroid: true,
+        deviceCredentialAvailable: false,
+      };
+    }
+  }
+
+  public async setEmergencyPasscode(pin: string): Promise<{ success: boolean; message: string }> {
+    if (!this.isNativeAndroid()) return { success: false, message: '非原生环境' };
+    try {
+      const res = await AndroidPermissionBridge.setEmergencyPasscode({ pin });
+      return { success: res.success, message: res.message };
+    } catch {
+      return { success: false, message: '设置密码失败' };
+    }
+  }
+
+  public async verifyEmergencyPasscode(
+    pin: string
+  ): Promise<{ success: boolean; matched: boolean; message: string }> {
+    if (!this.isNativeAndroid()) return { success: false, matched: false, message: '非原生环境' };
+    try {
+      return await AndroidPermissionBridge.verifyEmergencyPasscode({ pin });
+    } catch {
+      return { success: false, matched: false, message: '密码校验失败' };
+    }
+  }
+
+  public async changeEmergencyPasscode(
+    oldPin: string,
+    newPin: string
+  ): Promise<{ success: boolean; message: string }> {
+    if (!this.isNativeAndroid()) return { success: false, message: '非原生环境' };
+    try {
+      const res = await AndroidPermissionBridge.changeEmergencyPasscode({ oldPin, newPin });
+      return { success: res.success, message: res.message };
+    } catch {
+      return { success: false, message: '修改密码失败' };
+    }
+  }
+
+  public async disableEmergencyPasscode(oldPin: string): Promise<{ success: boolean; message: string }> {
+    if (!this.isNativeAndroid()) return { success: false, message: '非原生环境' };
+    try {
+      const res = await AndroidPermissionBridge.disableEmergencyPasscode({ oldPin });
+      return { success: res.success, message: res.message };
+    } catch {
+      return { success: false, message: '关闭密码保护失败' };
+    }
+  }
+
+  public async resetEmergencyPasscodeWithDeviceCredential(): Promise<{
+    success: boolean;
+    cancelled?: boolean;
+    message: string;
+  }> {
+    if (!this.isNativeAndroid()) {
+      return { success: false, cancelled: false, message: 'Web 预览环境不支持系统设备身份验证' };
+    }
+    try {
+      return await AndroidPermissionBridge.resetEmergencyPasscodeWithDeviceCredential();
+    } catch {
+      return { success: false, cancelled: false, message: '调起设备身份验证失败' };
     }
   }
 

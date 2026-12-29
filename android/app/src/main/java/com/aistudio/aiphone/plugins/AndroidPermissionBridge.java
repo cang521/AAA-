@@ -74,6 +74,7 @@ import android.util.LruCache;
 import com.aistudio.aiphone.alarm.ScheduledAlarmManager;
 import com.aistudio.aiphone.applock.AppLockStore;
 import com.aistudio.aiphone.applock.AppUsageSessionTracker;
+import com.aistudio.aiphone.applock.EmergencyPasscodeStore;
 import com.aistudio.aiphone.applock.SceneBreakActivity;
 import com.aistudio.aiphone.applock.SceneSession;
 import com.aistudio.aiphone.applock.NativeAppLimitMonitor;
@@ -1402,7 +1403,10 @@ public class AndroidPermissionBridge extends Plugin {
                 String accPkg = AiAccessibilityService.getLatestForegroundPackage();
                 long accTs = AiAccessibilityService.getLatestForegroundChangedAt();
                 long accElapsed = AiAccessibilityService.getLatestForegroundChangedElapsedAt();
-                if (accPkg != null && !accPkg.isEmpty() && !AppUsageSessionTracker.isIgnoredSystemUiPackage(accPkg)) {
+                java.util.Set<String> launcherPkgs = AppUsageSessionTracker.getLauncherPackages(context);
+                if (accPkg != null && !accPkg.isEmpty()
+                    && !AppUsageSessionTracker.isIgnoredSystemUiPackage(accPkg)
+                    && !AppUsageSessionTracker.isLauncherPackage(accPkg, launcherPkgs)) {
                     if (detectedPkg.isEmpty()) {
                         detectedPkg = accPkg;
                         sessionStartMs = accTs > 0L ? accTs : now;
@@ -1718,10 +1722,13 @@ public class AndroidPermissionBridge extends Plugin {
                     java.util.Set<String> seen = new java.util.HashSet<>();
                     com.getcapacitor.JSArray appArray = new com.getcapacitor.JSArray();
 
+                    java.util.Set<String> launcherPkgs = AppUsageSessionTracker.getLauncherPackages(context);
                     // 1) All apps captured in UsageEvents (including event-only apps missed by queryUsageStats)
                     for (AppUsageSessionTracker.AppSummary sum : snap.apps.values()) {
                         String pkg = sum.packageName;
-                        if (pkg == null || pkg.isEmpty() || AppUsageSessionTracker.isIgnoredSystemUiPackage(pkg)) {
+                        if (pkg == null || pkg.isEmpty()
+                            || AppUsageSessionTracker.isIgnoredSystemUiPackage(pkg)
+                            || AppUsageSessionTracker.isLauncherPackage(pkg, launcherPkgs)) {
                             continue;
                         }
                         seen.add(pkg);
@@ -3100,6 +3107,107 @@ public class AndroidPermissionBridge extends Plugin {
         String decision = call.getString("decision", "DENY");
         NativeAppLimitMonitor.getInstance(getContext()).completeBackgroundAsk(askId, decision);
         call.resolve(createResult(true, "已反馈用户授权结果: " + decision));
+    }
+
+    @PluginMethod
+    public void getEmergencyPasscodeStatus(PluginCall call) {
+        EmergencyPasscodeStore.Status st = EmergencyPasscodeStore.getStatus(getContext());
+        JSObject ret = new JSObject();
+        ret.put("enabled", st.enabled);
+        ret.put("length", st.length);
+        ret.put("updatedAt", st.updatedAt);
+        ret.put("isNativeAndroid", true);
+        ret.put("deviceCredentialAvailable", st.deviceCredentialAvailable);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void setEmergencyPasscode(PluginCall call) {
+        String pin = call.getString("pin", "");
+        EmergencyPasscodeStore.ActionResult res = EmergencyPasscodeStore.setPasscode(getContext(), pin);
+        JSObject ret = createResult(res.success, res.message);
+        ret.put("matched", res.matched);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void verifyEmergencyPasscode(PluginCall call) {
+        String pin = call.getString("pin", "");
+        EmergencyPasscodeStore.ActionResult res = EmergencyPasscodeStore.verifyPasscode(getContext(), pin);
+        JSObject ret = createResult(res.success, res.message);
+        ret.put("matched", res.matched);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void changeEmergencyPasscode(PluginCall call) {
+        String oldPin = call.getString("oldPin", "");
+        String newPin = call.getString("newPin", "");
+        EmergencyPasscodeStore.ActionResult res = EmergencyPasscodeStore.changePasscode(getContext(), oldPin, newPin);
+        JSObject ret = createResult(res.success, res.message);
+        ret.put("matched", res.matched);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void disableEmergencyPasscode(PluginCall call) {
+        String oldPin = call.getString("oldPin", "");
+        EmergencyPasscodeStore.ActionResult res = EmergencyPasscodeStore.disablePasscode(getContext(), oldPin);
+        JSObject ret = createResult(res.success, res.message);
+        ret.put("matched", res.matched);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void resetEmergencyPasscodeWithDeviceCredential(PluginCall call) {
+        Activity activity = getActivity();
+        Context ctx = getContext();
+        if (activity == null || ctx == null) {
+            JSObject ret = createResult(false, "请返回小手机后重试");
+            ret.put("cancelled", false);
+            call.resolve(ret);
+            return;
+        }
+        try {
+            android.app.KeyguardManager km = (android.app.KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+            if (km == null || !EmergencyPasscodeStore.isDeviceCredentialAvailable(ctx)) {
+                JSObject ret = createResult(false, "当前设备未设置锁屏密码/生物识别，请先在系统设置中开启后再使用忘记密码恢复");
+                ret.put("cancelled", false);
+                call.resolve(ret);
+                return;
+            }
+            @SuppressWarnings("deprecation")
+            Intent intent = km.createConfirmDeviceCredentialIntent(
+                "验证设备身份",
+                "验证通过后将关闭并重置紧急解锁密码保护"
+            );
+            if (intent == null) {
+                JSObject ret = createResult(false, "无法调起设备身份验证");
+                ret.put("cancelled", false);
+                call.resolve(ret);
+                return;
+            }
+            startActivityForResult(call, intent, "handleDeviceCredentialForPasscodeReset");
+        } catch (Exception e) {
+            JSObject ret = createResult(false, "调起设备身份验证失败");
+            ret.put("cancelled", false);
+            call.resolve(ret);
+        }
+    }
+
+    @ActivityCallback
+    private void handleDeviceCredentialForPasscodeReset(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result == null || result.getResultCode() != Activity.RESULT_OK) {
+            JSObject ret = createResult(false, "已取消设备身份验证");
+            ret.put("cancelled", true);
+            call.resolve(ret);
+            return;
+        }
+        EmergencyPasscodeStore.clearAfterDeviceVerification(getContext());
+        JSObject ret = createResult(true, "设备身份验证通过，已重置并关闭紧急解锁密码保护");
+        ret.put("cancelled", false);
+        call.resolve(ret);
     }
 
     @PluginMethod

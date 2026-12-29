@@ -206,7 +206,8 @@ test('M04-01 new factory defaults are 3h / 45m / 8 cap with autonomousChat enabl
   assert.equal(cfg.minCooldownMinutes, 45);
   assert.equal(cfg.dailyCap, 8);
   assert.equal(cfg.autonomousChat?.enabled, true);
-  assert.equal(DEFAULT_PROACTIVE_SETTINGS.schemaVersion, 3);
+  assert.equal(DEFAULT_PROACTIVE_SETTINGS.quietHours.enabled, false);
+  assert.equal(DEFAULT_PROACTIVE_SETTINGS.schemaVersion, 4);
 });
 
 test('M04-02 migration upgrades legacy factory defaults but preserves custom overrides', () => {
@@ -217,6 +218,7 @@ test('M04-02 migration upgrades legacy factory defaults but preserves custom ove
       inactivity: { enabled: true, hours: 12 },
       dailyCap: 5,
       minCooldownMinutes: 120,
+      quietHours: { enabled: true, startStr: '23:30', endStr: '08:00' },
       schemaVersion: 1,
     })
   );
@@ -224,7 +226,8 @@ test('M04-02 migration upgrades legacy factory defaults but preserves custom ove
   assert.equal(migrated.inactivity.hours, 3);
   assert.equal(migrated.dailyCap, 5);
   assert.equal(migrated.minCooldownMinutes, 45);
-  assert.equal(migrated.schemaVersion, 3);
+  assert.equal(migrated.quietHours.enabled, false);
+  assert.equal(migrated.schemaVersion, 4);
 });
 
 // ---------------- Module 06: Self-Block Prevention & Upgrade Migration ----------------

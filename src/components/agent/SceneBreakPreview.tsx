@@ -1,7 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Home, LockOpen } from 'lucide-react';
 import { appLockManager, BreakPreviewState } from '../../lib/agent/AppLockManager';
 import { androidPermissionBridgeClient } from '../../lib/agent/AndroidPermissionBridgeClient';
+import {
+  getEmergencyPasscodeStatus,
+  recoverEmergencyPasscodeWithDeviceAuth,
+  verifyEmergencyPasscode,
+} from '../../lib/agent/emergencyPasscode';
+import { EmergencyPasscodeKeypad } from './EmergencyPasscodeKeypad';
 
 interface SceneBreakPreviewProps {
   previewState: BreakPreviewState;
@@ -65,7 +71,23 @@ function BreakPage({previewState:{lock,mode},onGoHome,onGoToChat}: SceneBreakPre
   const timed = lock.timedTest && !open;
   const [ms,setMs] = useState(0);
   const [seconds,setSeconds] = useState(() => Math.max(0,Math.ceil((lock.lockEndTime-Date.now())/1000)));
+  const [keypadOpen, setKeypadOpen] = useState(false);
+  const [passcodeLength, setPasscodeLength] = useState(4);
+  const [unlockPending, setUnlockPending] = useState(false);
+  const [recoveryNotice, setRecoveryNotice] = useState('');
+  const [showWebResetConfirm, setShowWebResetConfirm] = useState(false);
+  const [lockShiftY, setLockShiftY] = useState(0);
+
+  const unlockTimerRef = useRef<number | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
+  const lockStageRef = useRef<HTMLDivElement | null>(null);
   const dismiss = () => appLockManager.dismissVisualTestLock(lock.lockId);
+
+  useEffect(() => {
+    return () => {
+      if (unlockTimerRef.current !== null) window.clearTimeout(unlockTimerRef.current);
+    };
+  }, []);
 
   useEffect(()=>{
     const start = performance.now();
@@ -92,47 +114,167 @@ function BreakPage({previewState:{lock,mode},onGoHome,onGoToChat}: SceneBreakPre
     const tick = () => {
       const left = Math.max(0,Math.ceil((lock.lockEndTime-Date.now())/1000));
       setSeconds(left);
-      if (!left) appLockManager.finishTimedPreview(lock.lockId);
+      if (!left) {
+        setKeypadOpen(false);
+        setShowWebResetConfirm(false);
+        appLockManager.finishTimedPreview(lock.lockId);
+      }
     };
     tick();
     const timer=setInterval(tick,250);
     return ()=>clearInterval(timer);
   },[timed,lock.lockId,lock.lockEndTime]);
 
+  const handleEmergencyUnlockClick = async () => {
+    const status = await getEmergencyPasscodeStatus();
+    if (!status.enabled) {
+      dismiss();
+      return;
+    }
+    const stageEl = lockStageRef.current;
+    const headerEl = headerRef.current;
+    if (stageEl && headerEl) {
+      const stageRect = stageEl.getBoundingClientRect();
+      const headerRect = headerEl.getBoundingClientRect();
+      const scaledH = stageRect.height * 0.72;
+      const currentCenter = stageRect.top + stageRect.height / 2;
+      const targetCenter = headerRect.bottom + 10 + scaledH / 2;
+      setLockShiftY(targetCenter - currentCenter);
+    } else {
+      setLockShiftY(-64);
+    }
+    setPasscodeLength(status.length);
+    setRecoveryNotice('');
+    setKeypadOpen(true);
+  };
+
+  const triggerRestoreThenRealUnlock = () => {
+    if (unlockPending) return;
+    setUnlockPending(true);
+    setKeypadOpen(false);
+    setShowWebResetConfirm(false);
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    unlockTimerRef.current = window.setTimeout(() => {
+      appLockManager.finishTimedPreview(lock.lockId);
+    }, reduced ? 0 : 380);
+  };
+
+  const handlePasscodeSubmit = async (pin: string) => {
+    const res = await verifyEmergencyPasscode(pin);
+    if (res.matched) {
+      // Wait briefly for the success dot pulse, then slide keypad away, restore lock, and play exact 1.28s unlock animation.
+      unlockTimerRef.current = window.setTimeout(() => {
+        triggerRestoreThenRealUnlock();
+      }, 170);
+      return { matched: true };
+    }
+    return { matched: false, message: res.message || '密码错误，请重新输入' };
+  };
+
+  const handleForgotPassword = async () => {
+    if (!androidPermissionBridgeClient.isNativeAndroid()) {
+      setShowWebResetConfirm(true);
+      return;
+    }
+    const res = await recoverEmergencyPasscodeWithDeviceAuth();
+    if (res.success) {
+      triggerRestoreThenRealUnlock();
+    } else if (!res.cancelled) {
+      setRecoveryNotice(res.message);
+    }
+  };
+
+  const confirmWebReset = async () => {
+    const res = await recoverEmergencyPasscodeWithDeviceAuth();
+    if (res.success) {
+      triggerRestoreThenRealUnlock();
+    }
+  };
+
   const pad = (n:number)=>String(n).padStart(2,'0');
-  return <div role="dialog" aria-label="限时锁定" className="scene-break">
+  const stageShrunk = keypadOpen;
+  return <div role="dialog" aria-label="限时锁定" className={`scene-break ${stageShrunk ? 'sb-keypad-open' : ''}`}>
     <style>{`
       .scene-break {position:fixed;inset:0;z-index:95;display:flex;flex-direction:column;text-align:center;
-        color:#075e97;background:white;padding: max(12px,env(safe-area-inset-top)) 12px calc(48px + env(safe-area-inset-bottom,0px));overflow:auto}
-      @media(max-height:480px){.scene-break{padding-bottom:calc(12px + env(safe-area-inset-bottom,0px))}}
-      .scene-break main {flex:1;overflow:auto}
-      .scene-break section {display:flex;min-height:100%;flex-direction:column;align-items:center;justify-content:center;gap:8px}
-      .scene-break header {font-size:clamp(17px,5vw,22px);padding:7px 16px;background:#a4deff22;border-radius:28px;overflow-wrap:anywhere;max-width:100%;text-underline-offset:5px}
-      .scene-break button {position:relative;margin:10px auto 0;display:flex;gap:10px;align-items:center;justify-content:center;
+        color:#075e97;background:white;padding: max(12px,env(safe-area-inset-top)) 12px max(18px,env(safe-area-inset-bottom));overflow:hidden}
+      .scene-break .sb-main {position:relative;flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;min-height:0}
+      .scene-break header {font-size:clamp(17px,5vw,22px);padding:7px 16px;background:#a4deff22;border-radius:28px;overflow-wrap:anywhere;max-width:100%;text-underline-offset:5px;z-index:3;flex-shrink:0}
+      .scene-break .sb-lock-stage {display:flex;justify-content:center;align-items:center;width:100%;transform-origin:center center;transition:transform 440ms cubic-bezier(0.22, 1.15, 0.36, 1);will-change:transform}
+      .scene-break.sb-keypad-open .sb-lock-stage {transform:translateY(var(--sb-shift-y, -64px)) scale(0.72)}
+      .scene-break .sb-info {transition:opacity 240ms ease-out, transform 260ms ease-out}
+      .scene-break.sb-keypad-open .sb-info {opacity:0;transform:translateY(14px);pointer-events:none}
+      .scene-break .sb-actions {position:relative;z-index:2;transition:opacity 240ms ease-out, transform 260ms ease-out;flex-shrink:0}
+      .scene-break.sb-keypad-open .sb-actions {opacity:0;transform:translateY(22px);pointer-events:none;position:absolute;left:12px;right:12px;bottom:max(18px,env(safe-area-inset-bottom))}
+      .scene-break .sb-keypad-layer {position:absolute;left:0;right:0;bottom:0;z-index:4;display:flex;justify-content:center;pointer-events:none}
+      .scene-break.sb-keypad-open .sb-keypad-layer {pointer-events:auto}
+      .scene-break .sb-actions button {position:relative;margin:10px auto 0;display:flex;gap:10px;align-items:center;justify-content:center;
         width:min(100%,clamp(205px,61vw,260px));min-height:48px;border-radius:30px;border:1px solid #22a9ed;font-size:17px;cursor:pointer}
-      .scene-break button::after {content:'';position:absolute;inset:4px;border-radius:28px;border:1px dashed #51c0f7;pointer-events:none}
-      .scene-break button:first-child {color:white;background:#129adb}
-      .scene-break button:first-child::after {border-color:white}
-      .scene-break button:last-child {background:#d9f3ff}
-      .scene-break button:active {transform:scale(.97)}
+      .scene-break .sb-actions button::after {content:'';position:absolute;inset:4px;border-radius:28px;border:1px dashed #51c0f7;pointer-events:none}
+      .scene-break .sb-actions button:first-child {color:white;background:#129adb}
+      .scene-break .sb-actions button:first-child::after {border-color:white}
+      .scene-break .sb-actions button:last-child {background:#d9f3ff}
+      .scene-break .sb-actions button:active {transform:scale(.97)}
+      .scene-break .sb-reset-bar {margin-top:6px;padding:10px 14px;border-radius:16px;background:#f3faff;border:1px solid #9dd8f5;font-size:12px;color:#075e97;display:flex;flex-direction:column;gap:8px;max-width:300px}
+      .scene-break .sb-reset-btns {display:flex;gap:8px;justify-content:center}
+      .scene-break .sb-reset-btns button {padding:6px 14px;border-radius:999px;border:1px solid #58bff5;background:white;color:#075e97;font-size:12px;cursor:pointer}
+      .scene-break .sb-reset-btns button.confirm {background:#129adb;color:white;border-color:#129adb}
       @keyframes break-drift {from{transform:translate(-24px,-6px)} to{transform:translate(24px,6px)}}
       @media(prefers-reduced-motion:no-preference){.break-cloud {animation:break-drift 2.44s ease-in-out infinite alternate}}
+      @media(prefers-reduced-motion:reduce){.scene-break .sb-lock-stage,.scene-break .sb-info,.scene-break .sb-actions{transition:none !important}}
     `}</style>
-    <main><section>
-      {timed && <header><u>{lock.targetAppName}</u>已被 <u>{lock.aiName}</u> 锁定</header>}
-      <LockArt ms={ms} open={open}/>
-      <div role="status" style={{fontSize:31,fontWeight:600,minHeight:'1.5em'}}>
-        {ms >= (open?400:480) && (open?'已解锁':'已上锁')}
+    <div className="sb-main">
+      {timed && <header ref={headerRef}><u>{lock.targetAppName}</u>已被 <u>{lock.aiName}</u> 锁定</header>}
+      <div
+        ref={lockStageRef}
+        className="sb-lock-stage"
+        style={{ '--sb-shift-y': `${lockShiftY}px` } as React.CSSProperties}
+      >
+        <LockArt ms={ms} open={open}/>
       </div>
-      {timed && <>
-        <div style={{marginTop:12}}>一分钟测试 · 剩余时间</div>
-        <div style={{fontSize:39,fontStyle:'italic',fontVariantNumeric:'tabular-nums',color:'#148ac6'}}>{pad(Math.floor(seconds/60))}:{pad(seconds%60)}</div>
-      </>}
-    </section></main>
-    {timed && <div>
+      <div className="sb-info">
+        <div role="status" style={{fontSize:31,fontWeight:600,minHeight:'1.5em'}}>
+          {ms >= (open?400:480) && (open?'已解锁':'已上锁')}
+        </div>
+        {timed && <>
+          <div style={{marginTop:12}}>一分钟测试 · 剩余时间</div>
+          <div style={{fontSize:39,fontStyle:'italic',fontVariantNumeric:'tabular-nums',color:'#148ac6'}}>{pad(Math.floor(seconds/60))}:{pad(seconds%60)}</div>
+        </>}
+      </div>
+
+      {timed && (
+        <div className="sb-keypad-layer">
+          <div style={{ width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+            {recoveryNotice && (
+              <div style={{ fontSize: 12, color: '#e56b6f', marginBottom: 4 }}>{recoveryNotice}</div>
+            )}
+            {showWebResetConfirm && (
+              <div className="sb-reset-bar" style={{ pointerEvents: 'auto' }}>
+                <div>Web 预览环境无系统锁屏验证，是否重置密码保护并解除本次锁定？</div>
+                <div className="sb-reset-btns">
+                  <button type="button" onClick={() => setShowWebResetConfirm(false)}>取消</button>
+                  <button type="button" className="confirm" onClick={() => void confirmWebReset()}>确认重置</button>
+                </div>
+              </div>
+            )}
+            <EmergencyPasscodeKeypad
+              pinLength={passcodeLength}
+              visible={keypadOpen}
+              onSubmit={handlePasscodeSubmit}
+              onCancel={() => {
+                setShowWebResetConfirm(false);
+                setRecoveryNotice('');
+                setKeypadOpen(false);
+              }}
+              onForgotPassword={() => void handleForgotPassword()}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+    {timed && <div className="sb-actions">
       <button type="button" onClick={()=>{dismiss();onGoToChat(lock.aiId);}}><MessageCircle size={21}/>前往聊天</button>
       <button type="button" onClick={()=>{dismiss();onGoHome();}}><Home size={21}/>回到主屏幕</button>
-      <button type="button" onClick={dismiss}><LockOpen size={21}/>紧急解锁</button>
+      <button type="button" onClick={() => void handleEmergencyUnlockClick()}><LockOpen size={21}/>紧急解锁</button>
     </div>}
   </div>;
 }
