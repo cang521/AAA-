@@ -21,6 +21,7 @@ import com.aistudio.aiphone.plugins.NativeFileExportPlugin;
 import com.aistudio.aiphone.plugins.NativeChatSafetyPlugin;
 import com.aistudio.aiphone.plugins.ProactiveBackgroundPlugin;
 import com.aistudio.aiphone.plugins.DiagnosticsPlugin;
+import com.aistudio.aiphone.plugins.ChatImagePickerPlugin;
 
 public class MainActivity extends BridgeActivity {
     private int currentSystemBgColor = Color.parseColor("#FFFFFF");
@@ -34,6 +35,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(DiagnosticsPlugin.class);
         registerPlugin(NativeFileExportPlugin.class);
         registerPlugin(NativeChatSafetyPlugin.class);
+        registerPlugin(ChatImagePickerPlugin.class);
         super.onCreate(savedInstanceState);
 
         com.aistudio.aiphone.services.AiAccessibilityService.cleanupEphemeralScreenCache(this);
@@ -200,6 +202,7 @@ public class MainActivity extends BridgeActivity {
         applyInsetsIconStyles();
         configureWebViewBackground();
         com.aistudio.aiphone.guard.AiCapabilityGuard.reconcileIfExpired(this);
+        ChatImagePickerPlugin.reconcileOnResume(this);
         resumed = true;
         NativeAppLimitMonitor.getInstance(this).recheckNow();
     }

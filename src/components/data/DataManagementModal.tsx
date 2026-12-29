@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { StableTextInput } from '../common/StableTextInput';
+import { triggerGuardedFileInput } from '../../lib/chatImagePicker';
 import {
   X,
   Upload,
@@ -702,7 +703,12 @@ export const DataManagementModal: React.FC<DataManagementModalProps> = ({
               {/* File Dropzone */}
               {!parsedResult && !importSuccessResult && (
                 <div
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() =>
+                    triggerGuardedFileInput(fileInputRef.current, {
+                      source: 'web_file_input',
+                      scope: 'data_management_import',
+                    })
+                  }
                   className="wx-dropzone border-2 border-dashed border-zinc-700 hover:border-blue-500 rounded-3xl p-6 flex flex-col items-center justify-center text-center cursor-pointer bg-zinc-950/50 hover:bg-blue-950/20 transition group"
                 >
                   <input

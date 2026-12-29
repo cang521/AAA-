@@ -21,6 +21,25 @@ export interface LockSecurityConfig {
 const STORAGE_KEY_V3 = 'phone_security_config_v3';
 const STORAGE_KEY_BG_TIME = 'phone_last_bg_time_v3';
 const SESSION_KEY_UNLOCKED = 'phone_session_unlocked_v3';
+const STORAGE_KEY_LAST_UNLOCKED_AT = 'phone_last_unlocked_at_v3';
+const STORAGE_KEY_EXTERNAL_PICKER = 'phone_external_picker_session_v1';
+
+// Bounded grace ceilings for app-initiated external pickers (never permanent unlock!)
+export const EXTERNAL_PICKER_DEFAULT_TTL_MS = 2 * 60 * 1000; // 2 minutes
+export const EXTERNAL_PICKER_MAX_GRACE_MS = 3 * 60 * 1000;   // 3 minutes hard ceiling
+export const EXTERNAL_PICKER_SETTLE_MS = 2500;               // 2.5s post-return settle window
+
+export interface ExternalPickerSession {
+  sessionId: string;
+  source: string;
+  scope: string;
+  targetId?: string;
+  startedAt: number;
+  expiresAt: number;
+  finishedAt?: number;
+  active: boolean;
+  wasUnlocked: boolean;
+}
 
 // Legacy keys for seamless backwards-compatible migration
 const LEGACY_STORAGE_KEYS = {
@@ -143,7 +162,9 @@ export class LockScreenSecurityService {
         return;
       }
 
-      // Cold boot rule: If app process was freshly started, session storage is empty, so it must start LOCKED.
+      // Cold boot rule: If app process was freshly started, session storage is empty, so it must start LOCKED,
+      // EXCEPT for a narrow, bounded recovery window when the user was actively returning from an app-initiated
+      // external gallery/file picker (<= 3 minutes hard cap, never manually locked).
       const sessionMarker = typeof sessionStorage !== 'undefined'
         ? sessionStorage.getItem(SESSION_KEY_UNLOCKED)
         : null;
@@ -151,7 +172,7 @@ export class LockScreenSecurityService {
       if (sessionMarker === 'true') {
         // Check if background time exceeded 5 minutes even in same session
         const lastBg = localStorage.getItem(STORAGE_KEY_BG_TIME);
-        if (lastBg) {
+        if (lastBg && !this.isWithinExternalPickerGrace()) {
           const elapsed = Date.now() - Number(lastBg);
           if (elapsed >= this.config.autoLockTimeoutMs) {
             this.sessionUnlocked = false;
@@ -160,6 +181,11 @@ export class LockScreenSecurityService {
           }
         }
         this.sessionUnlocked = true;
+      } else if (this.shouldAutoUnlockFromPickerOnBoot()) {
+        this.sessionUnlocked = true;
+        try {
+          sessionStorage.setItem(SESSION_KEY_UNLOCKED, 'true');
+        } catch {}
       } else {
         this.sessionUnlocked = false;
       }
@@ -323,9 +349,9 @@ export class LockScreenSecurityService {
     // If session is marked not unlocked -> must lock
     if (!this.sessionUnlocked) return true;
 
-    // Check background timeout
+    // Check background timeout (skip false relock only inside bounded external picker grace)
     const lastBg = localStorage.getItem(STORAGE_KEY_BG_TIME);
-    if (lastBg) {
+    if (lastBg && !this.isWithinExternalPickerGrace()) {
       const elapsed = Date.now() - Number(lastBg);
       if (elapsed >= this.config.autoLockTimeoutMs) {
         this.sessionUnlocked = false;
@@ -339,6 +365,135 @@ export class LockScreenSecurityService {
     return false;
   }
 
+  // --- Bounded External Picker Session Management ---
+
+  public getExternalPickerSession(): ExternalPickerSession | null {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_EXTERNAL_PICKER);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as ExternalPickerSession;
+      if (!parsed || typeof parsed.startedAt !== 'number' || typeof parsed.expiresAt !== 'number') {
+        localStorage.removeItem(STORAGE_KEY_EXTERNAL_PICKER);
+        return null;
+      }
+      return parsed;
+    } catch {
+      try {
+        localStorage.removeItem(STORAGE_KEY_EXTERNAL_PICKER);
+      } catch {}
+      return null;
+    }
+  }
+
+  private saveExternalPickerSession(session: ExternalPickerSession | null) {
+    try {
+      if (!session) {
+        localStorage.removeItem(STORAGE_KEY_EXTERNAL_PICKER);
+      } else {
+        localStorage.setItem(STORAGE_KEY_EXTERNAL_PICKER, JSON.stringify(session));
+      }
+    } catch {}
+  }
+
+  public beginExternalPicker(meta?: {
+    sessionId?: string;
+    source?: string;
+    scope?: string;
+    targetId?: string;
+    ttlMs?: number;
+  }): ExternalPickerSession {
+    const now = Date.now();
+    const rawTtl = typeof meta?.ttlMs === 'number' && meta.ttlMs > 0
+      ? meta.ttlMs
+      : EXTERNAL_PICKER_DEFAULT_TTL_MS;
+    const ttlMs = Math.max(10_000, Math.min(EXTERNAL_PICKER_MAX_GRACE_MS, rawTtl));
+    const session: ExternalPickerSession = {
+      sessionId:
+        meta?.sessionId?.trim() ||
+        `picker_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      source: meta?.source || 'web_file_input',
+      scope: meta?.scope || 'general',
+      targetId: meta?.targetId,
+      startedAt: now,
+      expiresAt: now + ttlMs,
+      active: true,
+      wasUnlocked: !this.shouldBeLocked(),
+    };
+    this.saveExternalPickerSession(session);
+    return session;
+  }
+
+  public endExternalPicker(sessionId?: string, opts?: { force?: boolean }): void {
+    const force = Boolean(opts?.force);
+    if (force) {
+      this.saveExternalPickerSession(null);
+      return;
+    }
+    const existing = this.getExternalPickerSession();
+    if (!existing) return;
+    if (sessionId && existing.sessionId && sessionId !== existing.sessionId) {
+      return;
+    }
+    const now = Date.now();
+    const cappedExpiry = Math.min(
+      existing.startedAt + EXTERNAL_PICKER_MAX_GRACE_MS,
+      now + EXTERNAL_PICKER_SETTLE_MS
+    );
+    if (now >= cappedExpiry) {
+      this.saveExternalPickerSession(null);
+      return;
+    }
+    this.saveExternalPickerSession({
+      ...existing,
+      active: false,
+      finishedAt: now,
+      expiresAt: cappedExpiry,
+    });
+  }
+
+  public isWithinExternalPickerGrace(nowMs: number = Date.now()): boolean {
+    const session = this.getExternalPickerSession();
+    if (!session) return false;
+    if (!session.wasUnlocked) return false;
+    if (session.startedAt <= 0 || session.expiresAt <= 0) {
+      this.saveExternalPickerSession(null);
+      return false;
+    }
+    // Hard ceiling check — NEVER allow extending beyond EXTERNAL_PICKER_MAX_GRACE_MS
+    if (nowMs - session.startedAt > EXTERNAL_PICKER_MAX_GRACE_MS) {
+      this.saveExternalPickerSession(null);
+      return false;
+    }
+    if (session.active && nowMs <= session.expiresAt) {
+      return true;
+    }
+    if (
+      !session.active &&
+      typeof session.finishedAt === 'number' &&
+      session.finishedAt > 0 &&
+      nowMs - session.finishedAt <= EXTERNAL_PICKER_SETTLE_MS &&
+      nowMs <= session.expiresAt
+    ) {
+      return true;
+    }
+    // Expired session -> clean up immediately so no stale bypass remains
+    this.saveExternalPickerSession(null);
+    return false;
+  }
+
+  public shouldAutoUnlockFromPickerOnBoot(nowMs: number = Date.now()): boolean {
+    if (!this.config.isLockEnabled) return true;
+    if (!this.isWithinExternalPickerGrace(nowMs)) return false;
+    const lastUnlockedAt = localStorage.getItem(STORAGE_KEY_LAST_UNLOCKED_AT);
+    if (!lastUnlockedAt || Number(lastUnlockedAt) <= 0) return false;
+    // If there is a recorded background exit that already exceeded the normal auto-lock timeout, do NOT bypass lock.
+    const lastBg = localStorage.getItem(STORAGE_KEY_BG_TIME);
+    if (lastBg && Number(lastBg) > 0 && nowMs - Number(lastBg) >= this.config.autoLockTimeoutMs) {
+      return false;
+    }
+    return true;
+  }
+
   /**
    * Mark as successfully unlocked by user
    */
@@ -348,6 +503,7 @@ export class LockScreenSecurityService {
     this.cooldownUntil = 0;
     try {
       sessionStorage.setItem(SESSION_KEY_UNLOCKED, 'true');
+      localStorage.setItem(STORAGE_KEY_LAST_UNLOCKED_AT, String(Date.now()));
       localStorage.removeItem(STORAGE_KEY_BG_TIME);
       localStorage.setItem(LEGACY_STORAGE_KEYS.IS_LOCKED_V2, 'false');
     } catch {}
@@ -355,20 +511,30 @@ export class LockScreenSecurityService {
 
   /**
    * Manually lock the phone (power button or manual test lock)
+   * ALWAYS clears any active external picker session so manual lock is never bypassed.
    */
   public lockManually() {
     this.sessionUnlocked = false;
-    this.recordBackground();
+    this.saveExternalPickerSession(null);
+    const now = Date.now();
+    this.lastBackgroundTime = now;
     try {
       sessionStorage.removeItem(SESSION_KEY_UNLOCKED);
+      localStorage.removeItem(STORAGE_KEY_LAST_UNLOCKED_AT);
+      localStorage.setItem(STORAGE_KEY_BG_TIME, String(now));
       localStorage.setItem(LEGACY_STORAGE_KEYS.IS_LOCKED_V2, 'true');
     } catch {}
   }
 
   /**
-   * Record when app enters background
+   * Record when app enters background.
+   * When an app-initiated external picker (gallery / file selector / camera) is within its
+   * bounded grace window, we do NOT stamp it as a normal app exit.
    */
   public recordBackground() {
+    if (this.isWithinExternalPickerGrace()) {
+      return;
+    }
     const now = Date.now();
     this.lastBackgroundTime = now;
     try {
@@ -377,15 +543,35 @@ export class LockScreenSecurityService {
   }
 
   /**
-   * Called when app returns to foreground to check if > 5 minutes elapsed
+   * Called when app returns to foreground to check if lock is required.
    */
-  public checkResumeShouldLock(): boolean {
+  public checkResumeShouldLock(nowMs: number = Date.now()): boolean {
     if (!this.config.isLockEnabled) return false;
+
+    if (this.isWithinExternalPickerGrace(nowMs)) {
+      const lastBg = localStorage.getItem(STORAGE_KEY_BG_TIME);
+      if (lastBg && Number(lastBg) > 0 && nowMs - Number(lastBg) >= this.config.autoLockTimeoutMs) {
+        this.saveExternalPickerSession(null);
+        this.sessionUnlocked = false;
+        try {
+          sessionStorage.removeItem(SESSION_KEY_UNLOCKED);
+        } catch {}
+        return true;
+      }
+      if (!this.sessionUnlocked && this.shouldAutoUnlockFromPickerOnBoot(nowMs)) {
+        this.sessionUnlocked = true;
+        try {
+          sessionStorage.setItem(SESSION_KEY_UNLOCKED, 'true');
+        } catch {}
+      }
+      return !this.sessionUnlocked;
+    }
+
     if (!this.sessionUnlocked) return true;
 
     const lastBg = localStorage.getItem(STORAGE_KEY_BG_TIME) || String(this.lastBackgroundTime);
     if (lastBg && Number(lastBg) > 0) {
-      const elapsed = Date.now() - Number(lastBg);
+      const elapsed = nowMs - Number(lastBg);
       if (elapsed >= this.config.autoLockTimeoutMs) {
         this.sessionUnlocked = false;
         try {

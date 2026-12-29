@@ -2206,13 +2206,16 @@ public class AndroidPermissionBridge extends Plugin {
             cameraIntent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
 
             if (cameraIntent.resolveActivity(context.getPackageManager()) == null) {
+                ChatImagePickerPlugin.markNativePickerFinished(context, null);
                 JSObject res = createResult(false, "当前设备未找到可用的系统相机应用");
                 res.put("cancelled", false);
                 call.resolve(res);
                 return;
             }
+            ChatImagePickerPlugin.markNativePickerStarted(context, null, "android_camera", "wechat_group", "", ChatImagePickerPlugin.DEFAULT_PICKER_TTL_MS);
             startActivityForResult(call, cameraIntent, "handleCapturedPhotoResult");
         } catch (Exception e) {
+            ChatImagePickerPlugin.markNativePickerFinished(getContext(), null);
             Log.e(TAG, "launchSystemCameraCapture failed", e);
             JSObject res = createResult(false, "调起系统相机失败: " + e.getMessage());
             res.put("cancelled", false);
@@ -2226,6 +2229,7 @@ public class AndroidPermissionBridge extends Plugin {
         final String filePath = pendingCameraPhotoPath;
         pendingCameraPhotoPath = null;
 
+        ChatImagePickerPlugin.markNativePickerFinished(getContext(), null);
         if (result == null || result.getResultCode() != Activity.RESULT_OK || filePath == null) {
             cleanupTempFile(filePath);
             JSObject res = createResult(false, "已取消拍照");
@@ -2275,8 +2279,10 @@ public class AndroidPermissionBridge extends Plugin {
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("image/*");
             }
+            ChatImagePickerPlugin.markNativePickerStarted(context, null, "android_photo_picker", "wechat_group", "", ChatImagePickerPlugin.DEFAULT_PICKER_TTL_MS);
             startActivityForResult(call, intent, "handlePickedPhotoResult");
         } catch (Exception e) {
+            ChatImagePickerPlugin.markNativePickerFinished(getContext(), null);
             Log.e(TAG, "pickGroupPhotoFromGallery failed", e);
             JSObject res = createResult(false, "打开系统相册失败: " + e.getMessage());
             res.put("cancelled", false);
@@ -2287,6 +2293,7 @@ public class AndroidPermissionBridge extends Plugin {
     @ActivityCallback
     private void handlePickedPhotoResult(PluginCall call, ActivityResult result) {
         if (call == null) return;
+        ChatImagePickerPlugin.markNativePickerFinished(getContext(), null);
         if (result == null || result.getResultCode() != Activity.RESULT_OK || result.getData() == null || result.getData().getData() == null) {
             JSObject res = createResult(false, "已取消选择图片");
             res.put("cancelled", true);

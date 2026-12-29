@@ -52,6 +52,7 @@ import { syncGroupToServer } from '../../../lib/groupService';
 import { PressableButton } from '../../ui/interaction';
 import { useStableTextEditing } from '../../../hooks/useStableTextEditing';
 import { compressImage } from '../../../lib/imageCompressor';
+import { saveActiveUiRoute, triggerGuardedFileInput } from '../../../lib/chatImagePicker';
 import { appendGroupRelayEntry, castGroupPollVote } from '../../../lib/groupTools';
 import { GroupPlusMenuSheet } from './tools/GroupPlusMenuSheet';
 import { GroupRelayModal } from './tools/GroupRelayModal';
@@ -805,7 +806,19 @@ export const GroupChatView: React.FC<GroupChatViewProps> = ({
     } else {
       inputEl.removeAttribute('capture');
     }
-    inputEl.click();
+    const activeGroup = groupRef.current;
+    saveActiveUiRoute({
+      appId: 'wechat',
+      wechatTab: 'chats',
+      chatId: null,
+      groupChatId: activeGroup.id,
+      scope: 'wechat_group',
+    });
+    triggerGuardedFileInput(inputEl, {
+      source: useCameraCapture ? 'web_camera' : 'web_file_input',
+      scope: 'wechat_group',
+      targetId: activeGroup.id,
+    });
   };
 
   const handleWebPhotoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {

@@ -116,6 +116,18 @@ import {
   CharacterTimeConfig,
 } from '../../types';
 import { ImagePickerModal } from '../ImagePickerModal';
+import {
+  clearActiveUiRoute,
+  clearChatComposerDraft,
+  clearPendingImageDraft,
+  loadChatComposerDraft,
+  loadPendingImageDraft,
+  peekActiveUiRoute,
+  pickImageWithRecovery,
+  saveActiveUiRoute,
+  saveChatComposerDraft,
+  savePendingImageDraft,
+} from '../../lib/chatImagePicker';
 import { CustomAiCreatorModal } from './CustomAiCreatorModal';
 import { ChatBackgroundModal } from './ChatBackgroundModal';
 import { ChatSearchModal } from './ChatSearchModal';
@@ -396,6 +408,10 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
     onValueChange: (nextValue) => {
       if (isSubmittingRef.current) return;
       setInputText((prev) => (prev === nextValue ? prev : nextValue));
+      const cid = activeChatIdRef.current;
+      if (cid) {
+        saveChatComposerDraft(cid, { text: nextValue, quoteMsgId });
+      }
     },
     onHasTextChange: (hasText) => {
       setHasDraftText(hasText);
@@ -1043,28 +1059,95 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
     }
   }, [activeChatId, characters]);
 
-  // Load initial page of messages when opening a chat
+  // Restore saved WeChat route (group chat / tab / private chat) after process kill or unlock
+  useEffect(() => {
+    const savedRoute = peekActiveUiRoute();
+    if (!savedRoute || savedRoute.appId !== 'wechat') return;
+    if (savedRoute.wechatTab) {
+      setActiveTab(savedRoute.wechatTab);
+    }
+    if (savedRoute.groupChatId && !activeGroupChatId) {
+      const targetGroupExists = groupChats.some((g) => g.id === savedRoute.groupChatId);
+      if (targetGroupExists) {
+        setActiveGroupChatId(savedRoute.groupChatId);
+        setActiveChatId(null);
+      }
+      clearActiveUiRoute();
+      return;
+    }
+    if (savedRoute.chatId && !activeChatId) {
+      const targetExists = characters.some((c) => c.id === savedRoute.chatId);
+      if (targetExists) {
+        handleOpenChat(savedRoute.chatId);
+        clearActiveUiRoute();
+      } else if (characters.length > 0) {
+        clearActiveUiRoute();
+        setChatRecoveryNotice({
+          type: 'warning',
+          text: '未能恢复原聊天会话（该联系人可能已被移除），请重新选择会话。',
+        });
+      }
+      return;
+    }
+    if (!savedRoute.groupChatId && !savedRoute.chatId) {
+      clearActiveUiRoute();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [characters.length, groupChats.length]);
+
+  // Load initial page of messages and restore session-isolated drafts when opening a chat
   useEffect(() => {
     if (!activeChatId) {
       setDisplayedMessages([]);
+      setSelectedImage(null);
+      setQuoteMsgId(null);
       return;
+    }
+
+    // Immediately isolate state so previous chat's image/quote never bleeds into the new chat
+    setSelectedImage(null);
+    const textDraft = loadChatComposerDraft(activeChatId);
+    if (textDraft) {
+      if (inputRef.current) {
+        inputRef.current.value = textDraft.text;
+        inputRef.current.style.height = 'auto';
+        inputRef.current.style.height = `${Math.min(132, Math.max(36, inputRef.current.scrollHeight))}px`;
+      }
+      setInputText(textDraft.text);
+      setHasDraftText(textDraft.text.trim().length > 0);
+      setQuoteMsgId(textDraft.quoteMsgId ?? null);
+    } else {
+      if (inputRef.current) {
+        inputRef.current.value = '';
+        inputRef.current.style.height = '36px';
+      }
+      setInputText('');
+      setHasDraftText(false);
+      setQuoteMsgId(null);
     }
 
     let isMounted = true;
     (async () => {
       try {
-        const result = await getMessagesPaged(activeChatId, PAGE_SIZE);
-        if (isMounted) {
-          setDisplayedMessages(result.messages);
-          setHasMoreOlder(result.hasMore);
-          setTotalHistoryCount(result.totalCount);
-          // Auto scroll to bottom
-          requestAnimationFrame(() => {
-            if (messageListRef.current) {
-              messageListRef.current.scrollTop = messageListRef.current.scrollHeight;
-            }
-          });
+        const [{ draft: imgDraft, recoveryNotice }, result] = await Promise.all([
+          loadPendingImageDraft('wechat_private', activeChatId),
+          getMessagesPaged(activeChatId, PAGE_SIZE),
+        ]);
+        if (!isMounted || activeChatIdRef.current !== activeChatId) return;
+        if (imgDraft?.dataUrl) {
+          setSelectedImage(imgDraft.dataUrl);
         }
+        if (recoveryNotice) {
+          setChatRecoveryNotice({ type: 'warning', text: recoveryNotice });
+        }
+        setDisplayedMessages(result.messages);
+        setHasMoreOlder(result.hasMore);
+        setTotalHistoryCount(result.totalCount);
+        requestAnimationFrame(() => {
+          if (messageListRef.current) {
+            messageListRef.current.scrollTop = messageListRef.current.scrollHeight;
+          }
+        });
       } catch (err) {
         console.error('Failed to load chat messages from DB', err);
       }
@@ -1155,11 +1238,13 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
     isSubmittingRef.current = true;
     lastSendTimestampRef.current = now;
 
-    // Immediately clear input DOM and React state to prevent duplicate read or ghost typing
+    // Immediately clear input DOM and React state + persisted drafts to prevent duplicate send or ghost typing
     clearComposerInput();
     setSelectedImage(null);
     const quoteId = quoteMsgId;
     setQuoteMsgId(null);
+    clearChatComposerDraft(activeCharacter.id);
+    void clearPendingImageDraft('wechat_private', activeCharacter.id);
 
     const userMsg: ChatMessage = {
       id: 'msg_user_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
@@ -2769,7 +2854,12 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                               </div>
                               <button
                                 type="button"
-                                onClick={() => setSelectedImage(null)}
+                                onClick={() => {
+                                  setSelectedImage(null);
+                                  if (activeCharacter?.id) {
+                                    void clearPendingImageDraft('wechat_private', activeCharacter.id);
+                                  }
+                                }}
                                 className="wx-muted-text p-1 rounded-full text-zinc-400 hover:text-rose-400 hover:bg-zinc-800 transition cursor-pointer"
                                 title="移除当前选中的图片"
                               >
@@ -2779,7 +2869,7 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                           )}
 
                           <div className="wx-composer p-2 bg-zinc-850/90 backdrop-blur-xs border-t border-zinc-800 flex items-end gap-1.5 shrink-0">
-                            {/* Hidden Image File Input */}
+                            {/* Hidden Legacy Input (kept only as non-primary ref fallback) */}
                             <input
                               ref={imageFileInputRef}
                               type="file"
@@ -2787,25 +2877,100 @@ export const WeChatApp: React.FC<WeChatAppProps> = ({
                               className="hidden"
                               onChange={async (e) => {
                                 const file = e.target.files?.[0];
-                                if (file) {
+                                const targetCharId = activeCharacter?.id;
+                                if (file && targetCharId) {
                                   try {
                                     const compressed = await globalImageTaskQueue.enqueue(() =>
                                       compressImage(file, { maxWidth: 1280, maxHeight: 1280, quality: 0.8, maxFileSizeBytes: 300 * 1024 })
                                     );
-                                    setSelectedImage(compressed.dataUrl);
+                                    const saved = await savePendingImageDraft('wechat_private', targetCharId, {
+                                      dataUrl: compressed.dataUrl,
+                                      fileName: file.name,
+                                      width: compressed.width,
+                                      height: compressed.height,
+                                      sizeBytes: compressed.compressedSize,
+                                    });
+                                    if (activeChatIdRef.current === targetCharId) {
+                                      setSelectedImage(compressed.dataUrl);
+                                    }
+                                    if (saved.notice) {
+                                      setChatRecoveryNotice({ type: 'warning', text: saved.notice });
+                                    }
                                   } catch (err) {
                                     console.error('Image compression failed:', err);
-                                    alert('图片处理失败，请选择其他图片重试');
+                                    setChatRecoveryNotice({
+                                      type: 'warning',
+                                      text: '图片处理失败，请选择其他图片重试',
+                                    });
                                   }
                                 }
                                 e.target.value = '';
                               }}
                             />
 
-                            {/* Left-side "+" Button to select image */}
+                            {/* Left-side "+" Button to select image via unified native-first picker */}
                             <button
                               type="button"
-                              onClick={() => imageFileInputRef.current?.click()}
+                              onClick={async () => {
+                                const targetCharId = activeCharacter?.id;
+                                if (!targetCharId) return;
+                                // Persist current composer draft & route BEFORE leaving app for gallery
+                                const currentText = inputRef.current?.value ?? inputText;
+                                saveChatComposerDraft(targetCharId, {
+                                  text: currentText,
+                                  quoteMsgId,
+                                });
+                                saveActiveUiRoute({
+                                  appId: 'wechat',
+                                  wechatTab: 'chats',
+                                  chatId: targetCharId,
+                                  groupChatId: null,
+                                  scope: 'wechat_private',
+                                });
+
+                                const result = await pickImageWithRecovery({
+                                  scope: 'wechat_private',
+                                  targetId: targetCharId,
+                                  accept: 'image/png, image/jpeg, image/jpg, image/webp',
+                                  maxWidth: 1280,
+                                  maxHeight: 1280,
+                                  quality: 0.8,
+                                  maxFileSizeBytes: 300 * 1024,
+                                  route: {
+                                    appId: 'wechat',
+                                    wechatTab: 'chats',
+                                    chatId: targetCharId,
+                                    groupChatId: null,
+                                  },
+                                });
+
+                                if (result.cancelled) {
+                                  return;
+                                }
+                                if (!result.success || !result.dataUrl) {
+                                  setChatRecoveryNotice({
+                                    type: 'warning',
+                                    text: result.error || '未能加载所选图片，请重试',
+                                  });
+                                  return;
+                                }
+
+                                const saved = await savePendingImageDraft('wechat_private', targetCharId, {
+                                  dataUrl: result.dataUrl,
+                                  fileName: result.fileName,
+                                  width: result.width,
+                                  height: result.height,
+                                  sizeBytes: result.sizeBytes,
+                                });
+
+                                // Never leak image into a different conversation; never auto-send
+                                if (activeChatIdRef.current === targetCharId) {
+                                  setSelectedImage(result.dataUrl);
+                                }
+                                if (saved.notice) {
+                                  setChatRecoveryNotice({ type: 'warning', text: saved.notice });
+                                }
+                              }}
                               title="选择并发送图片"
                               className="wx-composer-plus p-2 rounded-xl bg-zinc-800 hover:bg-zinc-750 active:scale-95 text-sky-400 hover:text-sky-300 border border-zinc-700 transition cursor-pointer shrink-0 self-end mb-0.5"
                             >

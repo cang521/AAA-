@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { pickImageWithRecovery } from '../../../lib/chatImagePicker';
 import {
   X,
   Users,
@@ -482,7 +483,28 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                     <div className="flex flex-wrap gap-1.5">
                       <button
                         type="button"
-                        onClick={() => fileInputRef.current?.click()}
+                        onClick={async () => {
+                          const res = await pickImageWithRecovery({
+                            scope: 'group_avatar_settings',
+                            targetId: group.id,
+                            accept: 'image/*',
+                            maxWidth: 512,
+                            maxHeight: 512,
+                            quality: 0.85,
+                            maxFileSizeBytes: 200 * 1024,
+                          });
+                          if (!res.cancelled && res.success && res.dataUrl) {
+                            const dataUrl = res.dataUrl;
+                            setAvatarInput(dataUrl);
+                            handleUpdateGroupAndSync({
+                              ...group,
+                              avatar: dataUrl,
+                              avatarMode: 'custom',
+                              customAvatar: dataUrl,
+                              updatedAt: Date.now(),
+                            });
+                          }
+                        }}
                         className="wx-btn-secondary px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 text-[11px] font-semibold flex items-center gap-1 hover:bg-zinc-100 dark:hover:bg-zinc-700 transition cursor-pointer"
                       >
                         <Upload className="w-3 h-3" />

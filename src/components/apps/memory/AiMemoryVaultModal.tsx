@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { triggerGuardedFileInput } from '../../../lib/chatImagePicker';
 import {
   X,
   Folder,
@@ -333,9 +334,11 @@ export const AiMemoryVaultModal: React.FC<AiMemoryVaultModalProps> = ({
   // Handle File Replacement
   const handleTriggerReplace = (fileId: string) => {
     setReplaceTargetFileId(fileId);
-    if (replaceInputRef.current) {
-      replaceInputRef.current.click();
-    }
+    triggerGuardedFileInput(replaceInputRef.current, {
+      source: 'web_file_input',
+      scope: 'memory_vault_replace',
+      targetId: activeChar?.id || fileId,
+    });
   };
 
   const handleExecuteReplace = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -612,7 +615,13 @@ export const AiMemoryVaultModal: React.FC<AiMemoryVaultModalProps> = ({
                   />
                 </div>
                 <button
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() =>
+                    triggerGuardedFileInput(fileInputRef.current, {
+                      source: 'web_file_input',
+                      scope: 'memory_vault_import',
+                      targetId: activeChar?.id,
+                    })
+                  }
                   className="wx-btn-primary px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer shrink-0 transition"
                 >
                   <Upload className="w-3.5 h-3.5" />
@@ -650,7 +659,13 @@ export const AiMemoryVaultModal: React.FC<AiMemoryVaultModalProps> = ({
                     </p>
                   </div>
                   <button
-                    onClick={() => fileInputRef.current?.click()}
+                    onClick={() =>
+                      triggerGuardedFileInput(fileInputRef.current, {
+                        source: 'web_file_input',
+                        scope: 'memory_vault_import',
+                        targetId: activeChar?.id,
+                      })
+                    }
                     className="wx-btn-primary px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition shadow-md"
                   >
                     <Upload className="w-4 h-4" />
@@ -850,7 +865,13 @@ export const AiMemoryVaultModal: React.FC<AiMemoryVaultModalProps> = ({
 
               {/* Upload Drop Zone */}
               <div
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() =>
+                  triggerGuardedFileInput(fileInputRef.current, {
+                    source: 'web_file_input',
+                    scope: 'memory_vault_import',
+                    targetId: activeChar?.id,
+                  })
+                }
                 className="wx-dropzone border-2 border-dashed border-zinc-700 hover:border-emerald-500 rounded-2xl p-8 text-center bg-zinc-850/40 hover:bg-zinc-800/50 transition cursor-pointer space-y-3"
               >
                 <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 wx-green-text mx-auto flex items-center justify-center">

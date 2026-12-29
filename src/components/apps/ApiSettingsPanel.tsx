@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { pingBackendHealth } from '../../lib/localBackend';
+import { triggerGuardedFileInput } from '../../lib/chatImagePicker';
 import {
   ProviderType,
   RemoteModelItem,
@@ -1015,7 +1016,12 @@ export const ApiSettingsPanel: React.FC<ApiSettingsPanelProps> = ({
             <div className="flex items-center gap-2.5">
               <button
                 type="button"
-                onClick={() => recFileInputRef.current?.click()}
+                onClick={() =>
+                  triggerGuardedFileInput(recFileInputRef.current, {
+                    source: 'web_file_input',
+                    scope: 'api_recognition_test',
+                  })
+                }
                 className="px-3 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-100 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
               >
                 <Upload className="w-3.5 h-3.5" />
@@ -1166,7 +1172,10 @@ export const ApiSettingsPanel: React.FC<ApiSettingsPanelProps> = ({
                 type="button"
                 onClick={() => {
                   if (!testRecImageUrl) {
-                    recFileInputRef.current?.click();
+                    triggerGuardedFileInput(recFileInputRef.current, {
+                      source: 'web_file_input',
+                      scope: 'api_recognition_test',
+                    });
                   } else {
                     void handleRunImageRecognitionTest();
                   }

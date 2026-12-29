@@ -18,6 +18,7 @@ import { ensureAiMemoryVault } from '../../lib/aiMemoryVaultDb';
 import { DEFAULT_AI_AVATAR } from '../../lib/storage';
 import { generateNotificationAvatarThumbnail } from '../../lib/notificationAvatar';
 import { compressImage } from '../../lib/imageCompressor';
+import { pickImageWithRecovery } from '../../lib/chatImagePicker';
 import { StableTextInput } from '../common/StableTextInput';
 import { StableTextarea } from '../common/StableTextarea';
 
@@ -251,7 +252,26 @@ export const CustomAiCreatorModal: React.FC<CustomAiCreatorModalProps> = ({
 
               <div className="flex-1 space-y-1.5">
                 <div className="flex gap-1.5">
-                  <label
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setActiveAvatarTab('upload');
+                      setSaveError(null);
+                      const res = await pickImageWithRecovery({
+                        scope: 'ai_avatar_create',
+                        accept: 'image/*',
+                        maxWidth: 512,
+                        maxHeight: 512,
+                        quality: 0.82,
+                        maxFileSizeBytes: 150 * 1024,
+                      });
+                      if (res.cancelled) return;
+                      if (!res.success || !res.dataUrl) {
+                        setSaveError(res.error || '未能读取头像图片，请重试');
+                        return;
+                      }
+                      setAvatar(res.dataUrl);
+                    }}
                     className={`px-2.5 py-1 rounded-lg text-[10px] font-medium transition cursor-pointer flex items-center gap-1 ${
                       activeAvatarTab === 'upload'
                         ? 'wx-btn-primary bg-emerald-600 text-white'
@@ -260,16 +280,7 @@ export const CustomAiCreatorModal: React.FC<CustomAiCreatorModalProps> = ({
                   >
                     <Upload className="w-3 h-3" />
                     <span>相册上传</span>
-                    <input
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => {
-                        setActiveAvatarTab('upload');
-                        handleFileUpload(e);
-                      }}
-                    />
-                  </label>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setActiveAvatarTab('url')}

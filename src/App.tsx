@@ -53,6 +53,12 @@ import { subscribeCharactersChange } from './lib/characterPersistence';
 import { PhoneContainer } from './components/PhoneContainer';
 import { LockScreen } from './components/LockScreen';
 import { lockSecurityService } from './lib/lockScreenSecurity';
+import {
+  clearActiveUiRoute,
+  consumeNativePendingPickedImage,
+  endExternalPickerSession,
+  peekActiveUiRoute,
+} from './lib/chatImagePicker';
 import { LauncherHome } from './components/LauncherHome';
 
 import { WeChatApp } from './components/apps/WeChatApp';
@@ -134,18 +140,39 @@ export function App() {
   const activeAppIdRef = useRef<string | null>(activeAppId);
   activeAppIdRef.current = activeAppId;
 
-  // Startup Security State Machine Resolution
+  // Startup Security State Machine Resolution + Safe Picker/Route Recovery
   useEffect(() => {
     let isMounted = true;
     const initSecurity = async () => {
       try {
         await lockSecurityService.ensureInitialized();
-        if (isMounted) {
-          if (lockSecurityService.shouldBeLocked()) {
-            setSecurityStatus('LOCKED');
+        const recoveredNative = await consumeNativePendingPickedImage();
+        const savedRoute = recoveredNative.recoveredRoute ?? peekActiveUiRoute();
+        const mustLock = lockSecurityService.shouldBeLocked();
+
+        if (!isMounted) return;
+
+        if (savedRoute && savedRoute.appId) {
+          if (mustLock) {
+            // Security lock still required -> stage destination, strictly forbid bypassing lock screen
+            setPendingNavigation({
+              appId: savedRoute.appId,
+              characterId: savedRoute.chatId || undefined,
+            });
           } else {
-            setSecurityStatus('UNLOCKED');
+            setActiveAppId(savedRoute.appId);
+            if (savedRoute.appId === 'wechat' && savedRoute.chatId) {
+              setPendingWechatChatId(savedRoute.chatId);
+            } else if (savedRoute.appId !== 'wechat') {
+              clearActiveUiRoute();
+            }
           }
+        }
+
+        if (mustLock) {
+          setSecurityStatus('LOCKED');
+        } else {
+          setSecurityStatus('UNLOCKED');
         }
       } catch (err) {
         console.warn('[Security] init error:', err);
@@ -266,6 +293,7 @@ export function App() {
 
   const handleManualLock = useCallback(() => {
     lockSecurityService.lockManually();
+    void endExternalPickerSession(undefined, { force: true });
     setSecurityStatus('LOCKED');
   }, []);
 

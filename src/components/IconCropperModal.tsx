@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { X, Upload, ZoomIn, ZoomOut, RotateCw, Check, Image as ImageIcon } from 'lucide-react';
 import { CLOUD_MILK_DESKTOP_WALLPAPER, DEFAULT_AI_AVATAR, DEFAULT_USER_AVATAR } from '../lib/storage';
 import { StableTextInput } from './common/StableTextInput';
+import { pickImageWithRecovery } from '../lib/chatImagePicker';
 
 interface IconCropperModalProps {
   isOpen: boolean;
@@ -26,6 +27,8 @@ export const IconCropperModal: React.FC<IconCropperModalProps> = ({
   const [offsetX, setOffsetX] = useState(0);
   const [offsetY, setOffsetY] = useState(0);
   const [customUrlInput, setCustomUrlInput] = useState('');
+  const [pickerError, setPickerError] = useState<string | null>(null);
+  const [isPicking, setIsPicking] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -38,20 +41,31 @@ export const IconCropperModal: React.FC<IconCropperModalProps> = ({
     }
   }, [initialImageUrl]);
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        if (event.target?.result) {
-          setImageSrc(event.target.result as string);
-          setZoom(1);
-          setOffsetX(0);
-          setOffsetY(0);
-          setRotation(0);
-        }
-      };
-      reader.readAsDataURL(file);
+  const handlePickLocalIcon = async () => {
+    setPickerError(null);
+    setIsPicking(true);
+    try {
+      const result = await pickImageWithRecovery({
+        scope: 'app_icon',
+        targetId: iconName,
+        accept: 'image/*',
+        maxWidth: 1024,
+        maxHeight: 1024,
+        quality: 0.9,
+        maxFileSizeBytes: 500 * 1024,
+      });
+      if (result.cancelled) return;
+      if (!result.success || !result.dataUrl) {
+        setPickerError(result.error || '未能读取所选图标图片，请重试');
+        return;
+      }
+      setImageSrc(result.dataUrl);
+      setZoom(1);
+      setOffsetX(0);
+      setOffsetY(0);
+      setRotation(0);
+    } finally {
+      setIsPicking(false);
     }
   };
 
@@ -116,22 +130,22 @@ export const IconCropperModal: React.FC<IconCropperModalProps> = ({
 
         {/* Content */}
         <div className="p-4 overflow-y-auto space-y-4 text-xs">
-          {/* File Upload & Sample Pickers */}
-          <div className="flex gap-2">
-            <button
-              onClick={() => fileInputRef.current?.click()}
-              className="flex-1 py-2.5 px-3 rounded-2xl bg-purple-600 hover:bg-purple-500 text-white font-semibold flex items-center justify-center gap-1.5 transition active:scale-95 shadow-sm"
-            >
-              <Upload className="w-4 h-4" />
-              <span>选择本地图片</span>
-            </button>
-            <input
-              type="file"
-              ref={fileInputRef}
-              onChange={handleFileUpload}
-              accept="image/*"
-              className="hidden"
-            />
+          {/* File Upload & Sample Pickers (unified native-first picker) */}
+          <div className="space-y-1.5">
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={isPicking}
+                onClick={() => void handlePickLocalIcon()}
+                className="flex-1 py-2.5 px-3 rounded-2xl bg-purple-600 hover:bg-purple-500 disabled:opacity-60 text-white font-semibold flex items-center justify-center gap-1.5 transition active:scale-95 shadow-sm"
+              >
+                <Upload className="w-4 h-4" />
+                <span>{isPicking ? '正在打开相册...' : '选择本地图片'}</span>
+              </button>
+            </div>
+            {pickerError && (
+              <p className="text-[11px] text-rose-400 px-1">{pickerError}</p>
+            )}
           </div>
 
           {/* URL Input */}

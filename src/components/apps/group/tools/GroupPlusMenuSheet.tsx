@@ -10,6 +10,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { androidPermissionBridgeClient } from '../../../../lib/agent/AndroidPermissionBridgeClient';
+import { runWithExternalPickerGuard } from '../../../../lib/chatImagePicker';
 
 interface GroupPlusMenuSheetProps {
   onSelectRelay: () => void;
@@ -44,13 +45,18 @@ export const GroupPlusMenuSheet: React.FC<GroupPlusMenuSheetProps> = ({
     }
     setIsBusy(true);
     try {
-      const res = await androidPermissionBridgeClient.takeGroupPhotoWithCamera();
+      const res = await runWithExternalPickerGuard(
+        { source: 'android_camera', scope: 'wechat_group' },
+        () => androidPermissionBridgeClient.takeGroupPhotoWithCamera()
+      );
       if (res.success && res.dataUrl) {
         onPhotoPickedDataUrl(res.dataUrl, 'camera');
         onClose();
       } else if (!res.cancelled) {
         setPhotoStatusMsg(res.message || '未能获取相机拍摄照片，请检查相机权限。');
       }
+    } catch (err: any) {
+      setPhotoStatusMsg(err?.message || '调起系统相机失败，请重试。');
     } finally {
       setIsBusy(false);
     }
@@ -67,13 +73,18 @@ export const GroupPlusMenuSheet: React.FC<GroupPlusMenuSheetProps> = ({
     }
     setIsBusy(true);
     try {
-      const res = await androidPermissionBridgeClient.pickGroupPhotoFromGallery();
+      const res = await runWithExternalPickerGuard(
+        { source: 'android_photo_picker', scope: 'wechat_group' },
+        () => androidPermissionBridgeClient.pickGroupPhotoFromGallery()
+      );
       if (res.success && res.dataUrl) {
         onPhotoPickedDataUrl(res.dataUrl, 'gallery');
         onClose();
       } else if (!res.cancelled) {
         setPhotoStatusMsg(res.message || '未能读取相册图片，请重试。');
       }
+    } catch (err: any) {
+      setPhotoStatusMsg(err?.message || '打开系统相册失败，请重试。');
     } finally {
       setIsBusy(false);
     }

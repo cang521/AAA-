@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X, Upload, Image as ImageIcon } from 'lucide-react';
 import { StableTextInput } from './common/StableTextInput';
+import { pickImageWithRecovery } from '../lib/chatImagePicker';
 
 interface ImagePickerModalProps {
   isOpen: boolean;
@@ -17,18 +18,32 @@ export const ImagePickerModal: React.FC<ImagePickerModalProps> = ({
 }) => {
   const [customUrl, setCustomUrl] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
+  const [pickerError, setPickerError] = useState<string | null>(null);
+  const [isPicking, setIsPicking] = useState(false);
 
   if (!isOpen) return null;
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const result = reader.result as string;
-        setPreview(result);
-      };
-      reader.readAsDataURL(file);
+  const handlePickLocalImage = async () => {
+    setPickerError(null);
+    setIsPicking(true);
+    try {
+      const result = await pickImageWithRecovery({
+        scope: 'shared_image_modal',
+        accept: 'image/*',
+        maxWidth: 1440,
+        maxHeight: 1440,
+        quality: 0.85,
+        maxFileSizeBytes: 600 * 1024,
+      });
+      if (result.cancelled) return;
+      if (!result.success || !result.dataUrl) {
+        setPickerError(result.error || '未能读取所选图片，请重试');
+        return;
+      }
+      setPreview(result.dataUrl);
+      setCustomUrl('');
+    } finally {
+      setIsPicking(false);
     }
   };
 
@@ -57,19 +72,23 @@ export const ImagePickerModal: React.FC<ImagePickerModalProps> = ({
           </button>
         </div>
 
-        {/* Local File Upload */}
-        <div className="mb-4">
-          <label className="wx-sub-card wx-divider flex flex-col items-center justify-center w-full h-24 border-2 border-dashed border-zinc-700 hover:border-emerald-500/60 rounded-2xl cursor-pointer bg-zinc-850 hover:bg-zinc-800 transition">
+        {/* Local File Upload (unified native-first picker) */}
+        <div className="mb-4 space-y-2">
+          <button
+            type="button"
+            disabled={isPicking}
+            onClick={() => void handlePickLocalImage()}
+            className="wx-sub-card wx-divider flex flex-col items-center justify-center w-full h-24 border-2 border-dashed border-zinc-700 hover:border-emerald-500/60 rounded-2xl cursor-pointer bg-zinc-850 hover:bg-zinc-800 transition disabled:opacity-60"
+          >
             <Upload className="w-6 h-6 text-zinc-400 wx-muted-text mb-1" />
-            <span className="wx-primary-text text-xs text-zinc-300 font-medium">从手机相册上传图片</span>
+            <span className="wx-primary-text text-xs text-zinc-300 font-medium">
+              {isPicking ? '正在打开相册...' : '从手机相册上传图片'}
+            </span>
             <span className="wx-muted-text text-[10px] text-zinc-500 mt-0.5">支持 PNG, JPG, WebP</span>
-            <input
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={handleFileUpload}
-            />
-          </label>
+          </button>
+          {pickerError && (
+            <p className="text-[11px] text-rose-400 leading-snug px-1">{pickerError}</p>
+          )}
         </div>
 
         {/* URL Input */}
